@@ -1,7 +1,8 @@
 //! Build composefs images for Nix closures and manage repository GC.
-//! Signing, transport, and runtime verification belong to InitOS and its
-//! deployment tooling.
+//! Signing and runtime verification belong to InitOS and its deployment tooling.
 
+use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -12,6 +13,8 @@ use nix_composefs::build::{build, build_source_dir, BuildOptions};
 use nix_composefs::checkout::{checkout, CheckoutOptions};
 use nix_composefs::gc::{gc, GcOptions};
 use nix_composefs::store::read_completion;
+
+mod oci;
 
 #[derive(Parser)]
 #[command(name = "nix-composefs", version, about)]
@@ -71,6 +74,10 @@ enum Commands {
     Checkout(CheckoutArgs),
     /// Garbage-collect unreferenced objects while keeping anchored images and hardlinked checkouts.
     Gc(GcArgs),
+    /// Serve composefs images and backing objects via a read-only OCI registry.
+    Serve(ServeArgs),
+    /// Prune retained OCI metadata while the registry is stopped.
+    PruneOciCache(PruneOciCacheArgs),
 }
 
 #[derive(Args)]
@@ -161,6 +168,28 @@ struct GcArgs {
     delete: bool,
 }
 
+#[derive(Args)]
+struct ServeArgs {
+    /// HTTP listen address; use a TLS/auth proxy for remote clients as needed.
+    #[arg(long, default_value = "127.0.0.1:5000")]
+    listen: SocketAddr,
+
+    /// Directory for retained OCI layers and tag history (default: <cas>/cache/oci).
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct PruneOciCacheArgs {
+    /// Retain this many recent publications per ref, plus this many latest releases.
+    #[arg(long)]
+    keep_releases: NonZeroUsize,
+
+    /// Cache directory used by the registry (default: <cas>/cache/oci).
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+}
+
 fn main() -> ExitCode {
     if let Err(e) = run() {
         eprintln!("nix-composefs: {e:#}");
@@ -210,6 +239,18 @@ fn run() -> Result<()> {
             ensure_no_top_level_flags(has_top_level, "gc")?;
             run_gc(cas, args.dry_run)
         }
+        Some(Commands::Serve(args)) => {
+            ensure_no_top_level_flags(has_top_level, "serve")?;
+            let cache = args.cache_dir.unwrap_or_else(|| cas.join("cache/oci"));
+            oci::serve(cas, cache, args.listen)
+        }
+        Some(Commands::PruneOciCache(args)) => {
+            ensure_no_top_level_flags(has_top_level, "prune-oci-cache")?;
+            let cache = args.cache_dir.unwrap_or_else(|| cas.join("cache/oci"));
+            let removed = oci::prune::run(&cache, args.keep_releases.get())?;
+            println!("OCI cache: pruned {removed} publication records");
+            Ok(())
+        }
         None => {
             if cli.gc {
                 return run_gc(cas, cli.dry_run);
@@ -223,7 +264,7 @@ fn run() -> Result<()> {
             Cli::command()
                 .error(
                     clap::error::ErrorKind::MissingRequiredArgument,
-                    "either `--image <IMAGE>` or a subcommand (`build`, `import`, `checkout`, `gc`) is required",
+                    "either `--image <IMAGE>` or a subcommand (`build`, `import`, `checkout`, `gc`, `serve`, `prune-oci-cache`) is required",
                 )
                 .exit();
         }
