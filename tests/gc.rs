@@ -336,3 +336,27 @@ fn gc_prunes_unanchored_direct_native_images() {
     assert!(!img_b.exists());
     assert!(list_object_files(&cas).is_empty());
 }
+
+#[test]
+fn gc_refuses_non_empty_streams_refs() {
+    let td = tempfile::tempdir().unwrap();
+    let cas = td.path().join("cas");
+    let unreferenced_obj = cas.join("objects/ab").join("cd".repeat(31));
+    std::fs::create_dir_all(unreferenced_obj.parent().unwrap()).unwrap();
+    std::fs::write(&unreferenced_obj, b"keep-me").unwrap();
+
+    let streams_refs = cas.join("streams/refs");
+    std::fs::create_dir_all(&streams_refs).unwrap();
+    std::fs::write(streams_refs.join("foo"), b"foreign-stream-ref").unwrap();
+
+    let err = gc(&GcOptions {
+        cas,
+        dry_run: false,
+    })
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("streams/refs"),
+        "unexpected error: {err:#}"
+    );
+    assert!(unreferenced_obj.exists());
+}

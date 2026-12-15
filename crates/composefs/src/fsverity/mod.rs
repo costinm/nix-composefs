@@ -261,18 +261,6 @@ pub fn measure_verity_with_fallback<H: FsVerityHashValue>(
     Ok(hasher.digest())
 }
 
-/// Check whether a file has fs-verity enabled, dispatching to the correct
-/// hash type based on the [`Algorithm`].
-///
-/// Returns `true` if verity is enabled, `false` if not (or if the filesystem
-/// does not support verity).
-pub(crate) fn has_verity(fd: impl AsFd, algorithm: Algorithm) -> Result<bool, MeasureVerityError> {
-    match algorithm {
-        Algorithm::Sha256 { .. } => Ok(measure_verity_opt::<Sha256HashValue>(fd)?.is_some()),
-        Algorithm::Sha512 { .. } => Ok(measure_verity_opt::<Sha512HashValue>(fd)?.is_some()),
-    }
-}
-
 /// Compare the fs-verity digest of the file versus the expected digest.
 ///
 /// This calls `measure_verity()` and verifies that the result is equal to the expected value.
@@ -300,12 +288,10 @@ pub fn ensure_verity_equal(
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeSet, io::Write, time::Duration};
+    use std::{collections::BTreeSet, io::Write, sync::LazyLock, time::Duration};
 
     use composefs_ioctls::test_utils_pub::CommandExt;
 
-    use once_cell::sync::Lazy;
-    use rand::RngExt;
     use rustix::{
         fd::OwnedFd,
         fs::{Mode, OFlags, open},
@@ -317,8 +303,8 @@ mod tests {
 
     use super::*;
 
-    static TEMPDIR: Lazy<TempDir> = Lazy::new(tempdir);
-    static TD_FD: Lazy<File> = Lazy::new(|| File::open(TEMPDIR.path()).unwrap());
+    static TEMPDIR: LazyLock<TempDir> = LazyLock::new(tempdir);
+    static TD_FD: LazyLock<File> = LazyLock::new(|| File::open(TEMPDIR.path()).unwrap());
 
     fn tempfile() -> File {
         tempfile_in(TEMPDIR.path()).unwrap()
@@ -457,17 +443,20 @@ mod tests {
         let mut txs = vec![];
         let mut jhs = vec![];
 
-        for _ in 0..threads {
+        for i in 0..threads {
             let (tx, rx) = std::sync::mpsc::channel();
             let jh = std::thread::spawn(move || {
-                let mut rng = rand::rng();
+                let mut state = (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
 
                 loop {
                     if rx.try_recv().is_ok() {
                         break;
                     }
 
-                    let delay = rng.random_range(DELAY_MIN..=DELAY_MAX);
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    let delay = DELAY_MIN + (state % (DELAY_MAX - DELAY_MIN + 1));
                     let delay = Duration::from_millis(delay);
                     // Use the test helper from composefs-ioctls which wraps the
                     // unsafe pre_exec call

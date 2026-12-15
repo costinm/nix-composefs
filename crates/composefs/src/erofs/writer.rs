@@ -47,7 +47,6 @@ use std::{
     os::unix::ffi::OsStrExt,
 };
 
-use log::trace;
 use xxhash_rust::xxh32::xxh32;
 use zerocopy::{Immutable, IntoBytes};
 
@@ -172,7 +171,7 @@ fn bytes_to_block_boundary(pos: u64) -> Option<u64> {
 /// both passes make identical choices and produce a structurally coherent image.
 #[cfg(test)]
 pub(crate) struct WriterFaults {
-    rng: rand::rngs::SmallRng,
+    state: u64,
     /// Skip the symlink block-boundary padding (produces a malformed image).
     pub skip_symlink_pad_rate: f64,
     /// Decisions recorded during the first pass; replayed during the second.
@@ -186,14 +185,24 @@ pub(crate) struct WriterFaults {
 #[cfg(test)]
 impl WriterFaults {
     pub fn new(seed: u64) -> Self {
-        use rand::SeedableRng;
         Self {
-            rng: rand::rngs::SmallRng::seed_from_u64(seed),
+            state: if seed == 0 {
+                0x9e37_79b9_7f4a_7c15
+            } else {
+                seed
+            },
             skip_symlink_pad_rate: 0.0,
             decisions: Vec::new(),
             replay_idx: 0,
             replaying: false,
         }
+    }
+
+    fn next_f64(&mut self) -> f64 {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        (self.state >> 11) as f64 / ((1u64 << 53) as f64)
     }
 
     /// Call between first and second pass to switch to replay mode.
@@ -208,8 +217,7 @@ impl WriterFaults {
             self.replay_idx += 1;
             decision
         } else {
-            use rand::RngExt;
-            let decision = self.rng.random::<f64>() < self.skip_symlink_pad_rate;
+            let decision = self.next_f64() < self.skip_symlink_pad_rate;
             self.decisions.push(decision);
             decision
         }
@@ -499,14 +507,12 @@ impl InodeXAttrs {
 
     fn write(&self, output: &mut impl Output, version: format::FormatVersion) {
         if self.filter != 0 {
-            trace!("  write xattrs block");
             output.write_struct(format::InodeXAttrHeader {
                 name_filter: (!self.filter).into(),
                 shared_count: self.shared.len() as u8,
                 ..Default::default()
             });
             for idx in &self.shared {
-                trace!("    shared {} @{}", idx, output.len());
                 let xattr_ref = match version.epoch() {
                     FormatEpoch::Epoch1 => output.get_xattr_v1(*idx),
                     FormatEpoch::Epoch2 => output.get_xattr_v2(*idx),
@@ -514,7 +520,6 @@ impl InodeXAttrs {
                 output.write(&xattr_ref.to_le_bytes());
             }
             for attr in &self.local {
-                trace!("    local @{}", output.len());
                 attr.write(output);
             }
         }
@@ -530,8 +535,6 @@ impl<'a> Directory<'a> {
         let mut n_bytes = 0u64;
         let mut nlink = 0;
 
-        trace!("Directory with {} items", entries.len());
-
         // The content of the directory is fixed at this point so we may as well split it into
         // blocks.  This lets us avoid measuring and re-measuring.
         for entry in entries.into_iter() {
@@ -539,8 +542,6 @@ impl<'a> Directory<'a> {
                 .try_into()
                 .unwrap();
             assert!(entry_size <= 4096);
-
-            trace!("    {:?}", entry.file_type);
 
             if matches!(entry.file_type, format::FileType::Directory) {
                 nlink += 1;
@@ -551,7 +552,6 @@ impl<'a> Directory<'a> {
                 rest.push(entry);
             } else {
                 // It won't fit, so we need to store the existing entries in a block.
-                trace!("    block {}", rest.len());
                 blocks.push(rest.into_boxed_slice());
 
                 // Start over
@@ -567,12 +567,6 @@ impl<'a> Directory<'a> {
             n_bytes = 0;
         }
 
-        trace!(
-            "  blocks {} inline {} inline_size {n_bytes}",
-            blocks.len(),
-            rest.len()
-        );
-
         let block_size: u64 = format::BLOCK_SIZE.into();
         let size = block_size * blocks.len() as u64 + n_bytes;
         Self {
@@ -584,16 +578,9 @@ impl<'a> Directory<'a> {
     }
 
     fn write_block(&self, output: &mut impl Output, block: &[DirEnt]) {
-        trace!("    write dir block {} @{}", block.len(), output.len());
         let mut nameofs = size_of::<format::DirectoryEntryHeader>() * block.len();
 
         for entry in block {
-            trace!(
-                "      entry {:?} name {} @{}",
-                entry.file_type,
-                nameofs,
-                output.len()
-            );
             let inode_idx = match entry.inode {
                 InodeRef::Known(idx) => idx,
                 InodeRef::Deferred(_) => panic!("all inodes must be resolved before writing"),
@@ -608,18 +595,11 @@ impl<'a> Directory<'a> {
         }
 
         for entry in block {
-            trace!("      name @{}", output.len());
             output.write(entry.name.as_bytes());
         }
     }
 
     fn write_inline(&self, output: &mut impl Output) {
-        trace!(
-            "  write inline len {} expected size {} of {}",
-            self.inline.len(),
-            self.size % 4096,
-            self.size
-        );
         self.write_block(output, &self.inline);
     }
 

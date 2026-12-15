@@ -1,14 +1,14 @@
 //! Garbage collection for composefs repositories and object stores.
 //!
 //! Collects unreferenced objects in `objects/xx/<digest>` while preserving:
-//! - Objects reachable from EROFS images anchored in `images/refs/**`,
-//!   `streams/refs/**`, or actively mounted/locked images (`flock`).
+//! - Objects reachable from EROFS images anchored in `images/refs/**`
+//!   or actively mounted/locked images (`flock`).
 //! - Any individual object in `objects/xx/<digest>` with `st_nlink > 1`
 //!   (files checked out externally via hardlinks, consistent with OSTree
 //!   bare hardlink checkouts) or an active `flock`.
 //!
 //! `meta.json` is strictly optional; defaults match `fsverity-sha256-12` and
-//! V1 EROFS images.
+//! V1 EROFS images. Refuses to run if a non-empty `streams/refs/` exists.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr, OsString};
@@ -22,7 +22,6 @@ use anyhow::{bail, Context, Result};
 use composefs::erofs::reader::collect_objects;
 use composefs::fsverity::{Algorithm, FsVerityHashValue, Sha256HashValue};
 use composefs::repository::read_repo_algorithm;
-use composefs::splitstream::SplitStreamReader;
 use rustix::fs::{
     accessat, flock, open, openat, readlinkat, statat, unlinkat, Access, AtFlags, Dir, FileType,
     FlockOperation, Mode, OFlags,
@@ -41,7 +40,7 @@ pub struct GcOptions {
 /// Garbage collection summary statistics.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GcReport {
-    /// Objects reachable from EROFS image anchors or streams.
+    /// Objects reachable from EROFS image anchors.
     pub objects_reachable: u64,
     /// Unreferenced objects kept solely because `st_nlink > 1` (checked out via hardlinks).
     pub objects_hardlinked_kept: u64,
@@ -55,8 +54,6 @@ pub struct GcReport {
     pub bytes_removed: u64,
     /// Broken or unanchored symlinks pruned from `images/` and `images/refs/`.
     pub images_pruned: u64,
-    /// Broken or unanchored symlinks pruned from `streams/` and `streams/refs/`.
-    pub streams_pruned: u64,
 }
 
 /// Run garbage collection against `opts.cas`.
@@ -119,11 +116,23 @@ pub fn gc(opts: &GcOptions) -> Result<GcReport> {
 
     let mut all_images: HashMap<String, Sha256HashValue> = HashMap::new();
     let mut direct_images: HashSet<String> = HashSet::new();
-    let mut image_ids: HashSet<Sha256HashValue> = HashSet::new();
-    let mut all_streams: HashMap<String, Sha256HashValue> = HashMap::new();
-    let mut id_to_stream_name: HashMap<Sha256HashValue, String> = HashMap::new();
 
     if has_repo_root {
+        if let Some(streams_fd) = open_optional_dir(&repo_fd, "streams")? {
+            if let Some(refs_fd) = open_optional_dir(&streams_fd, "refs")? {
+                for item in Dir::read_from(&refs_fd).context("reading streams/refs directory")? {
+                    let entry = item.context("reading streams/refs entry")?;
+                    let filename = entry.file_name();
+                    if filename != c"." && filename != c".." {
+                        bail!(
+                            "refusing to GC repository {:?} containing non-empty streams/refs/ (splitstreams are not supported)",
+                            opts.cas
+                        );
+                    }
+                }
+            }
+        }
+
         // 1. Collect images/ and images/refs/
         if let Some(images_fd) = open_optional_dir(&repo_fd, "images")? {
             let mut root_image_names = HashSet::new();
@@ -145,7 +154,6 @@ pub fn gc(opts: &GcOptions) -> Result<GcReport> {
                         if let Ok(id) = Sha256HashValue::from_object_pathname(target.as_bytes())
                             .or_else(|_| Sha256HashValue::from_hex(filename.to_bytes()))
                         {
-                            image_ids.insert(id.clone());
                             all_images.insert(name, id);
                         }
                     }
@@ -155,7 +163,6 @@ pub fn gc(opts: &GcOptions) -> Result<GcReport> {
                                 .to_string_lossy()
                                 .into_owned();
                             if let Ok(id) = Sha256HashValue::from_hex(filename.to_bytes()) {
-                                image_ids.insert(id.clone());
                                 all_images.insert(name.clone(), id);
                                 direct_images.insert(name);
                             } else {
@@ -230,64 +237,9 @@ pub fn gc(opts: &GcOptions) -> Result<GcReport> {
                 }
             }
         }
-
-        // 2. Collect streams/ and streams/refs/
-        if let Some(streams_fd) = open_optional_dir(&repo_fd, "streams")? {
-            let mut root_stream_names = HashSet::new();
-
-            for item in Dir::read_from(&streams_fd).context("reading streams/ directory")? {
-                let entry = item.context("reading streams/ entry")?;
-                let filename = entry.file_name();
-                if filename == c"." || filename == c".." || filename == c"refs" {
-                    continue;
-                }
-                let ftype = entry_file_type(&streams_fd, filename, entry.file_type())?;
-                if ftype == FileType::Symlink {
-                    let target = readlinkat(&streams_fd, filename, [])
-                        .with_context(|| format!("reading symlink streams/{filename:?}"))?;
-                    if let Ok(id) = Sha256HashValue::from_object_pathname(target.as_bytes()) {
-                        let name = OsStr::from_bytes(filename.to_bytes())
-                            .to_string_lossy()
-                            .into_owned();
-                        id_to_stream_name.insert(id.clone(), name.clone());
-                        all_streams.insert(name, id);
-                    }
-                }
-            }
-
-            if let Some(refs_fd) = open_optional_dir(&streams_fd, "refs")? {
-                walk_stream_refs(&refs_fd, "", &all_streams, &mut root_stream_names, &mut live_objects)?;
-            }
-
-            for (name, id) in &all_streams {
-                let is_locked = match objects_fd.as_ref() {
-                    Some(obj_dir) => is_object_locked(obj_dir, id)?,
-                    None => false,
-                };
-                if is_locked {
-                    root_stream_names.insert(name.clone());
-                }
-            }
-
-            if let Some(obj_dir) = objects_fd.as_ref() {
-                let mut walked_streams = HashSet::new();
-                for stream_name in root_stream_names {
-                    walk_stream(
-                        obj_dir,
-                        &all_streams,
-                        &id_to_stream_name,
-                        &image_ids,
-                        &stream_name,
-                        &mut walked_streams,
-                        &mut live_objects,
-                        &mut parsed_erofs_ids,
-                    )?;
-                }
-            }
-        }
     }
 
-    // 3. Sweep objects/00..ff/<62-hex>
+    // 2. Sweep objects/00..ff/<62-hex>
     let mut removed_objects = HashSet::new();
     if let Some(obj_dir) = objects_fd.as_ref() {
         for first_byte in 0x00..=0xffu8 {
@@ -347,17 +299,10 @@ pub fn gc(opts: &GcOptions) -> Result<GcReport> {
         }
     }
 
-    // 4. Clean up broken or unanchored symlinks in images/ and streams/
+    // 3. Clean up broken or unanchored symlinks in images/
     if has_repo_root {
         report.images_pruned =
             cleanup_category(&repo_fd, "images", &live_objects, &removed_objects, opts.dry_run)?;
-        report.streams_pruned = cleanup_category(
-            &repo_fd,
-            "streams",
-            &live_objects,
-            &removed_objects,
-            opts.dry_run,
-        )?;
     }
 
     Ok(report)
@@ -538,127 +483,6 @@ fn walk_image_refs(
             _ => {}
         }
     }
-    Ok(())
-}
-
-fn walk_stream_refs(
-    dirfd: &OwnedFd,
-    rel_prefix: &str,
-    all_streams: &HashMap<String, Sha256HashValue>,
-    root_stream_names: &mut HashSet<String>,
-    live_objects: &mut HashSet<Sha256HashValue>,
-) -> Result<()> {
-    for item in Dir::read_from(dirfd).context("reading streams/refs directory")? {
-        let entry = item.context("reading streams/refs entry")?;
-        let filename = entry.file_name();
-        if filename == c"." || filename == c".." {
-            continue;
-        }
-        let name_str = OsStr::from_bytes(filename.to_bytes())
-            .to_string_lossy()
-            .into_owned();
-        let rel_path = if rel_prefix.is_empty() {
-            name_str
-        } else {
-            format!("{rel_prefix}/{name_str}")
-        };
-        let ftype = entry_file_type(dirfd, filename, entry.file_type())?;
-        match ftype {
-            FileType::Directory => {
-                let subfd = openat(
-                    dirfd,
-                    filename,
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-                .with_context(|| format!("opening streams/refs/{rel_path}"))?;
-                walk_stream_refs(
-                    &subfd,
-                    &rel_path,
-                    all_streams,
-                    root_stream_names,
-                    live_objects,
-                )?;
-            }
-            FileType::Symlink => {
-                let target = readlinkat(dirfd, filename, [])
-                    .with_context(|| format!("reading symlink streams/refs/{rel_path}"))?;
-                if let Ok(id) = Sha256HashValue::from_object_pathname(target.as_bytes()) {
-                    live_objects.insert(id);
-                }
-                let target_path = Path::new(OsStr::from_bytes(target.as_bytes()));
-                if let Some(base) = target_path.file_name() {
-                    let base_str = base.to_string_lossy();
-                    if all_streams.contains_key(base_str.as_ref()) {
-                        root_stream_names.insert(base_str.into_owned());
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn walk_stream(
-    objects_fd: &OwnedFd,
-    all_streams: &HashMap<String, Sha256HashValue>,
-    id_to_stream_name: &HashMap<Sha256HashValue, String>,
-    image_ids: &HashSet<Sha256HashValue>,
-    stream_name: &str,
-    walked_streams: &mut HashSet<String>,
-    live_objects: &mut HashSet<Sha256HashValue>,
-    parsed_erofs_ids: &mut HashSet<Sha256HashValue>,
-) -> Result<()> {
-    if !walked_streams.insert(stream_name.to_owned()) {
-        return Ok(());
-    }
-    let Some(stream_id) = all_streams.get(stream_name) else {
-        return Ok(());
-    };
-    live_objects.insert(stream_id.clone());
-
-    let Some(fd) = open_object_optional(objects_fd, stream_id)? else {
-        return Ok(());
-    };
-    let mut reader = SplitStreamReader::<Sha256HashValue>::new(File::from(fd), None)
-        .with_context(|| format!("reading splitstream {stream_name}"))?;
-    reader
-        .get_object_refs(|obj_id| {
-            live_objects.insert(obj_id.clone());
-        })
-        .with_context(|| format!("collecting object refs from splitstream {stream_name}"))?;
-
-    let named_refs: Vec<Sha256HashValue> = reader
-        .iter_named_refs()
-        .map(|(_, obj_id)| obj_id.clone())
-        .collect();
-
-    for ref_id in named_refs {
-        live_objects.insert(ref_id.clone());
-        if let Some(next_stream) = id_to_stream_name.get(&ref_id) {
-            walk_stream(
-                objects_fd,
-                all_streams,
-                id_to_stream_name,
-                image_ids,
-                next_stream,
-                walked_streams,
-                live_objects,
-                parsed_erofs_ids,
-            )?;
-        } else if image_ids.contains(&ref_id) && !parsed_erofs_ids.contains(&ref_id) {
-            if let Some(img_fd) = open_object_optional(objects_fd, &ref_id)? {
-                let data = read_fd_bytes(img_fd)?;
-                collect_erofs_bytes(&data, live_objects).with_context(|| {
-                    format!("collecting objects for stream-linked image {ref_id:?}")
-                })?;
-                parsed_erofs_ids.insert(ref_id);
-            }
-        }
-    }
-
     Ok(())
 }
 

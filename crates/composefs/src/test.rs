@@ -1,24 +1,16 @@
 //! Test utilities for composefs.
 //!
 //! This module provides helpers for writing tests, including temporary
-//! directory allocation and repository initialization.
+//! directory allocation.
 //!
-//! These are test helpers (exposed for downstream crates' tests), so the
-//! diagnostics here intentionally go to stderr.
+//! These are test helpers, so the diagnostics here intentionally go to stderr.
 #![allow(clippy::print_stderr)]
 
-use std::{ffi::OsString, fs::create_dir_all, path::PathBuf, sync::Arc};
+use std::{ffi::OsString, fs::create_dir_all, path::PathBuf, sync::LazyLock};
 
-use once_cell::sync::Lazy;
-use rustix::fs::CWD;
 use tempfile::TempDir;
 
-use crate::{
-    fsverity::FsVerityHashValue,
-    repository::{Repository, RepositoryConfig},
-};
-
-static TMPDIR: Lazy<OsString> = Lazy::new(|| {
+static TMPDIR: LazyLock<OsString> = LazyLock::new(|| {
     if let Some(path) = std::env::var_os("CFS_TEST_TMPDIR") {
         eprintln!("temporary directory from $CFS_TEST_TMPDIR: {path:?}");
         path
@@ -50,55 +42,4 @@ pub fn tempdir() -> TempDir {
 #[cfg(test)]
 pub(crate) fn tempfile() -> std::fs::File {
     tempfile::tempfile_in(TMPDIR.as_os_str()).unwrap()
-}
-
-/// A test repository with its backing temporary directory.
-///
-/// The repository is configured in insecure mode so tests can run on
-/// filesystems that don't support fs-verity. The temporary directory
-/// is cleaned up when this struct is dropped.
-#[derive(Debug)]
-pub struct TestRepo<ObjectID: FsVerityHashValue> {
-    /// The repository, wrapped in Arc for sharing.
-    pub repo: Arc<Repository<ObjectID>>,
-    /// Path to the repository directory within the tempdir.
-    repo_path: PathBuf,
-    /// The backing temporary directory (kept alive for the repo's lifetime).
-    _tempdir: TempDir,
-}
-
-impl<ObjectID: FsVerityHashValue> TestRepo<ObjectID> {
-    /// Create a new test repository in insecure mode.
-    ///
-    /// The repository is created in a temporary directory and configured
-    /// to work without fs-verity support.
-    pub fn new() -> Self {
-        let dir = tempdir();
-        let repo_path = dir.path().join("repo");
-        let (repo, _) = Repository::init_path(
-            CWD,
-            &repo_path,
-            RepositoryConfig::new(ObjectID::ALGORITHM).set_insecure(),
-        )
-        .expect("initializing test repo");
-        Self {
-            repo: Arc::new(repo),
-            repo_path,
-            _tempdir: dir,
-        }
-    }
-
-    /// Returns the filesystem path of the repository root.
-    ///
-    /// Useful in tests that need to manipulate the on-disk layout directly
-    /// (e.g. corruption tests for fsck).
-    pub fn path(&self) -> &std::path::Path {
-        &self.repo_path
-    }
-}
-
-impl<ObjectID: FsVerityHashValue> Default for TestRepo<ObjectID> {
-    fn default() -> Self {
-        Self::new()
-    }
 }

@@ -23,6 +23,13 @@ This crate is a fork of the `composefs` crate from
 ## Changes from upstream `v0.9.2`
 
 - Replaced `openssl` in `src/digest.rs` with pure-Rust `sha2` (`0.10`).
+- Removed `splitstream` (`zstd` / `zstd-sys`), `Repository` (retaining only
+  `read_repo_algorithm` for optional `meta.json` reading), `progress`, and
+  `filesystem_ops` — making `crates/composefs` 100% pure Rust (zero C
+  dependencies, zero OpenSSL).
+- Dropped `fn-error-context`, `once_cell`, `log`, and `rand` from
+  `crates/composefs` (`std::sync::LazyLock` + explicit `.context(...)` /
+  small test PRNGs).
 - Dropped the unused `varlink` (`zlink-core`) feature and `src/varlink.rs`.
 - Removed heavy external test-only dev-dependencies (`cap-std`, `proptest`,
   `insta`, `similar-asserts`, `test-with`, `tokio-test`) while keeping core unit

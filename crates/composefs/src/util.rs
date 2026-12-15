@@ -1,30 +1,21 @@
 //! Utility functions and types used throughout the composefs crate.
 //!
 //! This module provides common functionality including error handling helpers,
-//! I/O utilities for reading data streams, SHA256 digest parsing, and
-//! filesystem operations like atomic symlink replacement.
+//! I/O utilities for reading data streams, and SHA256 digest parsing.
 
 use crate::digest::Digest;
-use rand::{RngExt, distr::Alphanumeric};
 use std::{
     io::{Error, ErrorKind, Read, Result},
-    os::{
-        fd::{AsFd, AsRawFd, OwnedFd},
-        unix::ffi::OsStrExt,
-    },
-    path::Path,
+    os::fd::{AsFd, AsRawFd},
 };
 
-use rustix::{
-    fs::{AtFlags, readlinkat, renameat, symlinkat, unlinkat},
-    io::{Errno, Result as ErrnoResult},
-};
+use rustix::io::{Errno, Result as ErrnoResult};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// Adapts a [`Digest`] hasher to implement [`std::io::Write`].
 ///
 /// This wrapper bridges the gap so that digest hashers can be used with
-/// APIs that accept `impl Write` (e.g. [`SplitStreamReader::cat`]).
+/// APIs that accept `impl Write`.
 #[derive(Debug)]
 pub struct DigestWrite<D: Digest>(pub D);
 
@@ -187,61 +178,6 @@ impl<T> ErrnoFilter<T> for ErrnoResult<T> {
             Err(err) => Err(err),
         }
     }
-}
-
-pub(crate) fn generate_tmpname(prefix: &str) -> String {
-    let rand_string: String = rand::rng()
-        .sample_iter(&Alphanumeric)
-        .take(12)
-        .map(char::from)
-        .collect();
-    format!("{prefix}{rand_string}")
-}
-
-pub(crate) fn replace_symlinkat(
-    target: impl AsRef<Path>,
-    dirfd: &OwnedFd,
-    name: impl AsRef<Path>,
-) -> ErrnoResult<()> {
-    let name = name.as_ref();
-    let target = target.as_ref();
-
-    // Step 1: try to create the symlink
-    if symlinkat(target, dirfd, name)
-        .filter_errno(Errno::EXIST)?
-        .is_some()
-    {
-        return Ok(());
-    };
-
-    // Step 2: the symlink already exists.  Maybe it already has the correct target?
-    if let Some(current_target) = readlinkat(dirfd, name, []).filter_errno(Errno::NOENT)?
-        && current_target.into_bytes() == target.as_os_str().as_bytes()
-    {
-        return Ok(());
-    }
-
-    // Step 3: full atomic replace path
-    for _ in 0..16 {
-        let tmp_name = generate_tmpname(".symlink-");
-        if symlinkat(target, dirfd, &tmp_name)
-            .filter_errno(Errno::EXIST)?
-            .is_none()
-        {
-            // This temporary filename already exists, try another
-            continue;
-        }
-
-        match renameat(dirfd, &tmp_name, dirfd, name) {
-            Ok(_) => return Ok(()),
-            Err(e) => {
-                let _ = unlinkat(dirfd, tmp_name, AtFlags::empty());
-                return Err(e);
-            }
-        }
-    }
-
-    Err(Errno::EXIST)
 }
 
 #[cfg(test)]

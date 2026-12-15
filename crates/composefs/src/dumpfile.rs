@@ -16,7 +16,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use fn_error_context::context;
 use rustix::fs::FileType;
 
 use crate::{
@@ -302,11 +301,10 @@ struct DumpfileWriter<'a, W: Write, ObjectID: FsVerityHashValue> {
     writer: &'a mut W,
 }
 
-#[context("Writing formatted line to dumpfile")]
 fn writeln_fmt(writer: &mut impl Write, f: impl Fn(&mut String) -> fmt::Result) -> Result<()> {
     let mut tmp = String::with_capacity(256);
-    f(&mut tmp)?;
-    Ok(writeln!(writer, "{tmp}")?)
+    f(&mut tmp).context("Writing formatted line to dumpfile")?;
+    writeln!(writer, "{tmp}").context("Writing formatted line to dumpfile")
 }
 
 impl<'a, W: Write, ObjectID: FsVerityHashValue> DumpfileWriter<'a, W, ObjectID> {
@@ -319,7 +317,6 @@ impl<'a, W: Write, ObjectID: FsVerityHashValue> DumpfileWriter<'a, W, ObjectID> 
         }
     }
 
-    #[context("Writing directory to dumpfile: {}", path.display())]
     fn write_dir(&mut self, path: &mut PathBuf, dir: &Directory<ObjectID>) -> Result<()> {
         // nlink is 2 + number of subdirectories
         // this is also true for the root dir since '..' is another self-ref
@@ -334,7 +331,8 @@ impl<'a, W: Write, ObjectID: FsVerityHashValue> DumpfileWriter<'a, W, ObjectID> 
 
         writeln_fmt(self.writer, |fmt| {
             write_directory(fmt, path, &dir.stat, nlink)
-        })?;
+        })
+        .with_context(|| format!("Writing directory to dumpfile: {}", path.display()))?;
 
         for (name, inode) in dir.sorted_entries() {
             path.push(name);
@@ -353,14 +351,14 @@ impl<'a, W: Write, ObjectID: FsVerityHashValue> DumpfileWriter<'a, W, ObjectID> 
         Ok(())
     }
 
-    #[context("Writing leaf to dumpfile: {}", path.display())]
     fn write_leaf(&mut self, path: &Path, leaf_id: LeafId) -> Result<()> {
         let nlink = self.nlink_map[leaf_id.0] as usize;
 
         if nlink > 1 {
             // This is a hardlink.  We need to handle that specially.
             if let Some(target) = self.hardlinks.get(&leaf_id) {
-                return writeln_fmt(self.writer, |fmt| write_hardlink(fmt, path, target));
+                return writeln_fmt(self.writer, |fmt| write_hardlink(fmt, path, target))
+                    .with_context(|| format!("Writing leaf to dumpfile: {}", path.display()));
             }
 
             // @path gets modified all the time, so take a copy
@@ -371,6 +369,7 @@ impl<'a, W: Write, ObjectID: FsVerityHashValue> DumpfileWriter<'a, W, ObjectID> 
         writeln_fmt(self.writer, |fmt| {
             write_leaf(fmt, path, &leaf.stat, &leaf.content, nlink)
         })
+        .with_context(|| format!("Writing leaf to dumpfile: {}", path.display()))
     }
 }
 

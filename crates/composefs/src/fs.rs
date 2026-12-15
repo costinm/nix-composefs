@@ -1,31 +1,30 @@
-//! Reading and writing filesystem trees to/from disk.
+//! Reading filesystem trees from disk into composefs representations.
 //!
-//! This module provides functionality to read filesystem structures from
-//! disk into composefs tree representations and write them back, including
-//! handling of hardlinks, extended attributes, and repository integration.
+//! This module provides functionality to scan filesystem structures from
+//! disk into composefs tree representations, including hardlink tracking,
+//! extended attributes, and content-addressed storage via [`FlatDigestStore`].
 
 use std::{
     collections::{BTreeMap, HashMap},
     ffi::{CStr, OsStr},
     fs::File,
-    io::{BufRead, Read, Write},
+    io::BufRead,
     mem::MaybeUninit,
     os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
     thread::available_parallelism,
 };
 
 use anyhow::{Context as _, Result, ensure};
-use fn_error_context::context;
 use rustix::{
     buffer::spare_capacity,
     fd::{AsFd, OwnedFd},
     fs::{
         AtFlags, CWD, Dir, FileType, Mode, OFlags, fstat, getxattr, linkat, listxattr, mkdirat,
-        mknodat, openat, readlinkat, symlinkat,
+        openat, readlinkat,
     },
-    io::{Errno, read},
+    io::read,
 };
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -36,10 +35,8 @@ use crate::{
     INLINE_CONTENT_MAX_V0,
     fsverity::{FsVerityHashValue, FsVerityHasher},
     generic_tree,
-    generic_tree::OciTransformOptions,
-    repository::Repository,
     shared_internals::IO_BUF_CAPACITY,
-    tree::{Directory, FileSystem, Inode, Leaf, LeafContent, RegularFile, Stat},
+    tree::{FileSystem, RegularFile},
     util::{create_tmpfile_in, proc_self_fd, reopen_tmpfile_ro},
 };
 
@@ -49,9 +46,8 @@ use crate::{
 
 /// An abstraction over content-addressed storage for file objects.
 ///
-/// Both [`Repository`] and the C-compatible [`FlatDigestStore`] implement
-/// this trait so that [`read_filesystem`] can write file content to either
-/// layout without duplicating the scanning logic.
+/// [`FlatDigestStore`] implements this trait so that [`read_filesystem_with_opts`]
+/// can compute fs-verity digests and optionally write file content to a store.
 pub trait ObjectStore<ObjectID: FsVerityHashValue>: Send + Sync {
     /// Store `fd` as an object, returning its verity digest.
     ///
@@ -63,22 +59,11 @@ pub trait ObjectStore<ObjectID: FsVerityHashValue>: Send + Sync {
     fn write_semaphore(&self) -> Arc<Semaphore>;
 }
 
-impl<ObjectID: FsVerityHashValue> ObjectStore<ObjectID> for Repository<ObjectID> {
-    fn ensure_object_from_fd(&self, fd: OwnedFd, size: u64) -> Result<ObjectID> {
-        self.ensure_object_from_fd(fd, size)
-    }
-
-    fn write_semaphore(&self) -> Arc<Semaphore> {
-        self.write_semaphore()
-    }
-}
-
 /// C-compatible flat digest store (`<store>/XX/DIGEST`).
 ///
 /// This mirrors the layout written by `mkcomposefs --digest-store` from the C
 /// implementation, where file objects live at `<store>/<first-byte-hex>/<full-hex-digest>`
-/// (e.g. `<store>/ab/abcdef01234...`).  This is distinct from the composefs-rs
-/// [`Repository`] layout which nests objects under an `objects/` subdirectory.
+/// (e.g. `<store>/ab/abcdef01234...`).
 ///
 /// The flat layout makes the digest store interchangeable with the C tooling.
 #[derive(Debug)]
@@ -87,7 +72,7 @@ pub struct FlatDigestStore {
     root: Arc<OwnedFd>,
     semaphore: Arc<Semaphore>,
     /// If true, fall back to userspace hashing when kernel fs-verity is
-    /// unavailable (e.g. tmpfs, overlayfs). Matches `Repository::insecure`.
+    /// unavailable (e.g. tmpfs, overlayfs).
     insecure: bool,
 }
 
@@ -98,7 +83,7 @@ impl FlatDigestStore {
     /// `insecure` enables userspace-hashing fallback when fs-verity is unavailable
     /// (e.g. on tmpfs or overlayfs). Set to `true` for CLI use where the filesystem
     /// may not support verity; set to `false` for strict security requirements.
-    pub fn open(path: &Path, concurrency: usize, insecure: bool) -> Result<Self> {
+    pub fn open(path: &std::path::Path, concurrency: usize, insecure: bool) -> Result<Self> {
         use rustix::fs::{Mode, mkdirat};
 
         match mkdirat(CWD, path, Mode::from_raw_mode(0o755)) {
@@ -237,8 +222,15 @@ impl<ObjectID: FsVerityHashValue> ObjectStore<ObjectID> for FlatDigestStore {
 
 /// Attempt to use O_TMPFILE + rename to atomically set file contents.
 /// Will fall back to a non-atomic write if the target doesn't support O_TMPFILE.
-#[context("Setting file contents for {}", name.to_string_lossy())]
-fn set_file_contents(dirfd: &OwnedFd, name: &OsStr, stat: &Stat, data: &[u8]) -> Result<()> {
+#[cfg(test)]
+fn set_file_contents(
+    dirfd: &OwnedFd,
+    name: &OsStr,
+    stat: &crate::tree::Stat,
+    data: &[u8],
+) -> Result<()> {
+    use std::io::Write as _;
+
     match openat(
         dirfd,
         ".",
@@ -259,7 +251,7 @@ fn set_file_contents(dirfd: &OwnedFd, name: &OsStr, stat: &Stat, data: &[u8]) ->
             )
             .with_context(|| format!("Failed to link tmpfile to {}", name.to_string_lossy()))?;
         }
-        Err(Errno::OPNOTSUPP) => {
+        Err(rustix::io::Errno::OPNOTSUPP) => {
             // vfat? yolo...
             let fd = openat(
                 dirfd,
@@ -272,97 +264,11 @@ fn set_file_contents(dirfd: &OwnedFd, name: &OsStr, stat: &Stat, data: &[u8]) ->
             f.write_all(data).context("Failed to write file data")?;
             f.sync_data().context("Failed to sync file data")?;
         }
-        Err(e) => Err(e)?,
+        Err(e) => Err(e).with_context(|| {
+            format!("Setting file contents for {}", name.to_string_lossy())
+        })?,
     }
     Ok(())
-}
-
-#[context("Writing directory {}", name.to_string_lossy())]
-fn write_directory<ObjectID: FsVerityHashValue>(
-    dir: &Directory<ObjectID>,
-    dirfd: &OwnedFd,
-    name: &OsStr,
-    fs: &FileSystem<ObjectID>,
-    repo: &Repository<ObjectID>,
-) -> Result<()> {
-    match mkdirat(dirfd, name, dir.stat.st_mode.into()) {
-        Ok(()) | Err(Errno::EXIST) => {}
-        Err(e) => Err(e)?,
-    }
-
-    let fd = openat(dirfd, name, OFlags::PATH | OFlags::DIRECTORY, 0.into())?;
-    write_directory_contents(dir, &fd, fs, repo)
-}
-
-#[context("Writing leaf {}", name.to_string_lossy())]
-fn write_leaf<ObjectID: FsVerityHashValue>(
-    leaf: &Leaf<ObjectID>,
-    dirfd: &OwnedFd,
-    name: &OsStr,
-    repo: &Repository<ObjectID>,
-) -> Result<()> {
-    let mode = leaf.stat.st_mode.into();
-
-    match &leaf.content {
-        LeafContent::Regular(RegularFile::Inline(data)) => {
-            set_file_contents(dirfd, name, &leaf.stat, data)?
-        }
-        LeafContent::Regular(
-            RegularFile::External(id, size) | RegularFile::ExternalNoVerity(id, size),
-        ) => {
-            let object = repo.open_object(id)?;
-            // TODO: make this better.  At least needs to be EINTR-safe.  Could even do reflink in some cases.
-            // Regardless we shouldn't read the whole file into memory.
-            let size = (*size).try_into().context("size overflow")?;
-            let mut buffer = vec![MaybeUninit::uninit(); size];
-            let (data, _) = read(object, &mut buffer)?;
-            set_file_contents(dirfd, name, &leaf.stat, data)?;
-        }
-        LeafContent::Regular(RegularFile::Sparse(..)) => {
-            set_file_contents(dirfd, name, &leaf.stat, &[])?;
-        }
-        LeafContent::BlockDevice(rdev) => mknodat(dirfd, name, FileType::BlockDevice, mode, *rdev)?,
-        LeafContent::CharacterDevice(rdev) => {
-            mknodat(dirfd, name, FileType::CharacterDevice, mode, *rdev)?
-        }
-        LeafContent::Socket => mknodat(dirfd, name, FileType::Socket, mode, 0)?,
-        LeafContent::Fifo => mknodat(dirfd, name, FileType::Fifo, mode, 0)?,
-        LeafContent::Symlink(target) => symlinkat(target.as_ref(), dirfd, name)?,
-    }
-
-    Ok(())
-}
-
-#[context("Writing directory contents")]
-fn write_directory_contents<ObjectID: FsVerityHashValue>(
-    dir: &Directory<ObjectID>,
-    fd: &OwnedFd,
-    fs: &FileSystem<ObjectID>,
-    repo: &Repository<ObjectID>,
-) -> Result<()> {
-    for (name, inode) in dir.entries() {
-        match inode {
-            Inode::Directory(dir) => write_directory(dir, fd, name, fs, repo),
-            Inode::Leaf(id, _) => write_leaf(fs.leaf(*id), fd, name, repo),
-        }?;
-    }
-
-    Ok(())
-}
-
-/// Writes a directory tree from composefs representation to a filesystem path.
-///
-/// Reconstructs the filesystem structure at the specified output directory,
-/// creating directories, files, symlinks, and device nodes as needed. External
-/// file content is read from the repository. Note that hardlinks are not supported.
-#[context("Writing to path {}", output_dir.display())]
-pub fn write_to_path<ObjectID: FsVerityHashValue>(
-    repo: &Repository<ObjectID>,
-    fs: &FileSystem<ObjectID>,
-    output_dir: &Path,
-) -> Result<()> {
-    let fd = openat(CWD, output_dir, OFlags::PATH | OFlags::DIRECTORY, 0.into())?;
-    write_directory_contents(&fs.root, &fd, fs, repo)
 }
 
 // ---------------------------------------------------------------------------
@@ -376,20 +282,20 @@ pub fn write_to_path<ObjectID: FsVerityHashValue>(
 /// which correctly reads xattrs from symlinks themselves.
 ///
 /// See <https://gist.github.com/allisonkarlitskaya/7a80f2ebb3314d80f45c653a1ba0e398>
-#[context("Reading extended attributes")]
 fn read_xattrs(fd: &OwnedFd) -> Result<BTreeMap<Box<OsStr>, Box<[u8]>>> {
     let filename = proc_self_fd(fd);
 
     let mut xattrs = BTreeMap::new();
 
     let mut names = [MaybeUninit::new(0); 65536];
-    let (names, _) = listxattr(&filename, &mut names)?;
+    let (names, _) = listxattr(&filename, &mut names).context("Reading extended attribute names")?;
 
     for name in names.split_inclusive(|c| *c == 0) {
         let mut buffer = [MaybeUninit::new(0); 65536];
         let name: &[u8] = name.as_bytes();
-        let name = CStr::from_bytes_with_nul(name)?;
-        let (value, _) = getxattr(&filename, name, &mut buffer)?;
+        let name = CStr::from_bytes_with_nul(name).context("Parsing extended attribute name")?;
+        let (value, _) = getxattr(&filename, name, &mut buffer)
+            .with_context(|| format!("Reading extended attribute {name:?}"))?;
         let key = Box::from(OsStr::from_bytes(name.to_bytes()));
         xattrs.insert(key, Box::from(value));
     }
@@ -398,9 +304,8 @@ fn read_xattrs(fd: &OwnedFd) -> Result<BTreeMap<Box<OsStr>, Box<[u8]>>> {
 }
 
 /// Read file metadata and verify the file type matches expectations.
-#[context("Getting file stats")]
 fn stat_fd(fd: &OwnedFd, ifmt: FileType) -> Result<(rustix::fs::Stat, generic_tree::Stat)> {
-    let buf = fstat(fd)?;
+    let buf = fstat(fd).context("Getting file stats")?;
 
     ensure!(
         FileType::from_raw_mode(buf.st_mode) == ifmt,
@@ -501,7 +406,6 @@ impl FilesystemScanner {
         })
     }
 
-    #[context("Scanning directory {}", name.to_string_lossy())]
     fn scan_directory(
         &mut self,
         dirfd: impl AsFd,
@@ -512,13 +416,18 @@ impl FilesystemScanner {
             name,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
-        )?;
+        )
+        .with_context(|| format!("Scanning directory {}", name.to_string_lossy()))?;
 
-        let (_, stat) = stat_fd(&fd, FileType::Directory)?;
+        let (_, stat) = stat_fd(&fd, FileType::Directory)
+            .with_context(|| format!("Scanning directory {}", name.to_string_lossy()))?;
         let mut entries = BTreeMap::new();
 
-        for item in Dir::read_from(&fd)? {
-            let entry = item?;
+        for item in Dir::read_from(&fd)
+            .with_context(|| format!("Scanning directory {}", name.to_string_lossy()))?
+        {
+            let entry =
+                item.with_context(|| format!("Scanning directory {}", name.to_string_lossy()))?;
             let child_name = OsStr::from_bytes(entry.file_name().to_bytes());
 
             if child_name == "." || child_name == ".." {
@@ -532,7 +441,6 @@ impl FilesystemScanner {
         Ok(generic_tree::Directory { stat, entries })
     }
 
-    #[context("Scanning inode {}", name.to_string_lossy())]
     fn scan_inode(
         &mut self,
         dirfd: &OwnedFd,
@@ -543,12 +451,13 @@ impl FilesystemScanner {
             let dir = self.scan_directory(dirfd, name)?;
             Ok(generic_tree::Inode::Directory(Box::new(dir)))
         } else {
-            let id = self.scan_leaf(dirfd, name, ifmt)?;
+            let id = self
+                .scan_leaf(dirfd, name, ifmt)
+                .with_context(|| format!("Scanning inode {}", name.to_string_lossy()))?;
             Ok(generic_tree::Inode::leaf(id))
         }
     }
 
-    #[context("Scanning leaf {}", name.to_string_lossy())]
     fn scan_leaf(
         &mut self,
         dirfd: &OwnedFd,
@@ -565,9 +474,11 @@ impl FilesystemScanner {
             name,
             oflags | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
-        )?;
+        )
+        .with_context(|| format!("Scanning leaf {}", name.to_string_lossy()))?;
 
-        let (buf, stat) = stat_fd(&fd, ifmt)?;
+        let (buf, stat) = stat_fd(&fd, ifmt)
+            .with_context(|| format!("Scanning leaf {}", name.to_string_lossy()))?;
 
         if self.hardlinks == HardlinkBehavior::Tracked {
             // NB: We could check `st_nlink > 1` to find out if we should track a file as a
@@ -581,19 +492,22 @@ impl FilesystemScanner {
             if let Some(&id) = self.inodes.get(&key) {
                 return Ok(id);
             }
-            let content = self.scan_leaf_content(fd, &buf)?;
+            let content = self
+                .scan_leaf_content(fd, &buf)
+                .with_context(|| format!("Scanning leaf {}", name.to_string_lossy()))?;
             let id = self.push_leaf(stat, content);
             self.inodes.insert(key, id);
             Ok(id)
         } else {
             // No deduplication: every path gets its own inode (i_nlink == 1),
             // matching the behaviour of the C mkcomposefs tool.
-            let content = self.scan_leaf_content(fd, &buf)?;
+            let content = self
+                .scan_leaf_content(fd, &buf)
+                .with_context(|| format!("Scanning leaf {}", name.to_string_lossy()))?;
             Ok(self.push_leaf(stat, content))
         }
     }
 
-    #[context("Reading leaf content")]
     fn scan_leaf_content(
         &mut self,
         fd: OwnedFd,
@@ -620,7 +534,8 @@ impl FilesystemScanner {
                     let size = buf.st_size.try_into().context("size overflow")?;
                     let mut buffer = Vec::with_capacity(size);
                     if buf.st_size > 0 {
-                        read(fd, spare_capacity(&mut buffer))?;
+                        read(fd, spare_capacity(&mut buffer))
+                            .context("Reading inline leaf content")?;
                     }
                     generic_tree::LeafContent::Regular(PendingFile::Inline(
                         buffer.into_boxed_slice(),
@@ -628,7 +543,7 @@ impl FilesystemScanner {
                 }
             }
             FileType::Symlink => {
-                let target = readlinkat(fd, "", [])?;
+                let target = readlinkat(fd, "", []).context("Reading symlink leaf content")?;
                 generic_tree::LeafContent::Symlink(OsStr::from_bytes(target.as_bytes()).into())
             }
             FileType::CharacterDevice => generic_tree::LeafContent::CharacterDevice(buf.st_rdev),
@@ -687,27 +602,6 @@ fn compute_verity_from_fd<ObjectID: FsVerityHashValue>(source: OwnedFd) -> Resul
 
 pub use crate::generic_tree::{CONTAINER_XATTR_ALLOWLIST, is_allowed_container_xattr};
 
-/// Read the contents of a file.
-pub fn read_file<ObjectID: FsVerityHashValue>(
-    file: &RegularFile<ObjectID>,
-    repo: &Repository<ObjectID>,
-) -> Result<Box<[u8]>> {
-    match file {
-        RegularFile::Inline(data) => Ok(data.clone()),
-        RegularFile::External(id, size) | RegularFile::ExternalNoVerity(id, size) => {
-            let capacity: usize = (*size).try_into().context("file too large for memory")?;
-            let mut data = Vec::with_capacity(capacity);
-            std::fs::File::from(repo.open_object(id)?).read_to_end(&mut data)?;
-            ensure!(
-                *size == data.len() as u64,
-                "File content doesn't have the expected length"
-            );
-            Ok(data.into_boxed_slice())
-        }
-        RegularFile::Sparse(..) => Ok(Box::new([])),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Async filesystem reading
 // ---------------------------------------------------------------------------
@@ -730,31 +624,6 @@ pub enum HardlinkBehavior {
     /// Treat every directory entry as an independent inode (i_nlink == 1),
     /// matching the default output of the C `mkcomposefs` tool.
     Break,
-}
-
-/// Load a filesystem tree from the given path, parallelizing verity
-/// computation and object storage across available cores.
-///
-/// The directory scan and verity computation run concurrently: as the
-/// scan discovers large files, they are immediately dispatched for
-/// verity hashing on the async runtime while the scan continues.
-///
-/// Hard links are deduplicated — each unique inode is processed only once.
-///
-/// If `repo` is `Some`, file objects are stored in the repository.
-/// If `None`, fsverity digests are computed without writing to disk.
-///
-/// An optional `semaphore` can be provided to override the default concurrency
-/// control. When `None`, the semaphore is derived from the repository (if any)
-/// or from [`available_parallelism`].
-pub async fn read_filesystem<ObjectID: FsVerityHashValue>(
-    dirfd: OwnedFd,
-    path: PathBuf,
-    repo: Option<Arc<Repository<ObjectID>>>,
-) -> Result<FileSystem<ObjectID>> {
-    let store: Option<Arc<dyn ObjectStore<ObjectID>>> =
-        repo.map(|r| r as Arc<dyn ObjectStore<ObjectID>>);
-    read_filesystem_impl(dirfd, path, store, None, HardlinkBehavior::Tracked).await
 }
 
 /// Options for [`read_filesystem_with_opts`].
@@ -789,13 +658,12 @@ impl<ObjectID: FsVerityHashValue> Default for ReadFilesystemOpts<ObjectID> {
     }
 }
 
-/// Like [`read_filesystem`] but with full control over store, concurrency, and
-/// hard-link behaviour.
+/// Load a filesystem tree from the given path, parallelizing verity
+/// computation and object storage across available cores.
 ///
-/// This is the preferred entry point when you need to supply a custom
-/// [`ObjectStore`] (e.g. [`FlatDigestStore`] for C-compatible `--digest-store`
-/// behaviour) and/or override the thread concurrency limit (e.g. to honour a
-/// user-supplied `--threads` argument).
+/// Supply an [`ObjectStore`] (e.g. [`FlatDigestStore`]) in [`ReadFilesystemOpts`]
+/// to store external objects while scanning, or leave `store` as `None` to
+/// compute fs-verity digests without writing to disk.
 pub async fn read_filesystem_with_opts<ObjectID: FsVerityHashValue>(
     dirfd: OwnedFd,
     path: PathBuf,
@@ -911,45 +779,10 @@ async fn read_filesystem_impl<ObjectID: FsVerityHashValue>(
     Ok(fs)
 }
 
-/// Like [`read_filesystem`] but filters extended attributes using
-/// the provided predicate before returning.
-pub async fn read_filesystem_filtered<ObjectID, F>(
-    dirfd: OwnedFd,
-    path: PathBuf,
-    repo: Option<Arc<Repository<ObjectID>>>,
-    xattr_filter: F,
-) -> Result<FileSystem<ObjectID>>
-where
-    ObjectID: FsVerityHashValue,
-    F: Fn(&OsStr) -> bool,
-{
-    let mut fs = read_filesystem(dirfd, path, repo)
-        .await
-        .context("Reading filtered filesystem")?;
-    fs.filter_xattrs(xattr_filter);
-    Ok(fs)
-}
-
-/// Load a container root filesystem from the given path.
-///
-/// Applies OCI transformations via [`FileSystem::transform_for_oci`],
-/// which includes filtering xattrs per `options.xattrs`.
-pub async fn read_container_root<ObjectID: FsVerityHashValue>(
-    dirfd: OwnedFd,
-    path: PathBuf,
-    repo: Option<Arc<Repository<ObjectID>>>,
-    options: &OciTransformOptions,
-) -> Result<FileSystem<ObjectID>> {
-    let mut fs = read_filesystem(dirfd, path, repo)
-        .await
-        .context("Reading container root")?;
-    fs.transform_for_oci(options)?;
-    Ok(fs)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tree::Stat;
     use rustix::fs::{CWD, openat};
 
     #[test]

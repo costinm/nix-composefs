@@ -30,44 +30,34 @@
 //! `trusted.overlay.redirect` xattrs telling overlayfs where to find them.
 //! Identical files across images are stored once on disk and shared in the
 //! Linux page cache.
-//!
-//! See the [`repository_format`] module for the on-disk layout.
 
 #![forbid(unsafe_code)]
-// This is a library: emit diagnostics via the `log` crate (or return them),
-// never by writing to the process's stdout/stderr. Genuinely-intentional
-// exceptions carry a local `#[allow]` with justification. Test code is exempt.
+// This is a library: return diagnostics rather than writing directly to
+// stdout/stderr. Genuinely-intentional exceptions carry a local `#[allow]`
+// with justification. Test code is exempt.
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 pub mod digest;
 pub mod dumpfile;
 pub mod dumpfile_parse;
 pub mod erofs;
-pub mod filesystem_ops;
 pub mod fs;
 pub mod fsverity;
 pub mod mount;
 pub mod mountcompat;
-pub mod progress;
 pub mod repository;
-pub use repository::ImageNotFound;
-pub mod splitstream;
 pub mod tree;
 pub mod util;
 
 #[cfg(doc)]
 pub mod erofs_format;
 pub mod generic_tree;
-#[cfg(doc)]
-pub mod repository_format;
-#[cfg(doc)]
-pub mod splitstream_format;
 #[cfg(any(test, feature = "test"))]
 pub mod test;
 
-/// Files with this many bytes or fewer are stored inline in the erofs image
-/// (and in splitstreams).  Files above this threshold are written to object
-/// storage and referenced via overlay metacopy xattrs.
+/// Files with this many bytes or fewer are stored inline in the erofs image.
+/// Files above this threshold are written to object storage and referenced via
+/// overlay metacopy xattrs.
 ///
 /// Changing this value is effectively a format break: it affects which files
 /// get fs-verity checksums (external) vs. which are stored directly (inline),

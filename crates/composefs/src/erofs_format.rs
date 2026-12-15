@@ -16,9 +16,7 @@
 //! `cfsctl init` defaults to V1; pass `--erofs-version 2` to select V2, or `--erofs-version 0`
 //! to match the plain (no-flags) default of the C `mkcomposefs` tool. Higher-level tools such as
 //! bootc initialize repositories with multiple formats enabled (V1 primary) so that images can be
-//! booted on RHEL9-era kernels that require the `composefs.digest=` karg — see
-//! [Generating multiple EROFS formats][crate::repository_format#generating-multiple-erofs-formats]
-//! for how that's configured.
+//! booted on RHEL9-era kernels that require the `composefs.digest=` karg.
 //!
 //! ## Format V0 and V1 — C `mkcomposefs` compatible
 //!
@@ -27,7 +25,7 @@
 //! `cfsctl` default) and matches C `mkcomposefs --min-version=1`. The `v1_erofs` ro-compat
 //! feature flag is written to `meta.json` when V1 is the primary format, so that tools without
 //! V1 support open the repository read-only; V0 is not covered by a compatibility flag of its
-//! own (see [`repository_format`][crate::repository_format] for how the format is recorded).
+//! own.
 //!
 //! **`composefs_version` field values:**
 //!
@@ -87,7 +85,7 @@
 //! cfsctl init --erofs-version 0  # V0 (plain C mkcomposefs compatible)
 //! ```
 //!
-//! The format is recorded in `meta.json` (see [`repository_format`][crate::repository_format])
+//! The format is recorded in `meta.json`
 //! in the `erofs_formats` field, which is authoritative. For backward compatibility with tools
 //! that predate that field, the `v1_erofs` ro-compat feature flag is also kept in sync: present
 //! means V1, absent means V2 (the legacy default). Tools that do not recognize the flag open the
