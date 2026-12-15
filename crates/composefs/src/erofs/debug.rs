@@ -349,7 +349,9 @@ impl<'img> ImageVisitor<'img> {
             image,
             visited: BTreeMap::new(),
         };
-        this.note(SegmentType::Header(image.header), None)?;
+        if image.composefs_header().is_some() {
+            this.note(SegmentType::Header(image.header), None)?;
+        }
         this.note(SegmentType::Superblock(image.sb), None)?;
 
         // Iterative traversal: push (nid, path) pairs rather than recursing.

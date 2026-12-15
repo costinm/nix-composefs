@@ -371,15 +371,17 @@ struct FilesystemScanner {
     leaves: Vec<generic_tree::Leaf<PendingFile>>,
     handler: ChannelHandler,
     hardlinks: HardlinkBehavior,
+    inline_max: usize,
 }
 
 impl FilesystemScanner {
-    fn new(handler: ChannelHandler, hardlinks: HardlinkBehavior) -> Self {
+    fn new(handler: ChannelHandler, hardlinks: HardlinkBehavior, inline_max: usize) -> Self {
         Self {
             inodes: HashMap::new(),
             leaves: Vec::new(),
             handler,
             hardlinks,
+            inline_max,
         }
     }
 
@@ -516,7 +518,8 @@ impl FilesystemScanner {
         let content = match FileType::from_raw_mode(buf.st_mode) {
             FileType::Directory | FileType::Unknown => unreachable!(),
             FileType::RegularFile => {
-                if buf.st_size > INLINE_CONTENT_MAX_V0 as i64 {
+                let file_size = u64::try_from(buf.st_size).context("size overflow")?;
+                if file_size > self.inline_max as u64 {
                     // Large file: record for deferred async processing
                     let key = FileDevIno {
                         dev: buf.st_dev,
@@ -524,16 +527,16 @@ impl FilesystemScanner {
                     };
                     // Ignore send errors — the receiver may have been
                     // dropped if the async side hit an error and cancelled.
-                    let _ = self.handler.tx.blocking_send((key, fd, buf.st_size as u64));
+                    let _ = self.handler.tx.blocking_send((key, fd, file_size));
                     generic_tree::LeafContent::Regular(PendingFile::External {
                         inode_key: key,
-                        size: buf.st_size as u64,
+                        size: file_size,
                     })
                 } else {
-                    // Small file: read inline
-                    let size = buf.st_size.try_into().context("size overflow")?;
+                    // Small / embedded file: read inline
+                    let size = usize::try_from(file_size).context("size overflow")?;
                     let mut buffer = Vec::with_capacity(size);
-                    if buf.st_size > 0 {
+                    if size > 0 {
                         read(fd, spare_capacity(&mut buffer))
                             .context("Reading inline leaf content")?;
                     }
@@ -636,6 +639,9 @@ pub struct ReadFilesystemOpts<ObjectID: FsVerityHashValue> {
     pub semaphore: Option<Arc<Semaphore>>,
     /// Controls how hard links are handled during the scan.
     pub hardlinks: HardlinkBehavior,
+    /// Regular files up to this byte size are embedded inline in the EROFS tree
+    /// instead of referencing external objects (defaults to [`INLINE_CONTENT_MAX_V0`]).
+    pub inline_max: usize,
 }
 
 impl<ObjectID: FsVerityHashValue> std::fmt::Debug for ReadFilesystemOpts<ObjectID> {
@@ -644,6 +650,7 @@ impl<ObjectID: FsVerityHashValue> std::fmt::Debug for ReadFilesystemOpts<ObjectI
             .field("store", &self.store.as_ref().map(|_| "<store>"))
             .field("semaphore", &self.semaphore)
             .field("hardlinks", &self.hardlinks)
+            .field("inline_max", &self.inline_max)
             .finish()
     }
 }
@@ -654,6 +661,7 @@ impl<ObjectID: FsVerityHashValue> Default for ReadFilesystemOpts<ObjectID> {
             store: None,
             semaphore: None,
             hardlinks: HardlinkBehavior::Tracked,
+            inline_max: INLINE_CONTENT_MAX_V0,
         }
     }
 }
@@ -669,7 +677,15 @@ pub async fn read_filesystem_with_opts<ObjectID: FsVerityHashValue>(
     path: PathBuf,
     opts: ReadFilesystemOpts<ObjectID>,
 ) -> Result<FileSystem<ObjectID>> {
-    read_filesystem_impl(dirfd, path, opts.store, opts.semaphore, opts.hardlinks).await
+    read_filesystem_impl(
+        dirfd,
+        path,
+        opts.store,
+        opts.semaphore,
+        opts.hardlinks,
+        opts.inline_max,
+    )
+    .await
 }
 
 async fn read_filesystem_impl<ObjectID: FsVerityHashValue>(
@@ -678,6 +694,7 @@ async fn read_filesystem_impl<ObjectID: FsVerityHashValue>(
     store: Option<Arc<dyn ObjectStore<ObjectID>>>,
     semaphore_override: Option<Arc<Semaphore>>,
     hardlinks: HardlinkBehavior,
+    inline_max: usize,
 ) -> Result<FileSystem<ObjectID>> {
     let semaphore = semaphore_override.unwrap_or_else(|| {
         store
@@ -711,7 +728,7 @@ async fn read_filesystem_impl<ObjectID: FsVerityHashValue>(
     // items over the channel as files are discovered.
     tasks.spawn_blocking(move || {
         let handler = ChannelHandler { tx };
-        let mut scanner = FilesystemScanner::new(handler, hardlinks);
+        let mut scanner = FilesystemScanner::new(handler, hardlinks, inline_max);
         let fs = scanner
             .scan(&dirfd, path.as_os_str())
             .with_context(|| format!("Async reading filesystem from {}", path.display()))?;
@@ -861,6 +878,54 @@ mod tests {
             content.len() as u64,
         )?;
         assert_eq!(id, id2);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_read_filesystem_custom_inline_max() -> Result<()> {
+        use crate::{
+            erofs::{
+                reader::Image,
+                writer::{ErofsOptions, ValidatedFileSystem, mkfs_erofs_with_options},
+            },
+            fsverity::Sha256HashValue,
+            generic_tree::LeafContent,
+            tree::RegularFile,
+        };
+
+        let td = tempfile::tempdir()?;
+        let payload: Vec<u8> = (0..5120).map(|i| (i & 0xff) as u8).collect();
+        std::fs::write(td.path().join("big.bin"), &payload)?;
+
+        let dirfd = openat(
+            CWD,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let fs = read_filesystem_with_opts::<Sha256HashValue>(
+            dirfd,
+            td.path().to_path_buf(),
+            ReadFilesystemOpts {
+                inline_max: usize::MAX,
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        let bid = fs.root.leaf_id(OsStr::new("big.bin"))?;
+        match &fs.leaf(bid).content {
+            LeafContent::Regular(RegularFile::Inline(data)) => assert_eq!(data.as_ref(), &payload),
+            other => panic!("expected RegularFile::Inline, got {other:?}"),
+        }
+
+        let validated = ValidatedFileSystem::new(fs)?;
+        let image = mkfs_erofs_with_options(&validated, &ErofsOptions::default());
+        let img = Image::open(&image)?.validate_erofs()?;
+        let nid = img.lookup_path(std::path::Path::new("/big.bin"))?.unwrap();
+        let inode = img.inode(nid)?;
+        assert_eq!(img.read_file_data(&inode)?, payload);
 
         Ok(())
     }

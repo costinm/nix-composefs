@@ -34,6 +34,20 @@ This crate is a fork of the `composefs` crate from
 - Removed heavy external test-only dev-dependencies (`cap-std`, `proptest`,
   `insta`, `similar-asserts`, `test-with`, `tokio-test`) while keeping core unit
   tests running with `std` / `tempfile` / `tokio`.
+- Dropped `dumpfile`, `dumpfile_parse`, `erofs_format`, and `serde_repr`.
+- Removed C `mkcomposefs` V0/V1/V2 epoch split, 256-entry whiteout stub table,
+  and V1 whiteout escaping.
+- Exposed Linux kernel EROFS features via `ErofsOptions` (`uuid`, `volume_name`,
+  `build_time`, CRC32C `SB_CHKSUM`, compact/extended inodes, arbitrary-size
+  `FlatPlain`/`FlatInline` files, optional `ComposefsHeader`) and generalized
+  `erofs::reader::Image` to read arbitrary uncompressed kernel EROFS images.
+
+## TODO
+
+- `mtree` text inspect / export (paths, POSIX metadata, inode/nlink, kernel
+  xattrs, fs-verity digest — without file SHA-256) and supplemental metadata
+  overlay (`uid`/`gid`/`mode`/`security.capability`/`security.selinux`/ACLs)
+  for rootless builds.
 
 ## License
 

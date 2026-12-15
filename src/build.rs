@@ -8,8 +8,8 @@
 //!      SHA-256 digest (enabling kernel fs-verity when supported, or falling back
 //!      to userspace digest calculation).
 //!   2. Small files (<= 64 bytes) are inlined in the EROFS image.
-//!   3. The merged tree is validated and written as a V1 (C-compatible)
-//!      EROFS image into `objects/xx/<digest>`, linked at `images/<digest>`
+//!   3. The merged tree is validated and written as an EROFS composefs
+//!      image into `objects/xx/<digest>`, linked at `images/<digest>`
 //!      and `images/refs/<image>`. No `meta.json` is required or created.
 
 use std::collections::{BTreeMap, HashSet};
@@ -26,7 +26,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{bail, ensure, Context, Result};
-use composefs::erofs::format::FormatVersion;
 use composefs::erofs::writer::{mkfs_erofs_with_redirect, RedirectMode, ValidatedFileSystem};
 use composefs::fs::{
     read_filesystem_with_opts, FlatDigestStore, HardlinkBehavior, ObjectStore, ReadFilesystemOpts,
@@ -453,7 +452,7 @@ fn select_copy_object_store(
     }
 }
 
-/// Build a V1 EROFS composefs image and populate its `<cas>/objects` digest store
+/// Build a composefs EROFS image and populate its `<cas>/objects` digest store
 /// from a Nix store closure.
 pub fn build(completion: &[StorePath], opts: &BuildOptions) -> Result<BuildReport> {
     let started = Instant::now();
@@ -528,7 +527,7 @@ pub fn build(completion: &[StorePath], opts: &BuildOptions) -> Result<BuildRepor
     Ok(report)
 }
 
-/// Build a V1 EROFS composefs image and populate its `<cas>/objects` digest store
+/// Build a composefs EROFS image and populate its `<cas>/objects` digest store
 /// from an arbitrary source directory (not tied to `/nix/store`).
 pub fn build_source_dir(source: &Path, opts: &BuildOptions) -> Result<BuildReport> {
     let started = Instant::now();
@@ -571,6 +570,7 @@ pub fn build_source_dir(source: &Path, opts: &BuildOptions) -> Result<BuildRepor
                     store: Some(obj_store),
                     semaphore: None,
                     hardlinks: HardlinkBehavior::Tracked,
+                    ..Default::default()
                 },
             ))
             .with_context(|| format!("scanning source directory {:?}", source))?;
@@ -586,6 +586,7 @@ pub fn build_source_dir(source: &Path, opts: &BuildOptions) -> Result<BuildRepor
                     store: Some(obj_store),
                     semaphore: None,
                     hardlinks: HardlinkBehavior::Tracked,
+                    ..Default::default()
                 },
             ))
             .with_context(|| format!("scanning source directory {:?}", source))?;
@@ -714,7 +715,7 @@ fn publish_tree(
     } else {
         RedirectMode::Cas
     };
-    let image = mkfs_erofs_with_redirect(&validated, FormatVersion::V1, redirect);
+    let image = mkfs_erofs_with_redirect(&validated, redirect);
     if native_redirects {
         write_image_direct(cas_path, cas_fd, image_name, &image)
             .context("recording native image in composefs repository")?;
@@ -1141,6 +1142,7 @@ fn scan_completion(
                     store: Some(Arc::clone(cas)),
                     semaphore: None,
                     hardlinks: HardlinkBehavior::Tracked,
+                    ..Default::default()
                 },
             ))
             .with_context(|| format!("scanning store entry {entry}"))?;

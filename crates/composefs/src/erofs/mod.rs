@@ -1,7 +1,10 @@
-//! EROFS (Enhanced Read-Only File System) format support for composefs.
+//! EROFS (Enhanced Read-Only File System) format support.
 //!
-//! This module provides functionality to read and write EROFS filesystem images,
-//! which are used as the underlying storage format for composefs images.
+//! Provides pure-Rust zero-copy reading ([`reader`]), two-pass kernel EROFS
+//! image generation ([`writer`]), structural byte-level inspection ([`debug`]),
+//! on-disk format primitives ([`format`]), and optional overlayfs/fs-verity
+//! composefs metadata helpers ([`composefs`]).
+// TODO: Add `mtree` text inspect/export (paths, POSIX attrs, inode/nlink, kernel xattrs, fs-verity digest).
 
 pub mod composefs;
 pub mod debug;

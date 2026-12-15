@@ -19,12 +19,11 @@ use super::{
     format::{
         self, BLOCK_BITS, COMPOSEFS_MAGIC, COMPOSEFS_VERSION, COMPOSEFS_VERSION_V0,
         COMPOSEFS_VERSION_V1, CompactInodeHeader, ComposefsHeader, DataLayout,
-        DirectoryEntryHeader, ExtendedInodeHeader, InodeXAttrHeader, MAGIC_V1, ModeField, S_IFBLK,
-        S_IFCHR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, Superblock, VERSION, XATTR_PREFIXES,
-        XAttrHeader,
+        DirectoryEntryHeader, EROFS_SUPER_OFFSET, ExtendedInodeHeader, InodeXAttrHeader,
+        MAGIC_V1, ModeField, S_IFBLK, S_IFCHR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK,
+        Superblock, VERSION, XATTR_PREFIXES, XAttrHeader,
     },
 };
-use crate::MAX_INLINE_CONTENT;
 use crate::fsverity::FsVerityHashValue;
 use crate::generic_tree::LeafId;
 use crate::tree;
@@ -75,7 +74,27 @@ pub trait InodeHeader {
                     })?;
                     size % block_size
                 }
-                DataLayout::ChunkBased => 4,
+                DataLayout::ChunkBased => {
+                    let size = self.size();
+                    if size == 0 {
+                        0
+                    } else {
+                        let fmt = self.u();
+                        let unit: usize = if fmt & 0x20 != 0 { 8 } else { 4 };
+                        let chunkbits = u32::from(blkszbits) + (fmt & 0x1f);
+                        let chunks = if chunkbits >= 64 {
+                            1
+                        } else {
+                            size.div_ceil(1u64 << chunkbits)
+                        };
+                        let max_inline_chunks = (block_size / unit) as u64;
+                        if chunks > max_inline_chunks {
+                            0
+                        } else {
+                            (chunks as usize) * unit
+                        }
+                    }
+                }
             })
     }
 
@@ -424,17 +443,23 @@ impl<'img> Image<'img> {
         let header = ComposefsHeader::ref_from_prefix(image)
             .map_err(|_| ErofsReaderError::InvalidImage("cannot parse header".into()))?
             .0;
-        let sb_data = image.get(1024..).ok_or_else(|| {
+        let sb_data = image.get(EROFS_SUPER_OFFSET..).ok_or_else(|| {
             ErofsReaderError::InvalidImage("image too small for superblock".into())
         })?;
         let sb = Superblock::ref_from_prefix(sb_data)
             .map_err(|_| ErofsReaderError::InvalidImage("cannot parse superblock".into()))?
             .0;
-        let blkszbits = sb.blkszbits;
-        if blkszbits as u32 >= usize::BITS {
+        if sb.magic != MAGIC_V1 {
             return Err(ErofsReaderError::InvalidImage(format!(
-                "blkszbits {blkszbits} >= platform word size {}",
-                usize::BITS
+                "bad EROFS magic: expected {:#x}, got {:#x}",
+                MAGIC_V1.get(),
+                sb.magic.get(),
+            )));
+        }
+        let blkszbits = sb.blkszbits;
+        if !(9..=16).contains(&blkszbits) {
+            return Err(ErofsReaderError::InvalidImage(format!(
+                "unsupported blkszbits {blkszbits} (expected 9..=16)",
             )));
         }
         let block_size = 1usize << blkszbits;
@@ -462,23 +487,92 @@ impl<'img> Image<'img> {
         })
     }
 
+    /// Returns the EROFS superblock.
+    pub fn superblock(&self) -> &'img Superblock {
+        self.sb
+    }
+
+    /// Returns the composefs header if one is present at byte offset 0.
+    pub fn composefs_header(&self) -> Option<&'img ComposefsHeader> {
+        (self.header.magic == COMPOSEFS_MAGIC).then_some(self.header)
+    }
+
+    /// Returns the 16-byte filesystem UUID from the superblock.
+    pub fn uuid(&self) -> [u8; 16] {
+        self.sb.uuid
+    }
+
+    /// Returns the superblock volume label with trailing NUL bytes stripped.
+    pub fn volume_name(&self) -> &'img [u8] {
+        let raw = &self.sb.volume_name;
+        let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        &raw[..len]
+    }
+
+    /// Verifies the superblock CRC32C checksum when `FEATURE_COMPAT_SB_CHKSUM` is set.
+    pub fn verify_superblock_checksum(&self) -> Result<(), ErofsReaderError> {
+        if self.sb.feature_compat.get() & format::FEATURE_COMPAT_SB_CHKSUM != 0 {
+            let expected = self.sb.checksum.get();
+            let actual =
+                format::erofs_superblock_checksum(self.image, self.blkszbits).ok_or_else(|| {
+                    ErofsReaderError::InvalidImage(
+                        "image too short for superblock checksum verification".into(),
+                    )
+                })?;
+            if actual != expected {
+                return Err(ErofsReaderError::InvalidImage(format!(
+                    "bad superblock checksum: expected {expected:#010x}, computed {actual:#010x}",
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates that this EROFS image uses only features supported by our pure-Rust reader
+    /// (uncompressed EROFS with optional `CHUNKED_FILE`, plus superblock CRC32C verification).
+    ///
+    /// Unlike [`Self::restrict_to_composefs`], this accepts standard kernel EROFS images
+    /// without requiring a composefs header.
+    pub fn validate_erofs(self) -> Result<Self, ErofsReaderError> {
+        let incompat = self.sb.feature_incompat.get();
+        let unsupported_incompat = incompat & !format::FEATURE_INCOMPAT_CHUNKED_FILE;
+        if unsupported_incompat != 0 {
+            return Err(ErofsReaderError::InvalidImage(format!(
+                "unsupported feature_incompat flags: {unsupported_incompat:#x}",
+            )));
+        }
+        if self.sb.available_compr_algs.get() != 0 {
+            return Err(ErofsReaderError::InvalidImage(
+                "EROFS compression is not supported".into(),
+            ));
+        }
+        if self.sb.extra_devices.get() != 0 {
+            return Err(ErofsReaderError::InvalidImage(format!(
+                "EROFS multi-device is not supported (extra_devices={})",
+                self.sb.extra_devices.get(),
+            )));
+        }
+        if self.sb.packed_nid.get() != 0 {
+            return Err(ErofsReaderError::InvalidImage(format!(
+                "EROFS packed inodes are not supported (packed_nid={})",
+                self.sb.packed_nid.get(),
+            )));
+        }
+        if self.sb.xattr_prefix_count != 0 {
+            return Err(ErofsReaderError::InvalidImage(format!(
+                "EROFS long xattr prefixes are not supported (count={})",
+                self.sb.xattr_prefix_count,
+            )));
+        }
+        self.verify_superblock_checksum()?;
+        Ok(self)
+    }
+
     /// Enable composefs-specific validation.
     ///
-    /// Composefs images are metadata-only EROFS images with well-known
-    /// structural constraints.  When enabled, the parser enforces:
-    ///
-    /// Checked eagerly (in this method):
-    /// - Composefs header magic and version fields
-    /// - EROFS superblock magic and `blkszbits == 12`
-    /// - No unsupported EROFS features (compression, multi-device,
-    ///   fragments, 48-bit addressing, metabox, etc.)
-    /// - `meta_blkaddr == 0`, `extslots == 0`, `packed_nid == 0`
-    /// - No custom xattr prefixes
-    ///
-    /// Checked during inode traversal (`inode_blocks`, `erofs_to_filesystem`):
-    /// - For non-ChunkBased inodes, `size` must not exceed the image size
-    /// - Inline regular files must be ≤ `MAX_INLINE_CONTENT` (512 bytes)
-    /// - Metacopy xattrs must be well-formed when present
+    /// Validates the composefs header, legacy composefs invariants (`blkszbits == 12`,
+    /// `meta_blkaddr == 0`, `extslots == 0`, no unsupported features), and superblock
+    /// checksum when present.
     pub fn restrict_to_composefs(mut self) -> Result<Self, ErofsReaderError> {
         // Validate composefs header
         if self.header.magic != COMPOSEFS_MAGIC {
@@ -495,11 +589,6 @@ impl<'img> Image<'img> {
                 self.header.version.get(),
             )));
         }
-        // Reject unknown composefs versions.
-        //   0 = V1 (C-compatible, no user whiteouts)
-        //   1 = V1 (C-compatible, user whiteouts present — C bumps version when it
-        //           encounters a char-device-rdev-0 entry in the input tree)
-        //   2 = V2 (Rust-native format)
         let cv = self.header.composefs_version.get();
         if cv != COMPOSEFS_VERSION.get()
             && cv != COMPOSEFS_VERSION_V1.get()
@@ -511,14 +600,6 @@ impl<'img> Image<'img> {
             )));
         }
 
-        // Validate EROFS superblock magic
-        if self.sb.magic != MAGIC_V1 {
-            return Err(ErofsReaderError::InvalidImage(format!(
-                "bad EROFS magic: expected {:#x}, got {:#x}",
-                MAGIC_V1.get(),
-                self.sb.magic.get(),
-            )));
-        }
         if self.blkszbits != BLOCK_BITS {
             return Err(ErofsReaderError::InvalidImage(format!(
                 "composefs requires blkszbits={BLOCK_BITS}, got {}",
@@ -536,8 +617,7 @@ impl<'img> Image<'img> {
         }
 
         // Reject all feature_incompat flags except CHUNKED_FILE (used for
-        // external files).  This blocks compression, multi-device, fragments,
-        // 48-bit addressing, metabox, and any future features.
+        // external files).
         let incompat = self.sb.feature_incompat.get();
         let unsupported_incompat = incompat & !format::FEATURE_INCOMPAT_CHUNKED_FILE;
         if unsupported_incompat != 0 {
@@ -546,14 +626,12 @@ impl<'img> Image<'img> {
             )));
         }
 
-        // composefs is uncompressed
         if self.sb.available_compr_algs.get() != 0 {
             return Err(ErofsReaderError::InvalidImage(
                 "composefs does not support compression".into(),
             ));
         }
 
-        // No multi-device support
         if self.sb.extra_devices.get() != 0 {
             return Err(ErofsReaderError::InvalidImage(format!(
                 "composefs does not support multi-device (extra_devices={})",
@@ -561,7 +639,6 @@ impl<'img> Image<'img> {
             )));
         }
 
-        // No superblock extension slots
         if self.sb.extslots != 0 {
             return Err(ErofsReaderError::InvalidImage(format!(
                 "composefs does not support extslots (extslots={})",
@@ -569,7 +646,6 @@ impl<'img> Image<'img> {
             )));
         }
 
-        // No packed/fragment inode
         if self.sb.packed_nid.get() != 0 {
             return Err(ErofsReaderError::InvalidImage(format!(
                 "composefs does not support packed inodes (packed_nid={})",
@@ -577,7 +653,6 @@ impl<'img> Image<'img> {
             )));
         }
 
-        // Inodes start in block 0 (shared with the superblock)
         if self.sb.meta_blkaddr.get() != 0 {
             return Err(ErofsReaderError::InvalidImage(format!(
                 "composefs requires meta_blkaddr=0, got {}",
@@ -585,7 +660,6 @@ impl<'img> Image<'img> {
             )));
         }
 
-        // No custom xattr prefixes
         if self.sb.xattr_prefix_count != 0 {
             return Err(ErofsReaderError::InvalidImage(format!(
                 "composefs does not support custom xattr prefixes (count={})",
@@ -593,6 +667,7 @@ impl<'img> Image<'img> {
             )));
         }
 
+        self.verify_superblock_checksum()?;
         self.composefs_restricted = true;
         Ok(self)
     }
@@ -737,203 +812,21 @@ impl<'img> Image<'img> {
         Ok(range)
     }
 
-    /// Performs a full structural fsck of the image metadata by traversing the
-    /// entire inode tree.
+    /// Performs a structural integrity check of the EROFS image metadata.
     ///
-    /// This is separate from [`Self::restrict_to_composefs`], which only checks
-    /// superblock and header fields without any traversal.  Call this when you
-    /// want a thorough integrity check (e.g. during repository fsck) rather than
-    /// just the cheap open-time validation.
-    ///
-    /// Currently checks:
-    /// - V1 images: no FlatInline symlink inode has a block-boundary layout that
-    ///   old Linux kernels (< 6.12) would reject with `EFSCORRUPTED` (`EUCLEAN`).
-    /// - Epoch-invariant rules (see [`Self::validate_epoch_invariants`]).
+    /// Verifies the superblock CRC32C checksum (if `FEATURE_COMPAT_SB_CHKSUM`
+    /// is enabled) and checks that no `FlatInline` symlink crosses a block
+    /// boundary in a way older Linux kernels (< 6.12) reject with `EFSCORRUPTED`.
     pub fn fsck_metadata(&self) -> Result<(), ErofsReaderError> {
-        self.validate_v1_inline_layout()?;
-        self.validate_epoch_invariants()
+        self.verify_superblock_checksum()?;
+        self.validate_inline_layout()
     }
 
-    /// Validates epoch-invariant structural rules that must hold for every
-    /// well-formed composefs image depending on its format epoch.
-    ///
-    /// **Epoch1** (`composefs_version` 0 or 1 — compact inodes, BFS, whiteout table):
-    /// 1. The root directory must contain exactly 256 entries with 2-hex-char names
-    ///    (the whiteout stub table slots, 00–ff).  Each slot may be occupied by
-    ///    either a native whiteout stub (char-device rdev=0,0), an escaped whiteout
-    ///    (regular file + `trusted.overlay.overlay.whiteout` xattr), or a
-    ///    pre-existing user entry that shadowed the stub during image creation.
-    /// 2. No native whiteout (char-device rdev=0,0) may appear outside the root
-    ///    stub table.
-    ///
-    /// **Epoch2** (`composefs_version` 2 — extended inodes, DFS, no whiteout table):
-    /// 1. The root directory must contain no entries with a 2-hex-char name that
-    ///    are native whiteouts or escaped whiteouts (i.e., no stub-pattern entries).
-    /// 2. No escaped whiteout (regular file + `trusted.overlay.overlay.whiteout`
-    ///    xattr) may appear anywhere in the tree.
-    fn validate_epoch_invariants(&self) -> Result<(), ErofsReaderError> {
-        let cv = self.header.composefs_version.get();
-        let is_epoch1 =
-            cv == format::COMPOSEFS_VERSION_V0.get() || cv == format::COMPOSEFS_VERSION_V1.get();
-        let is_epoch2 = cv == format::COMPOSEFS_VERSION.get();
-
-        // Only validate images with a known composefs_version; images opened
-        // without restrict_to_composefs() may have an arbitrary version field.
-        if !is_epoch1 && !is_epoch2 {
-            return Ok(());
-        }
-
-        let root_nid = self.sb.root_nid.get() as u64;
-
-        // Helper: return true iff a name is exactly two *lowercase* hex digits.
-        // The stub table uses lowercase names (00..ff) generated by format!("{:02x}").
-        // Uppercase hex names (e.g. "AB") are distinct entries and are not stub slots.
-        let is_lowercase_hex2 = |name: &[u8]| -> bool {
-            name.len() == 2
-                && name
-                    .iter()
-                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-        };
-
-        // --- Walk all directories (BFS) ---
-        // We use an explicit stack to avoid recursion depth issues.
-        let mut stack = vec![root_nid];
-        let mut visited: std::collections::HashSet<u64> = std::collections::HashSet::new();
-
-        // Track the number of hex-named root entries (used for Epoch1 check 1).
-        // Each of the 256 slots (00..ff) must appear exactly once.
-        let mut root_hex_slots: std::collections::HashSet<[u8; 2]> =
-            std::collections::HashSet::new();
-
-        while let Some(dir_nid) = stack.pop() {
-            if !visited.insert(dir_nid) {
-                continue;
-            }
-
-            let dir_inode = match self.inode(dir_nid) {
-                Ok(i) => i,
-                Err(_) => continue,
-            };
-
-            if !dir_inode.mode().is_dir() {
-                continue;
-            }
-
-            let is_root = dir_nid == root_nid;
-
-            // Collect children from both block-based and inline directory data.
-            let mut children: Vec<(Vec<u8>, u64)> = Vec::new();
-
-            if let Ok(range) = self.inode_blocks(&dir_inode) {
-                for blkid in range {
-                    if let Ok(block) = self.directory_block(blkid)
-                        && let Ok(entries) = block.entries()
-                    {
-                        for entry in entries.flatten() {
-                            if entry.name != b"." && entry.name != b".." {
-                                children.push((entry.name.to_vec(), entry.nid()));
-                            }
-                        }
-                    }
-                }
-            }
-
-            if let Some(inline) = dir_inode.inline()
-                && let Ok(block) = DirectoryBlock::ref_from_bytes(inline)
-                && let Ok(entries) = block.entries()
-            {
-                for entry in entries.flatten() {
-                    if entry.name != b"." && entry.name != b".." {
-                        children.push((entry.name.to_vec(), entry.nid()));
-                    }
-                }
-            }
-
-            for (name, child_nid) in children {
-                let child_inode = match self.inode(child_nid) {
-                    Ok(i) => i,
-                    Err(_) => continue,
-                };
-
-                // Track hex-named root entries for Epoch1 stub table check.
-                if is_epoch1 && is_root && is_lowercase_hex2(&name) {
-                    root_hex_slots.insert([name[0], name[1]]);
-                }
-
-                // Recurse into subdirectories.
-                if child_inode.mode().is_dir() {
-                    stack.push(child_nid);
-                    continue;
-                }
-
-                let is_native_whiteout = child_inode.is_whiteout();
-                let is_escaped = is_escaped_v1_whiteout(self, &child_inode)
-                    .map_err(|e| ErofsReaderError::InvalidImage(e.to_string()))?;
-
-                if is_epoch1 {
-                    if !is_root && is_native_whiteout {
-                        // Epoch1 must not have native whiteouts outside the root stub table.
-                        return Err(ErofsReaderError::InvalidImage(
-                            "Epoch1 image contains native whiteout outside root stubs".into(),
-                        ));
-                    }
-                } else {
-                    // is_epoch2: native whiteouts (char-device 0,0) are valid user
-                    // whiteouts regardless of their name or location.  The only thing
-                    // that must not appear is an *escaped* whiteout (regular file +
-                    // trusted.overlay.overlay.whiteout xattr), which is a V1-only
-                    // encoding and has no place in a V2 image.
-                    if is_escaped {
-                        return Err(ErofsReaderError::InvalidImage(
-                            "Epoch2 image contains escaped whiteout".into(),
-                        ));
-                    }
-                }
-            }
-        }
-
-        // Epoch1: every hex slot 00..ff must be present in the root.
-        // The writer fills missing slots with stub entries; slots occupied by
-        // pre-existing user content are also valid (the stub was skipped).
-        if is_epoch1 && root_hex_slots.len() != 256 {
-            return Err(ErofsReaderError::InvalidImage(format!(
-                "Epoch1 image has {} hex-named root entries, expected 256 (00–ff)",
-                root_hex_slots.len(),
-            )));
-        }
-
-        Ok(())
-    }
-
-    /// Validates that the image does not contain FlatInline inodes with a layout
-    /// that old Linux kernels (< 6.12) would reject with `EFSCORRUPTED` (`EUCLEAN`).
-    ///
-    /// Only V1 (C-compatible, `composefs_version` = 0 or 1) images are expected to be
-    /// mounted on kernels that may predate the 6.12 fix; V2 images use a different
-    /// block-boundary strategy that is frozen for digest stability, so this check
-    /// is deliberately restricted to V1.
-    ///
-    /// The kernel's pre-6.12 fast-symlink path checks:
-    /// ```text
-    /// (inode_offset % block_size) + inode_and_xattr_size + inline_size > block_size
-    /// ```
-    /// and returns `-EFSCORRUPTED` if true.  This method returns an error for any
-    /// inode where that condition holds.
-    fn validate_v1_inline_layout(&self) -> Result<(), ErofsReaderError> {
-        // Only applies to V1 (C-compatible) images: composefs_version 0 (no user
-        // whiteouts) or 1 (user whiteouts present).  V2 images (composefs_version=2)
-        // use a frozen layout strategy and are never mounted on pre-6.12 kernels.
-        let cv = self.header.composefs_version.get();
-        if cv >= format::COMPOSEFS_VERSION.get() {
-            return Ok(());
-        }
-
+    /// Validates that no `FlatInline` symlink inode has a block-boundary layout
+    /// that Linux kernels < 6.12 would reject with `EFSCORRUPTED` (`EUCLEAN`).
+    fn validate_inline_layout(&self) -> Result<(), ErofsReaderError> {
         let block_size = self.block_size as u64;
 
-        // Walk all reachable inodes from the root rather than iterating raw nid slots.
-        // The inode table is not densely packed — gaps arise from padding — so
-        // iterating 0..sb.inos by slot can hit mid-inode bytes that accidentally
-        // parse as valid-looking headers with garbage xattr_icount values.
         let mut stack = vec![self.sb.root_nid.get() as u64];
         let mut visited = std::collections::HashSet::new();
 
@@ -946,9 +839,7 @@ impl<'img> Image<'img> {
                 Err(_) => continue,
             };
 
-            // Recurse into directories to find all symlink inodes.
             if inode.mode().is_dir() {
-                // Collect child nids from both inline and block directory data.
                 let mut child_nids: Vec<u64> = Vec::new();
                 if let Some(inline) = inode.inline()
                     && let Ok(block) = DirectoryBlock::ref_from_bytes(inline)
@@ -981,7 +872,6 @@ impl<'img> Image<'img> {
                 continue;
             }
 
-            // Only the pre-6.12 symlink fast-path checks the block boundary.
             let mode = inode.mode().0.get();
             if mode & S_IFMT != S_IFLNK {
                 continue;
@@ -992,7 +882,7 @@ impl<'img> Image<'img> {
                 Err(_) => continue,
             };
             if !matches!(layout, DataLayout::FlatInline) {
-                continue; // symlink stored out-of-band (long target > block_size)
+                continue;
             }
 
             let inline_size = inode.size() % block_size;
@@ -1000,7 +890,6 @@ impl<'img> Image<'img> {
                 continue;
             }
 
-            // nid * 32 is the byte offset from meta_start (which is 0 for composefs).
             let inode_offset = nid
                 .checked_mul(32)
                 .ok_or_else(|| ErofsReaderError::InvalidImage("nid overflow".into()))?;
@@ -1063,6 +952,95 @@ impl<'img> Image<'img> {
             }
         }
         Ok(None)
+    }
+
+    /// Resolves a filesystem path inside the image to its inode number (nid).
+    pub fn lookup_path(&self, path: &std::path::Path) -> Result<Option<u64>, ErofsReaderError> {
+        use std::path::Component;
+        let mut nid = self.sb.root_nid.get() as u64;
+        for comp in path.components() {
+            match comp {
+                Component::RootDir | Component::CurDir => continue,
+                Component::Normal(name) => {
+                    let inode = self.inode(nid)?;
+                    if !inode.mode().is_dir() {
+                        return Ok(None);
+                    }
+                    match self.find_child_nid(nid, name.as_bytes())? {
+                        Some(child) => nid = child,
+                        None => return Ok(None),
+                    }
+                }
+                Component::ParentDir => {
+                    let inode = self.inode(nid)?;
+                    if !inode.mode().is_dir() {
+                        return Ok(None);
+                    }
+                    match self.find_child_nid(nid, b"..")? {
+                        Some(parent) => nid = parent,
+                        None => return Ok(None),
+                    }
+                }
+                Component::Prefix(_) => return Ok(None),
+            }
+        }
+        Ok(Some(nid))
+    }
+
+    /// Reads the raw content of a non-chunked inode (regular embedded file or symlink).
+    pub fn read_file_data(&self, inode: &InodeType) -> Result<Vec<u8>, ErofsReaderError> {
+        if matches!(inode.data_layout()?, DataLayout::ChunkBased) {
+            return Err(ErofsReaderError::InvalidImage(
+                "cannot read inline data from chunk-based external file".into(),
+            ));
+        }
+        let size = inode.size();
+        let file_size = usize::try_from(size)
+            .ok()
+            .filter(|&s| s <= self.image.len())
+            .ok_or_else(|| {
+                ErofsReaderError::InvalidImage(format!(
+                    "inode size {size} exceeds image size {}",
+                    self.image.len(),
+                ))
+            })?;
+        if file_size == 0 {
+            return Ok(Vec::new());
+        }
+        let mut data = Vec::with_capacity(file_size);
+        for blkid in self.inode_blocks(inode)? {
+            data.extend_from_slice(self.block(blkid)?);
+        }
+        if let Some(inline) = inode.inline() {
+            data.extend_from_slice(inline);
+        }
+        if data.len() < file_size {
+            return Err(ErofsReaderError::OutOfBounds);
+        }
+        data.truncate(file_size);
+        Ok(data)
+    }
+
+    /// Decodes the full xattr name (prefix + suffix) for a raw EROFS xattr entry.
+    pub fn xattr_name(&self, xattr: &XAttr) -> Result<Vec<u8>, ErofsReaderError> {
+        construct_xattr_name(xattr)
+    }
+
+    /// Returns all raw `(name, value)` extended attributes stored on `inode`.
+    pub fn inode_xattrs(&self, inode: &InodeType) -> Result<Vec<(Vec<u8>, Vec<u8>)>, ErofsReaderError> {
+        let mut out = Vec::new();
+        let Some(section) = inode.xattrs()? else {
+            return Ok(out);
+        };
+        for id in section.shared()? {
+            let xattr = self.shared_xattr(id.get())?;
+            out.push((construct_xattr_name(xattr)?, xattr.value()?.to_vec()));
+        }
+        for xattr in section.local()? {
+            let xattr = xattr?;
+            out.push((construct_xattr_name(xattr)?, xattr.value()?.to_vec()));
+        }
+        Ok(out)
     }
 }
 
@@ -1402,7 +1380,7 @@ impl<ObjectID: FsVerityHashValue> ObjectCollector<ObjectID> {
 ///
 /// Returns a set of all referenced object IDs.
 pub fn collect_objects<ObjectID: FsVerityHashValue>(image: &[u8]) -> ReadResult<HashSet<ObjectID>> {
-    let img = Image::open(image)?.restrict_to_composefs()?;
+    let img = Image::open(image)?.validate_erofs()?;
     img.fsck_metadata()?;
     let mut this = ObjectCollector {
         visited_nids: HashSet::new(),
@@ -1440,7 +1418,11 @@ fn construct_xattr_name(xattr: &XAttr) -> Result<Vec<u8>, ErofsReaderError> {
 /// transformations applied by the writer:
 /// - Strips `trusted.overlay.metacopy` and `trusted.overlay.redirect`
 /// - Unescapes `trusted.overlay.overlay.X` back to `trusted.overlay.X`
-fn stat_from_inode_for_tree(img: &Image, inode: &InodeType) -> anyhow::Result<tree::Stat> {
+fn stat_from_inode_for_tree(
+    img: &Image,
+    inode: &InodeType,
+    is_composefs: bool,
+) -> anyhow::Result<tree::Stat> {
     let (st_mode, st_uid, st_gid, st_mtim_sec, st_mtim_nsec) = match inode {
         InodeType::Compact(inode) => (
             inode.header.mode.0.get() as u32 & 0o7777,
@@ -1467,14 +1449,14 @@ fn stat_from_inode_for_tree(img: &Image, inode: &InodeType) -> anyhow::Result<tr
         // Process shared xattrs
         for id in xattrs_section.shared()? {
             let xattr = img.shared_xattr(id.get())?;
-            if let Some((name, value)) = transform_xattr(xattr)? {
+            if let Some((name, value)) = transform_xattr(xattr, is_composefs)? {
                 xattrs.insert(name, value);
             }
         }
         // Process local xattrs
         for xattr in xattrs_section.local()? {
             let xattr = xattr?;
-            if let Some((name, value)) = transform_xattr(xattr)? {
+            if let Some((name, value)) = transform_xattr(xattr, is_composefs)? {
                 xattrs.insert(name, value);
             }
         }
@@ -1490,48 +1472,46 @@ fn stat_from_inode_for_tree(img: &Image, inode: &InodeType) -> anyhow::Result<tr
     })
 }
 
-/// Transform a single xattr, reversing writer escaping.
+/// Transform a single xattr, reversing writer escaping when `is_composefs` is true.
 /// Returns None for internal overlay xattrs that should be stripped.
 #[allow(clippy::type_complexity)]
-fn transform_xattr(xattr: &XAttr) -> anyhow::Result<Option<(Box<OsStr>, Box<[u8]>)>> {
+fn transform_xattr(
+    xattr: &XAttr,
+    is_composefs: bool,
+) -> anyhow::Result<Option<(Box<OsStr>, Box<[u8]>)>> {
     let full_name = construct_xattr_name(xattr)?;
 
-    // Skip internal overlay xattrs added by the writer (metacopy/redirect
-    // are composefs-internal and should not be exposed to readers).
+    // Metacopy and redirect always encode external file storage rather than user xattrs.
     if full_name == format::XATTR_OVERLAY_METACOPY || full_name == format::XATTR_OVERLAY_REDIRECT {
         return Ok(None);
     }
 
-    // V1 whiteout escaping artifacts: strip these internal xattrs.
-    // XATTR_OVERLAY_WHITEOUT signals the inode is a whiteout (handled separately).
-    // The *_WHITEOUTS, *_OPAQUE, and user-namespace variants are parent-dir markers
-    // added by the V1 writer that are composefs-internal.
-    // Note: XATTR_OVERLAY_OPAQUE must be listed explicitly here because the general
-    // unescape handler below would otherwise expose it as trusted.overlay.opaque.
-    if full_name == format::XATTR_OVERLAY_WHITEOUT
-        || full_name == format::XATTR_OVERLAY_WHITEOUTS
-        || full_name == format::XATTR_OVERLAY_OPAQUE
-        || full_name == format::XATTR_USERXATTR_WHITEOUT
-        || full_name == format::XATTR_USERXATTR_WHITEOUTS
-        || full_name == format::XATTR_USERXATTR_OPAQUE
-    {
-        return Ok(None);
+    if is_composefs {
+        // Legacy V1 whiteout escaping artifacts and composefs-internal overlay markers.
+        if full_name == format::XATTR_OVERLAY_WHITEOUT
+            || full_name == format::XATTR_OVERLAY_WHITEOUTS
+            || full_name == format::XATTR_OVERLAY_OPAQUE
+            || full_name == format::XATTR_USERXATTR_WHITEOUT
+            || full_name == format::XATTR_USERXATTR_WHITEOUTS
+            || full_name == format::XATTR_USERXATTR_OPAQUE
+        {
+            return Ok(None);
+        }
+
+        // Unescape: trusted.overlay.overlay.X -> trusted.overlay.X
+        if let Some(rest) = full_name.strip_prefix(format::XATTR_OVERLAY_ESCAPED_PREFIX) {
+            let mut unescaped = format::XATTR_OVERLAY_PREFIX.to_vec();
+            unescaped.extend_from_slice(rest);
+            let name = Box::from(OsStr::from_bytes(&unescaped));
+            let value = Box::from(xattr.value()?);
+            return Ok(Some((name, value)));
+        }
+        // Skip all other trusted.overlay.* xattrs (e.g. root opaque marker)
+        if full_name.starts_with(format::XATTR_OVERLAY_PREFIX) {
+            return Ok(None);
+        }
     }
 
-    // Unescape: trusted.overlay.overlay.X -> trusted.overlay.X
-    if let Some(rest) = full_name.strip_prefix(format::XATTR_OVERLAY_ESCAPED_PREFIX) {
-        let mut unescaped = format::XATTR_OVERLAY_PREFIX.to_vec();
-        unescaped.extend_from_slice(rest);
-        let name = Box::from(OsStr::from_bytes(&unescaped));
-        let value = Box::from(xattr.value()?);
-        return Ok(Some((name, value)));
-    }
-    // Skip all other trusted.overlay.* xattrs (internal to composefs)
-    if full_name.starts_with(format::XATTR_OVERLAY_PREFIX) {
-        return Ok(None);
-    }
-
-    // Keep all non-trusted.overlay.* xattrs
     let name = Box::from(OsStr::from_bytes(&full_name));
     let value = Box::from(xattr.value()?);
     Ok(Some((name, value)))
@@ -1539,26 +1519,7 @@ fn transform_xattr(xattr: &XAttr) -> anyhow::Result<Option<(Box<OsStr>, Box<[u8]
 
 /// Extract file data from an inode (inline and block data combined).
 fn extract_all_file_data(img: &Image, inode: &InodeType) -> anyhow::Result<Vec<u8>> {
-    let file_size = (inode.size() as usize).min(img.image.len());
-    if file_size == 0 {
-        return Ok(Vec::new());
-    }
-
-    let mut data = Vec::with_capacity(file_size);
-
-    // Read block data first
-    for blkid in img.inode_blocks(inode)? {
-        let block = img.block(blkid)?;
-        data.extend_from_slice(block);
-    }
-
-    // Read inline data
-    if let Some(inline) = inode.inline() {
-        data.extend_from_slice(inline);
-    }
-
-    data.truncate(file_size);
-    Ok(data)
+    Ok(img.read_file_data(inode)?)
 }
 
 /// Try to extract a metacopy digest from an inode's xattrs.
@@ -1818,23 +1779,18 @@ fn populate_directory<ObjectID: FsVerityHashValue>(
         _ => {}
     }
 
+    let is_composefs = img.composefs_header().is_some();
     let mut n_subdirs: u32 = 0;
     for (name_bytes, nid) in dir_result.children {
         let name = OsStr::from_bytes(name_bytes);
         let child_inode = img.inode(nid)?;
 
-        // Skip overlay whiteout entries — but only in the root directory.
-        // C composefs only skips hex-named (00–ff) chardev(0,0) entries in root
-        // (lcfs-writer-erofs.c: "Skip real whiteouts (00-ff)").
-        // A chardev(0,0) in a subdirectory is a legitimate device node.
-        //
-        // In V1 images the writer escapes whiteouts to regular files with
-        // trusted.overlay.overlay.whiteout xattr, so we must check both
-        // the native chardev form and the escaped regular-file form.
+        // Skip legacy V1 256-entry overlay whiteout stubs only when reading a composefs image.
         let is_root_dir = dir_nid == img.sb.root_nid.get() as u64;
-        let is_escaped_whiteout = is_escaped_v1_whiteout(img, &child_inode)?;
+        let is_escaped_whiteout = is_composefs && is_escaped_v1_whiteout(img, &child_inode)?;
         let is_native_whiteout = child_inode.is_whiteout();
-        if is_root_dir
+        if is_composefs
+            && is_root_dir
             && (is_native_whiteout || is_escaped_whiteout)
             && name_bytes.len() == 2
             && name_bytes.iter().all(|b| b.is_ascii_hexdigit())
@@ -1846,7 +1802,7 @@ fn populate_directory<ObjectID: FsVerityHashValue>(
             n_subdirs = n_subdirs
                 .checked_add(1)
                 .ok_or_else(|| anyhow::anyhow!("too many subdirectories"))?;
-            let child_stat = stat_from_inode_for_tree(img, &child_inode)?;
+            let child_stat = stat_from_inode_for_tree(img, &child_inode, is_composefs)?;
             let mut child_dir = tree::Directory::new(child_stat);
             populate_directory(
                 img,
@@ -1870,13 +1826,10 @@ fn populate_directory<ObjectID: FsVerityHashValue>(
                 continue;
             }
 
-            let stat = stat_from_inode_for_tree(img, &child_inode)?;
+            let stat = stat_from_inode_for_tree(img, &child_inode, is_composefs)?;
             let mode = child_inode.mode().0.get();
             let file_type = mode & S_IFMT;
 
-            // V1 images escape whiteouts (char dev rdev=0) to regular files.
-            // The is_escaped_whiteout flag was computed above (before the
-            // root-dir skip check), so check it before the file-type match.
             let content = if is_escaped_whiteout {
                 tree::LeafContent::CharacterDevice(0)
             } else {
@@ -1901,36 +1854,12 @@ fn populate_directory<ObjectID: FsVerityHashValue>(
                                 child_inode.size(),
                             ))
                         } else {
-                            if img.composefs_restricted
-                                && img.header.composefs_version == COMPOSEFS_VERSION
-                            {
-                                let size = child_inode.size();
-                                if size > MAX_INLINE_CONTENT as u64 {
-                                    anyhow::bail!(
-                                        "inline regular file {:?} has size {} \
-                                     (max {MAX_INLINE_CONTENT})",
-                                        name,
-                                        size,
-                                    );
-                                }
-                            }
                             let data = extract_all_file_data(img, &child_inode)?;
                             tree::LeafContent::Regular(tree::RegularFile::Inline(data.into()))
                         }
                     }
                     S_IFLNK => {
                         let target_data = extract_all_file_data(img, &child_inode)?;
-                        if img.composefs_restricted
-                            && img.header.composefs_version == COMPOSEFS_VERSION
-                            && target_data.len() > crate::SYMLINK_MAX
-                        {
-                            anyhow::bail!(
-                                "symlink target for {:?} is {} bytes (max {})",
-                                name,
-                                target_data.len(),
-                                crate::SYMLINK_MAX,
-                            );
-                        }
                         let target = OsStr::from_bytes(&target_data);
                         tree::LeafContent::Symlink(Box::from(target))
                     }
@@ -2004,11 +1933,12 @@ fn populate_directory<ObjectID: FsVerityHashValue>(
 pub fn erofs_to_filesystem<ObjectID: FsVerityHashValue>(
     image_data: &[u8],
 ) -> anyhow::Result<tree::FileSystem<ObjectID>> {
-    let img = Image::open(image_data)?.restrict_to_composefs()?;
+    let img = Image::open(image_data)?.validate_erofs()?;
+    let is_composefs = img.composefs_header().is_some();
     let root_nid = img.sb.root_nid.get() as u64;
     let root_inode = img.inode(root_nid)?;
 
-    let root_stat = stat_from_inode_for_tree(&img, &root_inode)?;
+    let root_stat = stat_from_inode_for_tree(&img, &root_inode, is_composefs)?;
     let mut root = tree::Directory::new(root_stat);
 
     let mut builder = TreeBuilder::new();
@@ -2054,17 +1984,19 @@ pub fn erofs_to_filesystem<ObjectID: FsVerityHashValue>(
 mod tests {
     use super::*;
     use crate::{
-        dumpfile::{dumpfile_to_filesystem, write_dumpfile},
         erofs::{
-            format::FormatVersion,
-            writer::{ValidatedFileSystem, mkfs_erofs, mkfs_erofs_versioned},
+            debug::debug_img,
+            writer::{
+                ErofsOptions, RedirectMode, ValidatedFileSystem, WriterFaults, mkfs_erofs,
+                mkfs_erofs_with_faults, mkfs_erofs_with_options,
+            },
         },
         fsverity::Sha256HashValue,
+        generic_tree::{LeafId, Stat},
+        tree::{Directory, FileSystem, Inode, LeafContent, RegularFile},
     };
-    use std::collections::HashMap;
+    use std::{collections::HashMap, path::Path};
 
-    /// Returns whether `fsck.erofs` is available on the system.
-    /// The result is cached so the lookup only happens once.
     fn have_fsck_erofs() -> bool {
         static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *AVAILABLE.get_or_init(|| {
@@ -2075,281 +2007,396 @@ mod tests {
         })
     }
 
-    /// Run `fsck.erofs` on an image and return whether it passed.
-    /// Returns `None` if `fsck.erofs` is not installed.
-    fn run_fsck_erofs(image: &[u8]) -> Option<bool> {
+    fn run_fsck_erofs_output(image: &[u8]) -> Option<std::process::Output> {
         if !have_fsck_erofs() {
             return None;
         }
-
         let temp_dir = tempfile::TempDir::new().unwrap();
         let image_path = temp_dir.path().join("test.erofs");
         std::fs::write(&image_path, image).unwrap();
-
-        let output = std::process::Command::new("fsck.erofs")
-            .arg(&image_path)
-            .output()
-            .expect("fsck.erofs was detected but failed to run");
-        Some(output.status.success())
+        Some(
+            std::process::Command::new("fsck.erofs")
+                .arg(&image_path)
+                .output()
+                .expect("fsck.erofs was detected but failed to run"),
+        )
     }
 
-    /// Helper to validate that directory entries can be read correctly
+    fn run_fsck_erofs(image: &[u8]) -> Option<bool> {
+        let out = run_fsck_erofs_output(image)?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        Some(out.status.success() && !stderr.contains("<E>"))
+    }
+
+    fn have_mkfs_erofs() -> bool {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            std::process::Command::new("mkfs.erofs")
+                .arg("--help")
+                .output()
+                .is_ok()
+        })
+    }
+
+    fn stat_full(mode: u32, uid: u32, gid: u32, mtime: i64) -> Stat {
+        Stat {
+            st_mode: mode,
+            st_uid: uid,
+            st_gid: gid,
+            st_mtim_sec: mtime,
+            st_mtim_nsec: 0,
+            xattrs: BTreeMap::new(),
+        }
+    }
+
+    fn stat_mode(mode: u32) -> Stat {
+        stat_full(mode, 0, 0, 1000)
+    }
+
+    struct TestTree {
+        fs: FileSystem<Sha256HashValue>,
+        default_mtime: i64,
+    }
+
+    impl TestTree {
+        fn new() -> Self {
+            Self {
+                fs: FileSystem::new(stat_mode(0o755)),
+                default_mtime: 1000,
+            }
+        }
+
+        fn with_root_mtime(mtime: i64) -> Self {
+            Self {
+                fs: FileSystem::new(stat_full(0o755, 0, 0, mtime)),
+                default_mtime: mtime,
+            }
+        }
+
+        fn with_root_xattr(&mut self, key: &str, val: &[u8]) -> &mut Self {
+            self.fs
+                .root
+                .stat
+                .xattrs
+                .insert(Box::from(OsStr::new(key)), Box::from(val));
+            self
+        }
+
+        fn dir_mut(&mut self, path: &str) -> &mut Directory<Sha256HashValue> {
+            let trimmed = path.trim_matches('/');
+            if trimmed.is_empty() {
+                return &mut self.fs.root;
+            }
+            let mut cur = &mut self.fs.root;
+            for part in trimmed.split('/') {
+                let name = OsStr::new(part);
+                if !cur.entries.contains_key(name) {
+                    cur.insert(
+                        name,
+                        Inode::Directory(Box::new(Directory::new(stat_full(
+                            0o755,
+                            0,
+                            0,
+                            self.default_mtime,
+                        )))),
+                    );
+                }
+                cur = match cur.entries.get_mut(name) {
+                    Some(Inode::Directory(d)) => d,
+                    _ => panic!("not a directory at {part:?}"),
+                };
+            }
+            cur
+        }
+
+        fn insert_leaf_at(&mut self, path: &str, leaf_id: LeafId) {
+            let trimmed = path.trim_matches('/');
+            let (parent_path, name) = match trimmed.rsplit_once('/') {
+                Some((p, n)) => (p, n),
+                None => ("", trimmed),
+            };
+            self.dir_mut(parent_path)
+                .insert(OsStr::new(name), Inode::leaf(leaf_id));
+        }
+
+        fn mkdir(&mut self, path: &str) -> &mut Self {
+            self.dir_mut(path);
+            self
+        }
+
+        fn mkdir_stat(&mut self, path: &str, stat: Stat) -> &mut Self {
+            let trimmed = path.trim_matches('/');
+            let (parent_path, name) = match trimmed.rsplit_once('/') {
+                Some((p, n)) => (p, n),
+                None => ("", trimmed),
+            };
+            self.dir_mut(parent_path)
+                .insert(OsStr::new(name), Inode::Directory(Box::new(Directory::new(stat))));
+            self
+        }
+
+        fn inline_file_stat(&mut self, path: &str, stat: Stat, data: &[u8]) -> LeafId {
+            let id = self.fs.push_leaf(
+                stat,
+                LeafContent::Regular(RegularFile::Inline(Box::from(data))),
+            );
+            self.insert_leaf_at(path, id);
+            id
+        }
+
+        fn inline_file(&mut self, path: &str, data: &[u8]) -> LeafId {
+            let mtime = self.default_mtime;
+            self.inline_file_stat(path, stat_full(0o644, 0, 0, mtime), data)
+        }
+
+        fn external_file(&mut self, path: &str, digest: Sha256HashValue, size: u64) -> LeafId {
+            let mtime = self.default_mtime;
+            let id = self.fs.push_leaf(
+                stat_full(0o644, 0, 0, mtime),
+                LeafContent::Regular(RegularFile::External(digest, size)),
+            );
+            self.insert_leaf_at(path, id);
+            id
+        }
+
+        fn symlink_stat(&mut self, path: &str, stat: Stat, target: &str) -> LeafId {
+            let id = self
+                .fs
+                .push_leaf(stat, LeafContent::Symlink(Box::from(OsStr::new(target))));
+            self.insert_leaf_at(path, id);
+            id
+        }
+
+        fn symlink(&mut self, path: &str, target: &str) -> LeafId {
+            let mtime = self.default_mtime;
+            self.symlink_stat(path, stat_full(0o777, 0, 0, mtime), target)
+        }
+
+        fn fifo(&mut self, path: &str) -> LeafId {
+            let mtime = self.default_mtime;
+            let id = self
+                .fs
+                .push_leaf(stat_full(0o644, 0, 0, mtime), LeafContent::Fifo);
+            self.insert_leaf_at(path, id);
+            id
+        }
+
+        fn blkdev(&mut self, path: &str, rdev: u64, stat: Stat) -> LeafId {
+            let id = self.fs.push_leaf(stat, LeafContent::BlockDevice(rdev));
+            self.insert_leaf_at(path, id);
+            id
+        }
+
+        fn chrdev(&mut self, path: &str, rdev: u64, stat: Stat) -> LeafId {
+            let id = self.fs.push_leaf(stat, LeafContent::CharacterDevice(rdev));
+            self.insert_leaf_at(path, id);
+            id
+        }
+
+        fn hardlink(&mut self, path: &str, target_leaf: LeafId) {
+            self.insert_leaf_at(path, target_leaf);
+        }
+
+        fn validate(self) -> ValidatedFileSystem<Sha256HashValue> {
+            ValidatedFileSystem::new(self.fs).unwrap()
+        }
+    }
+
+    fn assert_stat_eq(a: &Stat, b: &Stat, path: &str) {
+        assert_eq!(a.st_mode, b.st_mode, "st_mode mismatch at {path}");
+        assert_eq!(a.st_uid, b.st_uid, "st_uid mismatch at {path}");
+        assert_eq!(a.st_gid, b.st_gid, "st_gid mismatch at {path}");
+        assert_eq!(a.st_mtim_sec, b.st_mtim_sec, "st_mtim_sec mismatch at {path}");
+        assert_eq!(a.st_mtim_nsec, b.st_mtim_nsec, "st_mtim_nsec mismatch at {path}");
+        assert_eq!(a.xattrs, b.xattrs, "xattrs mismatch at {path}");
+    }
+
+    fn assert_content_eq(
+        a: &LeafContent<Sha256HashValue>,
+        b: &LeafContent<Sha256HashValue>,
+        path: &str,
+    ) {
+        match (a, b) {
+            (
+                LeafContent::Regular(RegularFile::Inline(da)),
+                LeafContent::Regular(RegularFile::Inline(db)),
+            ) => assert_eq!(da, db, "inline content mismatch at {path}"),
+            (
+                LeafContent::Regular(RegularFile::External(ha, sa)),
+                LeafContent::Regular(RegularFile::External(hb, sb)),
+            ) => {
+                assert_eq!(ha, hb, "external digest mismatch at {path}");
+                assert_eq!(sa, sb, "external size mismatch at {path}");
+            }
+            (
+                LeafContent::Regular(RegularFile::ExternalNoVerity(ha, sa)),
+                LeafContent::Regular(RegularFile::ExternalNoVerity(hb, sb)),
+            ) => {
+                assert_eq!(ha, hb, "external-no-verity id mismatch at {path}");
+                assert_eq!(sa, sb, "external-no-verity size mismatch at {path}");
+            }
+            (
+                LeafContent::Regular(RegularFile::Sparse(sa)),
+                LeafContent::Regular(RegularFile::Sparse(sb)),
+            ) => assert_eq!(sa, sb, "sparse size mismatch at {path}"),
+            (LeafContent::Symlink(sa), LeafContent::Symlink(sb)) => {
+                assert_eq!(sa, sb, "symlink target mismatch at {path}")
+            }
+            (LeafContent::BlockDevice(ra), LeafContent::BlockDevice(rb)) => {
+                assert_eq!(ra, rb, "blkdev rdev mismatch at {path}")
+            }
+            (LeafContent::CharacterDevice(ra), LeafContent::CharacterDevice(rb)) => {
+                assert_eq!(ra, rb, "chrdev rdev mismatch at {path}")
+            }
+            (LeafContent::Fifo, LeafContent::Fifo)
+            | (LeafContent::Socket, LeafContent::Socket) => {}
+            _ => panic!("leaf content variant mismatch at {path}: {a:?} vs {b:?}"),
+        }
+    }
+
+    fn assert_dirs_eq(
+        a_dir: &Directory<Sha256HashValue>,
+        a_fs: &FileSystem<Sha256HashValue>,
+        b_dir: &Directory<Sha256HashValue>,
+        b_fs: &FileSystem<Sha256HashValue>,
+        leaf_map: &mut HashMap<LeafId, LeafId>,
+        prefix: &str,
+    ) {
+        assert_stat_eq(&a_dir.stat, &b_dir.stat, prefix);
+        let a_keys: Vec<_> = a_dir.entries.keys().collect();
+        let b_keys: Vec<_> = b_dir.entries.keys().collect();
+        assert_eq!(a_keys, b_keys, "directory keys mismatch at {prefix}");
+
+        for (name, a_entry) in &a_dir.entries {
+            let child_path = format!("{prefix}/{}", name.to_string_lossy());
+            let b_entry = b_dir.entries.get(name).unwrap();
+            match (a_entry, b_entry) {
+                (Inode::Directory(da), Inode::Directory(db)) => {
+                    assert_dirs_eq(da, a_fs, db, b_fs, leaf_map, &child_path);
+                }
+                (Inode::Leaf(la, _), Inode::Leaf(lb, _)) => {
+                    if let Some(&mapped_b) = leaf_map.get(la) {
+                        assert_eq!(mapped_b, *lb, "hardlink mismatch at {child_path}");
+                    } else {
+                        leaf_map.insert(*la, *lb);
+                        let leaf_a = a_fs.leaf(*la);
+                        let leaf_b = b_fs.leaf(*lb);
+                        assert_stat_eq(&leaf_a.stat, &leaf_b.stat, &child_path);
+                        assert_content_eq(&leaf_a.content, &leaf_b.content, &child_path);
+                    }
+                }
+                _ => panic!("entry kind mismatch at {child_path}"),
+            }
+        }
+    }
+
+    fn assert_fs_eq(a: &FileSystem<Sha256HashValue>, b: &FileSystem<Sha256HashValue>) {
+        let mut leaf_map = HashMap::new();
+        assert_dirs_eq(&a.root, a, &b.root, b, &mut leaf_map, "");
+    }
+
     fn validate_directory_entries(img: &Image, nid: u64, expected_names: &[&str]) {
         let inode = img.inode(nid).unwrap();
         assert!(inode.mode().is_dir(), "Expected directory inode");
 
         let mut found_names = Vec::new();
-
-        // Read inline entries if present
         if let Some(inline) = inode.inline() {
             let inline_block = DirectoryBlock::ref_from_bytes(inline).unwrap();
             for entry in inline_block.entries().unwrap() {
                 let entry = entry.unwrap();
-                let name = std::str::from_utf8(entry.name).unwrap();
-                found_names.push(name.to_string());
+                found_names.push(String::from_utf8(entry.name.to_vec()).unwrap());
             }
         }
-
-        // Read block entries
         for blkid in img.inode_blocks(&inode).unwrap() {
             let block = img.directory_block(blkid).unwrap();
             for entry in block.entries().unwrap() {
                 let entry = entry.unwrap();
-                let name = std::str::from_utf8(entry.name).unwrap();
-                found_names.push(name.to_string());
+                found_names.push(String::from_utf8(entry.name.to_vec()).unwrap());
             }
         }
 
-        // Sort for comparison (entries should include . and ..)
         found_names.sort();
         let mut expected_sorted: Vec<_> = expected_names.iter().map(|s| s.to_string()).collect();
         expected_sorted.sort();
-
-        assert_eq!(
-            found_names, expected_sorted,
-            "Directory entries mismatch for nid {nid}"
-        );
+        assert_eq!(found_names, expected_sorted, "Directory entries mismatch for nid {nid}");
     }
 
     #[test]
     fn test_empty_directory() {
-        // Create filesystem with empty directory (V2: no whiteout stubs)
-        let dumpfile = r#"/ 0 40755 2 0 0 0 1000.0 - - -
-/empty_dir 0 40755 2 0 0 0 1000.0 - - -
-"#;
-
-        let fs = dumpfile_to_filesystem::<Sha256HashValue>(dumpfile).unwrap();
-        let image = mkfs_erofs_versioned(
-            &mut ValidatedFileSystem::new(fs).unwrap(),
-            FormatVersion::V2,
-        );
+        let mut t = TestTree::new();
+        t.mkdir("empty_dir");
+        let vfs = t.validate();
+        let image = mkfs_erofs(&vfs);
         let img = Image::open(&image).unwrap();
 
-        // Root should have . and .. and empty_dir
         let root_nid = img.sb.root_nid.get() as u64;
         validate_directory_entries(&img, root_nid, &[".", "..", "empty_dir"]);
 
-        // Find empty_dir entry
-        let root_inode = img.root().unwrap();
-        let mut empty_dir_nid = None;
-        if let Some(inline) = root_inode.inline() {
-            let inline_block = DirectoryBlock::ref_from_bytes(inline).unwrap();
-            for entry in inline_block.entries().unwrap() {
-                let entry = entry.unwrap();
-                if entry.name == b"empty_dir" {
-                    empty_dir_nid = Some(entry.nid());
-                    break;
-                }
-            }
-        }
-        for blkid in img.inode_blocks(&root_inode).unwrap() {
-            let block = img.directory_block(blkid).unwrap();
-            for entry in block.entries().unwrap() {
-                let entry = entry.unwrap();
-                if entry.name == b"empty_dir" {
-                    empty_dir_nid = Some(entry.nid());
-                    break;
-                }
-            }
-        }
-
-        let empty_dir_nid = empty_dir_nid.expect("empty_dir not found");
+        let empty_dir_nid = img
+            .find_child_nid(root_nid, b"empty_dir")
+            .unwrap()
+            .expect("empty_dir not found");
         validate_directory_entries(&img, empty_dir_nid, &[".", ".."]);
     }
 
     #[test]
     fn test_directory_with_inline_entries() {
-        // Create filesystem with directory that has a few entries (should be inline)
-        let dumpfile = r#"/ 0 40755 2 0 0 0 1000.0 - - -
-/dir1 0 40755 2 0 0 0 1000.0 - - -
-/dir1/file1 5 100644 1 0 0 0 1000.0 - hello -
-/dir1/file2 5 100644 1 0 0 0 1000.0 - world -
-"#;
-
-        let fs = dumpfile_to_filesystem::<Sha256HashValue>(dumpfile).unwrap();
-        let image = mkfs_erofs(&mut ValidatedFileSystem::new(fs).unwrap());
+        let mut t = TestTree::new();
+        t.inline_file("dir1/file1", b"hello");
+        t.inline_file("dir1/file2", b"world");
+        let image = mkfs_erofs(&t.validate());
         let img = Image::open(&image).unwrap();
 
-        // Find dir1
-        let root_inode = img.root().unwrap();
-        let mut dir1_nid = None;
-        if let Some(inline) = root_inode.inline() {
-            let inline_block = DirectoryBlock::ref_from_bytes(inline).unwrap();
-            for entry in inline_block.entries().unwrap() {
-                let entry = entry.unwrap();
-                if entry.name == b"dir1" {
-                    dir1_nid = Some(entry.nid());
-                    break;
-                }
-            }
-        }
-        for blkid in img.inode_blocks(&root_inode).unwrap() {
-            let block = img.directory_block(blkid).unwrap();
-            for entry in block.entries().unwrap() {
-                let entry = entry.unwrap();
-                if entry.name == b"dir1" {
-                    dir1_nid = Some(entry.nid());
-                    break;
-                }
-            }
-        }
-
-        let dir1_nid = dir1_nid.expect("dir1 not found");
+        let dir1_nid = img.lookup_path(Path::new("/dir1")).unwrap().unwrap();
         validate_directory_entries(&img, dir1_nid, &[".", "..", "file1", "file2"]);
     }
 
     #[test]
     fn test_directory_with_many_entries() {
-        // Create a directory with many entries to force block storage
-        let mut dumpfile = String::from("/ 0 40755 2 0 0 0 1000.0 - - -\n");
-        dumpfile.push_str("/bigdir 0 40755 2 0 0 0 1000.0 - - -\n");
-
-        // Add many files to force directory blocks
+        let mut t = TestTree::new();
+        t.mkdir("bigdir");
+        let mut expected = vec![".".to_string(), "..".to_string()];
         for i in 0..100 {
-            dumpfile.push_str(&format!(
-                "/bigdir/file{i:03} 5 100644 1 0 0 0 1000.0 - hello -\n"
-            ));
+            let name = format!("file{i:03}");
+            t.inline_file(&format!("bigdir/{name}"), b"hello");
+            expected.push(name);
         }
-
-        let fs = dumpfile_to_filesystem::<Sha256HashValue>(&dumpfile).unwrap();
-        let image = mkfs_erofs(&mut ValidatedFileSystem::new(fs).unwrap());
+        let image = mkfs_erofs(&t.validate());
         let img = Image::open(&image).unwrap();
 
-        // Find bigdir
-        let root_inode = img.root().unwrap();
-        let mut bigdir_nid = None;
-        if let Some(inline) = root_inode.inline() {
-            let inline_block = DirectoryBlock::ref_from_bytes(inline).unwrap();
-            for entry in inline_block.entries().unwrap() {
-                let entry = entry.unwrap();
-                if entry.name == b"bigdir" {
-                    bigdir_nid = Some(entry.nid());
-                    break;
-                }
-            }
-        }
-        for blkid in img.inode_blocks(&root_inode).unwrap() {
-            let block = img.directory_block(blkid).unwrap();
-            for entry in block.entries().unwrap() {
-                let entry = entry.unwrap();
-                if entry.name == b"bigdir" {
-                    bigdir_nid = Some(entry.nid());
-                    break;
-                }
-            }
-        }
-
-        let bigdir_nid = bigdir_nid.expect("bigdir not found");
-
-        // Build expected names
-        let mut expected: Vec<String> = vec![".".to_string(), "..".to_string()];
-        for i in 0..100 {
-            expected.push(format!("file{i:03}"));
-        }
+        let bigdir_nid = img.lookup_path(Path::new("/bigdir")).unwrap().unwrap();
         let expected_refs: Vec<&str> = expected.iter().map(|s| s.as_str()).collect();
-
         validate_directory_entries(&img, bigdir_nid, &expected_refs);
     }
 
     #[test]
     fn test_nested_directories() {
-        // Test deeply nested directory structure (V2: no whiteout stubs)
-        let dumpfile = r#"/ 0 40755 2 0 0 0 1000.0 - - -
-/a 0 40755 2 0 0 0 1000.0 - - -
-/a/b 0 40755 2 0 0 0 1000.0 - - -
-/a/b/c 0 40755 2 0 0 0 1000.0 - - -
-/a/b/c/file.txt 5 100644 1 0 0 0 1000.0 - hello -
-"#;
-
-        let fs = dumpfile_to_filesystem::<Sha256HashValue>(dumpfile).unwrap();
-        let image = mkfs_erofs_versioned(
-            &mut ValidatedFileSystem::new(fs).unwrap(),
-            FormatVersion::V2,
-        );
+        let mut t = TestTree::new();
+        t.inline_file("a/b/c/file.txt", b"hello");
+        let image = mkfs_erofs_with_options(&t.validate(), &ErofsOptions::default());
         let img = Image::open(&image).unwrap();
 
-        // Navigate through the structure
         let root_nid = img.sb.root_nid.get() as u64;
         validate_directory_entries(&img, root_nid, &[".", "..", "a"]);
-
-        let a_nid = img
-            .find_child_nid(root_nid, b"a")
-            .unwrap()
-            .expect("a not found");
+        let a_nid = img.find_child_nid(root_nid, b"a").unwrap().unwrap();
         validate_directory_entries(&img, a_nid, &[".", "..", "b"]);
-
-        let b_nid = img
-            .find_child_nid(a_nid, b"b")
-            .unwrap()
-            .expect("b not found");
+        let b_nid = img.find_child_nid(a_nid, b"b").unwrap().unwrap();
         validate_directory_entries(&img, b_nid, &[".", "..", "c"]);
-
-        let c_nid = img
-            .find_child_nid(b_nid, b"c")
-            .unwrap()
-            .expect("c not found");
+        let c_nid = img.find_child_nid(b_nid, b"c").unwrap().unwrap();
         validate_directory_entries(&img, c_nid, &[".", "..", "file.txt"]);
     }
 
     #[test]
     fn test_mixed_entry_types() {
-        // Test directory with various file types
-        let dumpfile = r#"/ 0 40755 2 0 0 0 1000.0 - - -
-/mixed 0 40755 2 0 0 0 1000.0 - - -
-/mixed/regular 10 100644 1 0 0 0 1000.0 - content123 -
-/mixed/symlink 7 120777 1 0 0 0 1000.0 /target - -
-/mixed/fifo 0 10644 1 0 0 0 1000.0 - - -
-/mixed/subdir 0 40755 2 0 0 0 1000.0 - - -
-"#;
-
-        let fs = dumpfile_to_filesystem::<Sha256HashValue>(dumpfile).unwrap();
-        let image = mkfs_erofs(&mut ValidatedFileSystem::new(fs).unwrap());
+        let mut t = TestTree::new();
+        t.inline_file("mixed/regular", b"content123");
+        t.symlink("mixed/symlink", "/target");
+        t.fifo("mixed/fifo");
+        t.mkdir("mixed/subdir");
+        let image = mkfs_erofs(&t.validate());
         let img = Image::open(&image).unwrap();
 
-        let root_inode = img.root().unwrap();
-        let mut mixed_nid = None;
-        if let Some(inline) = root_inode.inline() {
-            let inline_block = DirectoryBlock::ref_from_bytes(inline).unwrap();
-            for entry in inline_block.entries().unwrap() {
-                let entry = entry.unwrap();
-                if entry.name == b"mixed" {
-                    mixed_nid = Some(entry.nid());
-                    break;
-                }
-            }
-        }
-        for blkid in img.inode_blocks(&root_inode).unwrap() {
-            let block = img.directory_block(blkid).unwrap();
-            for entry in block.entries().unwrap() {
-                let entry = entry.unwrap();
-                if entry.name == b"mixed" {
-                    mixed_nid = Some(entry.nid());
-                    break;
-                }
-            }
-        }
-
-        let mixed_nid = mixed_nid.expect("mixed not found");
+        let mixed_nid = img.lookup_path(Path::new("/mixed")).unwrap().unwrap();
         validate_directory_entries(
             &img,
             mixed_nid,
@@ -2359,322 +2406,182 @@ mod tests {
 
     #[test]
     fn test_collect_objects_traversal() {
-        // Test that object collection properly traverses all directories
-        let dumpfile = r#"/ 0 40755 2 0 0 0 1000.0 - - -
-/dir1 0 40755 2 0 0 0 1000.0 - - -
-/dir1/file1 5 100644 1 0 0 0 1000.0 - hello -
-/dir2 0 40755 2 0 0 0 1000.0 - - -
-/dir2/subdir 0 40755 2 0 0 0 1000.0 - - -
-/dir2/subdir/file2 5 100644 1 0 0 0 1000.0 - world -
-"#;
+        let digest = Sha256HashValue::from_hex(&"ab".repeat(32)).unwrap();
+        let mut t = TestTree::new();
+        t.inline_file("dir1/file1", b"hello");
+        t.external_file("dir2/subdir/ext", digest.clone(), 4096);
+        let image = mkfs_erofs(&t.validate());
 
-        let fs = dumpfile_to_filesystem::<Sha256HashValue>(dumpfile).unwrap();
-        let image = mkfs_erofs(&mut ValidatedFileSystem::new(fs).unwrap());
-
-        // This should traverse all directories without error
-        let result = collect_objects::<Sha256HashValue>(&image);
-        assert!(
-            result.is_ok(),
-            "Failed to collect objects: {:?}",
-            result.err()
-        );
-    }
-
-    #[test]
-    fn test_pr188_empty_inline_directory() -> anyhow::Result<()> {
-        // Regression test for https://github.com/containers/composefs-rs/pull/188
-        //
-        // The bug: ObjectCollector::visit_inode at lines 553-554 unconditionally does:
-        //   let tail = DirectoryBlock::ref_from_bytes(inode.inline()).unwrap();
-        //   self.visit_directory_block(tail);
-        //
-        // When inode.inline() is empty, DirectoryBlock::ref_from_bytes succeeds but then
-        // visit_directory_block calls n_entries() which panics trying to read 12 bytes
-        // from an empty slice.
-        //
-        // This test generates an erofs image using C mkcomposefs, which creates directories
-        // with empty inline sections (unlike the Rust implementation which always includes
-        // . and .. entries).
-
-        // Generate a C-generated erofs image using mkcomposefs
-        let dumpfile_content = r#"/ 0 40755 2 0 0 0 1000.0 - - -
-/empty_dir 0 40755 2 0 0 0 1000.0 - - -
-"#;
-
-        // Create temporary files for dumpfile and erofs output
-        let temp_dir = tempfile::TempDir::new()?;
-        let temp_dir = temp_dir.path();
-        let dumpfile_path = temp_dir.join("pr188_test.dump");
-        let erofs_path = temp_dir.join("pr188_test.erofs");
-
-        // Write dumpfile
-        std::fs::write(&dumpfile_path, dumpfile_content).expect("Failed to write test dumpfile");
-
-        // Run mkcomposefs to generate erofs image
-        let output = match std::process::Command::new("mkcomposefs")
-            .arg("--from-file")
-            .arg(&dumpfile_path)
-            .arg(&erofs_path)
-            .output()
-        {
-            Ok(out) => out,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-
-        assert!(
-            output.status.success(),
-            "mkcomposefs failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        // Read the generated erofs image
-        let image = std::fs::read(&erofs_path).expect("Failed to read generated erofs");
-
-        // The C mkcomposefs creates directories with empty inline sections.
-        let r = collect_objects::<Sha256HashValue>(&image).unwrap();
-        assert_eq!(r.len(), 0);
-
-        Ok(())
+        let objs = collect_objects::<Sha256HashValue>(&image).unwrap();
+        assert_eq!(objs.len(), 1);
+        assert!(objs.contains(&digest));
     }
 
     #[test]
     fn test_round_trip_basic() {
-        // Full round-trip: dumpfile -> tree -> erofs -> read back -> validate (V2)
-        let dumpfile = r#"/ 0 40755 2 0 0 0 1000.0 - - -
-/file1 5 100644 1 0 0 0 1000.0 - hello -
-/file2 6 100644 1 0 0 0 1000.0 - world! -
-/dir1 0 40755 2 0 0 0 1000.0 - - -
-/dir1/nested 8 100644 1 0 0 0 1000.0 - content1 -
-"#;
-
-        let fs = dumpfile_to_filesystem::<Sha256HashValue>(dumpfile).unwrap();
-        let image = mkfs_erofs_versioned(
-            &mut ValidatedFileSystem::new(fs).unwrap(),
-            FormatVersion::V2,
-        );
+        let mut t = TestTree::new();
+        t.inline_file("file1", b"hello");
+        t.inline_file("file2", b"world!");
+        t.inline_file("dir1/nested", b"content1");
+        let image = mkfs_erofs(&t.validate());
         let img = Image::open(&image).unwrap();
 
-        // Verify root entries
-        let root_nid = img.sb.root_nid.get() as u64;
-        validate_directory_entries(&img, root_nid, &[".", "..", "file1", "file2", "dir1"]);
-
-        // Collect all entries and verify structure
-        let mut entries_map: HashMap<Vec<u8>, u64> = HashMap::new();
-        let root_inode = img.root().unwrap();
-
-        if let Some(inline) = root_inode.inline() {
-            let inline_block = DirectoryBlock::ref_from_bytes(inline).unwrap();
-            for entry in inline_block.entries().unwrap() {
-                let entry = entry.unwrap();
-                entries_map.insert(entry.name.to_vec(), entry.nid());
-            }
-        }
-
-        for blkid in img.inode_blocks(&root_inode).unwrap() {
-            let block = img.directory_block(blkid).unwrap();
-            for entry in block.entries().unwrap() {
-                let entry = entry.unwrap();
-                entries_map.insert(entry.name.to_vec(), entry.nid());
-            }
-        }
-
-        // Verify we can read file contents
-        let file1_nid = entries_map
-            .get(b"file1".as_slice())
-            .expect("file1 not found");
-        let file1_inode = img.inode(*file1_nid).unwrap();
+        let file1_nid = img.lookup_path(Path::new("/file1")).unwrap().unwrap();
+        let file1_inode = img.inode(file1_nid).unwrap();
         assert!(!file1_inode.mode().is_dir());
         assert_eq!(file1_inode.size(), 5);
-
-        let inline_data = file1_inode.inline();
-        assert_eq!(inline_data, Some(b"hello".as_slice()));
-    }
-
-    /// Helper: round-trip a dumpfile through V2 erofs and compare the result.
-    fn round_trip_dumpfile(input: &str) -> (String, String) {
-        let fs_orig = dumpfile_to_filesystem::<Sha256HashValue>(input).unwrap();
-
-        let mut orig_output = Vec::new();
-        write_dumpfile(&mut orig_output, &fs_orig).unwrap();
-        let orig_str = String::from_utf8(orig_output).unwrap();
-
-        let image = mkfs_erofs_versioned(
-            &mut ValidatedFileSystem::new(fs_orig).unwrap(),
-            FormatVersion::V2,
-        );
-        let fs_rt = erofs_to_filesystem::<Sha256HashValue>(&image).unwrap();
-
-        let mut rt_output = Vec::new();
-        write_dumpfile(&mut rt_output, &fs_rt).unwrap();
-        let rt_str = String::from_utf8(rt_output).unwrap();
-
-        (orig_str, rt_str)
+        assert_eq!(file1_inode.inline(), Some(b"hello".as_slice()));
     }
 
     #[test]
     fn test_erofs_to_filesystem_empty_root() {
-        let dumpfile = "/ 0 40755 2 0 0 0 1000.0 - - -\n";
-        let (orig, rt) = round_trip_dumpfile(dumpfile);
-        assert_eq!(orig, rt);
+        let vfs = TestTree::new().validate();
+        let img = mkfs_erofs(&vfs);
+        let rt = erofs_to_filesystem::<Sha256HashValue>(&img).unwrap();
+        assert_fs_eq(&vfs.0, &rt);
     }
 
     #[test]
     fn test_erofs_to_filesystem_inline_files() {
-        let dumpfile = r#"/ 0 40755 2 0 0 0 1000.0 - - -
-/empty 0 100644 1 0 0 0 1000.0 - - -
-/hello 5 100644 1 0 0 0 1000.0 - hello -
-/world 6 100644 1 0 0 0 1000.0 - world! -
-"#;
-        let (orig, rt) = round_trip_dumpfile(dumpfile);
-        assert_eq!(orig, rt);
+        let mut t = TestTree::new();
+        t.inline_file("empty", b"");
+        t.inline_file("hello", b"hello");
+        t.inline_file("world", b"world!");
+        let vfs = t.validate();
+        let img = mkfs_erofs(&vfs);
+        let rt = erofs_to_filesystem::<Sha256HashValue>(&img).unwrap();
+        assert_fs_eq(&vfs.0, &rt);
     }
 
     #[test]
     fn test_erofs_to_filesystem_symlinks() {
-        let dumpfile = r#"/ 0 40755 2 0 0 0 1000.0 - - -
-/link1 7 120777 1 0 0 0 1000.0 /target - -
-/link2 11 120777 1 0 0 0 1000.0 /other/path - -
-"#;
-        let (orig, rt) = round_trip_dumpfile(dumpfile);
-        assert_eq!(orig, rt);
+        let mut t = TestTree::new();
+        t.symlink("link1", "/target");
+        t.symlink("link2", "/other/path");
+        let vfs = t.validate();
+        let img = mkfs_erofs(&vfs);
+        let rt = erofs_to_filesystem::<Sha256HashValue>(&img).unwrap();
+        assert_fs_eq(&vfs.0, &rt);
     }
 
     #[test]
     fn test_erofs_to_filesystem_nested_dirs() {
-        let dumpfile = r#"/ 0 40755 3 0 0 0 1000.0 - - -
-/a 0 40755 3 0 0 0 1000.0 - - -
-/a/b 0 40755 3 0 0 0 1000.0 - - -
-/a/b/c 0 40755 2 0 0 0 1000.0 - - -
-/a/b/c/file.txt 5 100644 1 0 0 0 1000.0 - hello -
-/a/b/other 3 100644 1 0 0 0 1000.0 - abc -
-"#;
-        let (orig, rt) = round_trip_dumpfile(dumpfile);
-        assert_eq!(orig, rt);
+        let mut t = TestTree::new();
+        t.inline_file("a/b/c/file.txt", b"hello");
+        t.inline_file("a/b/other", b"abc");
+        let vfs = t.validate();
+        let img = mkfs_erofs(&vfs);
+        let rt = erofs_to_filesystem::<Sha256HashValue>(&img).unwrap();
+        assert_fs_eq(&vfs.0, &rt);
     }
 
     #[test]
     fn test_erofs_to_filesystem_devices_and_fifos() {
-        let dumpfile = r#"/ 0 40755 2 0 0 0 1000.0 - - -
-/blk 0 60660 1 0 0 2049 1000.0 - - -
-/chr 0 20666 1 0 0 1025 1000.0 - - -
-/fifo 0 10644 1 0 0 0 1000.0 - - -
-"#;
-        let (orig, rt) = round_trip_dumpfile(dumpfile);
-        assert_eq!(orig, rt);
+        let mut t = TestTree::new();
+        t.blkdev("blk", 2049, stat_mode(0o660));
+        t.chrdev("chr", 1025, stat_mode(0o666));
+        t.fifo("fifo");
+        let vfs = t.validate();
+        let img = mkfs_erofs(&vfs);
+        let rt = erofs_to_filesystem::<Sha256HashValue>(&img).unwrap();
+        assert_fs_eq(&vfs.0, &rt);
     }
 
     #[test]
     fn test_erofs_to_filesystem_xattrs() {
-        let dumpfile = "/ 0 40755 2 0 0 0 1000.0 - - - security.selinux=system_u:object_r:root_t:s0\n\
-             /file 5 100644 1 0 0 0 1000.0 - hello - user.myattr=myvalue\n";
-        let (orig, rt) = round_trip_dumpfile(dumpfile);
-        assert_eq!(orig, rt);
+        let mut t = TestTree::new();
+        t.with_root_xattr("security.selinux", b"system_u:object_r:root_t:s0");
+        let mut fstat = stat_mode(0o644);
+        fstat
+            .xattrs
+            .insert(Box::from(OsStr::new("user.myattr")), Box::from(b"myvalue".as_slice()));
+        t.inline_file_stat("file", fstat, b"hello");
+        let vfs = t.validate();
+        let img = mkfs_erofs(&vfs);
+        let rt = erofs_to_filesystem::<Sha256HashValue>(&img).unwrap();
+        assert_fs_eq(&vfs.0, &rt);
     }
 
     #[test]
     fn test_erofs_to_filesystem_escaped_overlay_xattrs() {
-        // The writer escapes trusted.overlay.X to trusted.overlay.overlay.X.
-        // Round-tripping must preserve the original xattr name.
-        let dumpfile = "/ 0 40755 2 0 0 0 1000.0 - - -\n\
-             /file 5 100644 1 0 0 0 1000.0 - hello - trusted.overlay.custom=val\n";
-        let (orig, rt) = round_trip_dumpfile(dumpfile);
-        assert_eq!(orig, rt);
+        let mut t = TestTree::new();
+        let mut fstat = stat_mode(0o644);
+        fstat.xattrs.insert(
+            Box::from(OsStr::new("trusted.overlay.custom")),
+            Box::from(b"val".as_slice()),
+        );
+        t.inline_file_stat("file", fstat, b"hello");
+        let vfs = t.validate();
+        let img = mkfs_erofs(&vfs);
+        let rt = erofs_to_filesystem::<Sha256HashValue>(&img).unwrap();
+        assert_fs_eq(&vfs.0, &rt);
     }
 
     #[test]
     fn test_erofs_to_filesystem_external_file() {
-        // External file with a known fsverity digest.
-        // Use a size much larger than the image to verify that
-        // restrict_to_composefs() allows large sizes for ChunkBased
-        // (external) files — their size reflects the real file on
-        // the underlying filesystem, not data stored in the image.
-        let digest = "a".repeat(64);
-        let pathname = format!("{}/{}", &digest[..2], &digest[2..]);
-        let dumpfile = format!(
-            "/ 0 40755 2 0 0 0 1000.0 - - -\n\
-             /ext 1000000000 100644 1 0 0 0 1000.0 {pathname} - {digest}\n"
-        );
-        let (orig, rt) = round_trip_dumpfile(&dumpfile);
-        assert_eq!(orig, rt);
+        let digest = Sha256HashValue::from_hex(&"aa".repeat(32)).unwrap();
+        let mut t = TestTree::new();
+        t.external_file("ext", digest, 1_000_000_000);
+        let vfs = t.validate();
+        let img = mkfs_erofs(&vfs);
+        let rt = erofs_to_filesystem::<Sha256HashValue>(&img).unwrap();
+        assert_fs_eq(&vfs.0, &rt);
     }
 
     #[test]
     fn test_erofs_to_filesystem_hardlinks() {
-        let dumpfile = r#"/ 0 40755 2 0 0 0 1000.0 - - -
-/original 11 100644 2 0 0 0 1000.0 - hello_world -
-/hardlink 0 @120000 2 0 0 0 0.0 /original - -
-"#;
+        let mut t = TestTree::new();
+        let orig_id = t.inline_file("original", b"hello_world");
+        t.hardlink("hardlink", orig_id);
+        let vfs = t.validate();
+        let img = mkfs_erofs(&vfs);
+        let rt = erofs_to_filesystem::<Sha256HashValue>(&img).unwrap();
 
-        let fs_orig = dumpfile_to_filesystem::<Sha256HashValue>(dumpfile).unwrap();
-        let mut vfs_orig = ValidatedFileSystem::new(fs_orig).unwrap();
-        let image = mkfs_erofs(&mut vfs_orig);
-        let fs_rt = erofs_to_filesystem::<Sha256HashValue>(&image).unwrap();
-
-        // Verify hardlink sharing via LeafId
-        {
-            let orig_id = fs_rt.root.leaf_id(OsStr::new("original")).unwrap();
-            let hardlink_id = fs_rt.root.leaf_id(OsStr::new("hardlink")).unwrap();
-            assert_eq!(
-                orig_id, hardlink_id,
-                "hardlink entries should share the same LeafId"
-            );
-        }
-
-        // Verify dumpfile round-trips correctly
-        let mut orig_output = Vec::new();
-        write_dumpfile(&mut orig_output, &vfs_orig.0).unwrap();
-        let orig_str = String::from_utf8(orig_output).unwrap();
-
-        let mut rt_output = Vec::new();
-        write_dumpfile(&mut rt_output, &fs_rt).unwrap();
-        let rt_str = String::from_utf8(rt_output).unwrap();
-        assert_eq!(orig_str, rt_str);
+        let rt_orig = rt.root.leaf_id(OsStr::new("original")).unwrap();
+        let rt_link = rt.root.leaf_id(OsStr::new("hardlink")).unwrap();
+        assert_eq!(rt_orig, rt_link, "hardlink entries should share the same LeafId");
+        assert_fs_eq(&vfs.0, &rt);
     }
 
     #[test]
     fn test_erofs_to_filesystem_mixed_types() {
-        let dumpfile = r#"/ 0 40755 3 0 0 0 1000.0 - - -
-/blk 0 60660 1 0 6 259 1000.0 - - -
-/chr 0 20666 1 0 6 1025 1000.0 - - -
-/dir 0 40755 2 42 42 0 2000.0 - - -
-/dir/nested 3 100644 1 42 42 0 2000.0 - abc -
-/fifo 0 10644 1 0 0 0 1000.0 - - -
-/hello 5 100644 1 1000 1000 0 1500.0 - hello -
-/link 7 120777 1 0 0 0 1000.0 /target - -
-"#;
-        let (orig, rt) = round_trip_dumpfile(dumpfile);
-        assert_eq!(orig, rt);
+        let mut t = TestTree::new();
+        t.blkdev("blk", 259, stat_full(0o660, 0, 6, 1000));
+        t.chrdev("chr", 1025, stat_full(0o666, 0, 6, 1000));
+        t.mkdir_stat("dir", stat_full(0o755, 42, 42, 2000));
+        t.inline_file_stat("dir/nested", stat_full(0o644, 42, 42, 2000), b"abc");
+        t.fifo("fifo");
+        t.inline_file_stat("hello", stat_full(0o644, 1000, 1000, 1500), b"hello");
+        t.symlink("link", "/target");
+        let vfs = t.validate();
+        let img = mkfs_erofs(&vfs);
+        let rt = erofs_to_filesystem::<Sha256HashValue>(&img).unwrap();
+        assert_fs_eq(&vfs.0, &rt);
     }
 
     #[test]
     fn test_restrict_to_composefs_rejects_unsupported_features() {
-        // Build a minimal valid composefs image (just a root directory).
-        let dumpfile = "/ 0 40755 2 0 0 0 1000.0 - - -\n";
-        let fs = dumpfile_to_filesystem::<Sha256HashValue>(dumpfile).unwrap();
-        let base_image = mkfs_erofs(&mut ValidatedFileSystem::new(fs).unwrap());
+        let vfs = TestTree::new().validate();
+        let base_image = mkfs_erofs_with_options(
+            &vfs,
+            &ErofsOptions::composefs(RedirectMode::Cas).with_sb_checksum(false),
+        );
 
-        // Sanity: the unmodified image passes restrict_to_composefs().
         Image::open(&base_image)
             .unwrap()
             .restrict_to_composefs()
             .expect("unmodified image should be accepted");
 
-        // Superblock starts at byte 1024 in the image.
-        const SB_OFFSET: usize = 1024;
+        const SB_OFFSET: usize = EROFS_SUPER_OFFSET;
+        const FEATURE_COMPAT: usize = SB_OFFSET + 8;
+        const EXTSLOTS: usize = SB_OFFSET + 13;
+        const META_BLKADDR: usize = SB_OFFSET + 40;
+        const FEATURE_INCOMPAT: usize = SB_OFFSET + 80;
+        const AVAILABLE_COMPR_ALGS: usize = SB_OFFSET + 84;
+        const EXTRA_DEVICES: usize = SB_OFFSET + 86;
+        const XATTR_PREFIX_COUNT: usize = SB_OFFSET + 91;
+        const PACKED_NID: usize = SB_OFFSET + 96;
 
-        // Field offsets within the Superblock struct (repr(C), all LE).
-        const FEATURE_COMPAT: usize = SB_OFFSET + 8; // U32
-        const EXTSLOTS: usize = SB_OFFSET + 13; // u8
-        const FEATURE_INCOMPAT: usize = SB_OFFSET + 80; // U32
-        const AVAILABLE_COMPR_ALGS: usize = SB_OFFSET + 84; // U16
-        const EXTRA_DEVICES: usize = SB_OFFSET + 86; // U16
-        const META_BLKADDR: usize = SB_OFFSET + 40; // U32
-        const XATTR_PREFIX_COUNT: usize = SB_OFFSET + 91; // u8
-        const PACKED_NID: usize = SB_OFFSET + 96; // U64
-
-        /// A mutation to apply to the image bytes before calling
-        /// restrict_to_composefs().
         enum Mutation {
             U8(usize, u8),
             U16(usize, u16),
@@ -2745,22 +2652,13 @@ mod tests {
             let mut image = base_image.clone();
             match case.mutation {
                 Mutation::U8(off, val) => image[off] = val,
-                Mutation::U16(off, val) => {
-                    image[off..off + 2].copy_from_slice(&val.to_le_bytes());
-                }
-                Mutation::U32(off, val) => {
-                    image[off..off + 4].copy_from_slice(&val.to_le_bytes());
-                }
-                Mutation::U64(off, val) => {
-                    image[off..off + 8].copy_from_slice(&val.to_le_bytes());
-                }
+                Mutation::U16(off, val) => image[off..off + 2].copy_from_slice(&val.to_le_bytes()),
+                Mutation::U32(off, val) => image[off..off + 4].copy_from_slice(&val.to_le_bytes()),
+                Mutation::U64(off, val) => image[off..off + 8].copy_from_slice(&val.to_le_bytes()),
             }
 
-            // Image::open() may itself reject certain mutations (e.g.
-            // meta_blkaddr pointing past the image), so accept errors
-            // from either open() or restrict_to_composefs().
             let result = Image::open(&image).and_then(|img| img.restrict_to_composefs());
-            let err = result.expect_err(&format!("{}: should have been rejected", case.name,));
+            let err = result.expect_err(&format!("{}: should have been rejected", case.name));
             let msg = format!("{err}");
             assert!(
                 msg.contains(case.expected_substr),
@@ -2773,949 +2671,519 @@ mod tests {
 
     #[test]
     fn test_rejects_corrupted_dot_and_dotdot() {
-        // Build a valid image and corrupt directory '.' and '..' entries
-        // to verify they are rejected by erofs_to_filesystem().
-        let dumpfile = r#"/ 4096 40755 3 0 0 0 1000.0 - - -
-/dir 4096 40755 2 0 0 0 1000.0 - - -
-/file 5 100644 1 0 0 0 1000.0 - hello -
-"#;
+        let mut t = TestTree::new();
+        t.mkdir("dir");
+        t.inline_file("file", b"hello");
+        let base_image = mkfs_erofs_with_options(
+            &t.validate(),
+            &ErofsOptions::default().with_sb_checksum(false),
+        );
 
-        let fs = dumpfile_to_filesystem::<Sha256HashValue>(dumpfile).unwrap();
-        let base_image = mkfs_erofs(&mut ValidatedFileSystem::new(fs).unwrap());
-
-        // Sanity: unmodified image round-trips fine
-        erofs_to_filesystem::<Sha256HashValue>(&base_image)
-            .expect("unmodified image should be accepted");
+        erofs_to_filesystem::<Sha256HashValue>(&base_image).unwrap();
         if let Some(ok) = run_fsck_erofs(&base_image) {
             assert!(ok, "fsck.erofs should accept unmodified image");
         }
 
-        // Find the byte positions of '.' entry nids in the image.
-        // Directory entries are stored inline after the inode header + xattrs.
-        // Each DirectoryEntryHeader is 12 bytes, with inode_offset at byte 0 (U64).
-        // Entries are sorted by name, so '.' comes first, then '..'.
         let img = Image::open(&base_image).unwrap();
-        let root_nid = img.sb.root_nid.get() as u64;
-
-        // Find the child directory's nid
-        let dir_nid = img.find_child_nid(root_nid, b"dir").unwrap().unwrap();
-
-        // Locate the child directory's inline data in the raw image.
-        // The inode is at inodes_start + nid * 32, and the inline data
-        // follows the header + xattrs.
+        let dir_nid = img.lookup_path(Path::new("/dir")).unwrap().unwrap();
         let dir_inode = img.inode(dir_nid).unwrap();
         let dir_inline = dir_inode.inline().unwrap();
-
-        // Get byte offset of the inline data within the image
-        let inline_ptr = dir_inline.as_ptr() as usize;
-        let image_ptr = base_image.as_ptr() as usize;
-        let inline_offset = inline_ptr - image_ptr;
+        let inline_offset = dir_inline.as_ptr() as usize - base_image.as_ptr() as usize;
         drop(img);
 
-        // The inline directory block contains entries sorted by name.
-        // For /dir, entries are: '.', '..'.
-        // Each DirectoryEntryHeader is 12 bytes with inode_offset (U64) at offset 0.
-
-        struct Case {
-            name: &'static str,
-            // Byte offset of the inode_offset field to corrupt, relative to inline_offset
-            entry_byte_offset: usize,
-            expected_error: &'static str,
-        }
-
-        let cases = [
-            Case {
-                name: "corrupted '.' entry",
-                entry_byte_offset: 0, // first entry's inode_offset
-                expected_error: "'.'",
-            },
-            Case {
-                name: "corrupted '..' entry",
-                entry_byte_offset: 12, // second entry's inode_offset
-                expected_error: "'..'",
-            },
-        ];
-
-        for case in &cases {
+        for (name, entry_byte_offset, expected_error) in [
+            ("corrupted '.' entry", 0usize, "'.'"),
+            ("corrupted '..' entry", 12usize, "'..'"),
+        ] {
             let mut image = base_image.clone();
-            let entry_start = inline_offset + case.entry_byte_offset;
-            // Write a bogus nid (0xDEAD) that doesn't match the directory's own nid
-            // Use zerocopy to get a typed &mut DirectoryEntryHeader instead of raw bytes.
+            let entry_start = inline_offset + entry_byte_offset;
             let hdr = DirectoryEntryHeader::mut_from_bytes(
                 &mut image[entry_start..entry_start + size_of::<DirectoryEntryHeader>()],
             )
-            .expect("entry slice must be a valid DirectoryEntryHeader");
+            .unwrap();
             hdr.inode_offset = zerocopy::little_endian::U64::new(0xDEAD);
 
-            let result = erofs_to_filesystem::<Sha256HashValue>(&image);
-            let err = result.expect_err(&format!("{}: should have been rejected", case.name));
+            let err = erofs_to_filesystem::<Sha256HashValue>(&image).unwrap_err();
             let msg = format!("{err:#}");
-            assert!(
-                msg.contains(case.expected_error),
-                "{}: expected error containing {:?}, got: {msg}",
-                case.name,
-                case.expected_error,
-            );
-
-            // Cross-check with fsck.erofs if available
+            assert!(msg.contains(expected_error), "{name}: got {msg}");
             if let Some(ok) = run_fsck_erofs(&image) {
-                assert!(
-                    !ok,
-                    "{}: fsck.erofs should also reject this corruption",
-                    case.name,
-                );
+                assert!(!ok, "{name}: fsck.erofs should reject corrupted dot entry");
             }
         }
     }
 
     #[test]
     fn test_rejects_corrupted_nlink() {
-        // Build a valid image and corrupt a leaf inode's nlink field to
-        // verify nlink validation catches the mismatch.
-        let dumpfile = r#"/ 4096 40755 2 0 0 0 1000.0 - - -
-/file 5 100644 1 0 0 0 1000.0 - hello -
-"#;
+        let mut t = TestTree::new();
+        t.inline_file("file", b"hello");
+        let base_image = mkfs_erofs_with_options(
+            &t.validate(),
+            &ErofsOptions::default().with_sb_checksum(false),
+        );
+        erofs_to_filesystem::<Sha256HashValue>(&base_image).unwrap();
 
-        let fs = dumpfile_to_filesystem::<Sha256HashValue>(dumpfile).unwrap();
-        let base_image = mkfs_erofs(&mut ValidatedFileSystem::new(fs).unwrap());
-
-        // Sanity check
-        erofs_to_filesystem::<Sha256HashValue>(&base_image)
-            .expect("unmodified image should be accepted");
-
-        // Find the file inode and corrupt its nlink field.
         let img = Image::open(&base_image).unwrap();
-        let root_nid = img.sb.root_nid.get() as u64;
-        let file_nid = img.find_child_nid(root_nid, b"file").unwrap().unwrap();
-
-        // Use the typed Image API to locate the inode slot without raw byte arithmetic.
-        let inode = img.inode(file_nid).unwrap();
-        let is_extended = matches!(inode, InodeType::Extended(_));
+        let file_nid = img.lookup_path(Path::new("/file")).unwrap().unwrap();
+        let is_extended = matches!(img.inode(file_nid).unwrap(), InodeType::Extended(_));
         let inodes_start = img.image.len() - img.inodes.len();
         let inode_slot_start = inodes_start + file_nid as usize * 32;
-        drop(inode);
         drop(img);
 
         let mut image = base_image.clone();
         let slot = &mut image[inode_slot_start..];
         if is_extended {
-            let hdr =
-                ExtendedInodeHeader::mut_from_bytes(&mut slot[..size_of::<ExtendedInodeHeader>()])
-                    .expect("inode slot must be a valid ExtendedInodeHeader");
+            let hdr = ExtendedInodeHeader::mut_from_bytes(
+                &mut slot[..size_of::<ExtendedInodeHeader>()],
+            )
+            .unwrap();
             hdr.nlink = zerocopy::little_endian::U32::new(5);
         } else {
             let hdr =
                 CompactInodeHeader::mut_from_bytes(&mut slot[..size_of::<CompactInodeHeader>()])
-                    .expect("inode slot must be a valid CompactInodeHeader");
+                    .unwrap();
             hdr.nlink = zerocopy::little_endian::U16::new(5);
         }
 
-        let result = erofs_to_filesystem::<Sha256HashValue>(&image);
-        let err = result.expect_err("corrupted nlink should be rejected");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("nlink mismatch"),
-            "expected nlink mismatch error, got: {msg}",
-        );
-
-        // Note: fsck.erofs (as of 1.9) does not validate nlink counts --
-        // it reads nlink from disk and trusts it.  We intentionally go
-        // further here.
+        let err = erofs_to_filesystem::<Sha256HashValue>(&image).unwrap_err();
+        assert!(format!("{err:#}").contains("nlink mismatch"));
     }
 
     #[test]
     fn test_rejects_corrupted_directory_nlink() {
-        // Build a valid image and corrupt a directory inode's nlink to
-        // verify directory nlink validation.
-        let dumpfile = r#"/ 4096 40755 3 0 0 0 1000.0 - - -
-/dir 4096 40755 2 0 0 0 1000.0 - - -
-/file 5 100644 1 0 0 0 1000.0 - hello -
-"#;
+        let mut t = TestTree::new();
+        t.mkdir("dir");
+        t.inline_file("file", b"hello");
+        let base_image = mkfs_erofs_with_options(
+            &t.validate(),
+            &ErofsOptions::default().with_sb_checksum(false),
+        );
+        erofs_to_filesystem::<Sha256HashValue>(&base_image).unwrap();
 
-        let fs = dumpfile_to_filesystem::<Sha256HashValue>(dumpfile).unwrap();
-        let base_image = mkfs_erofs(&mut ValidatedFileSystem::new(fs).unwrap());
-
-        // Sanity check
-        erofs_to_filesystem::<Sha256HashValue>(&base_image)
-            .expect("unmodified image should be accepted");
-
-        // Find the child directory inode and corrupt its nlink
         let img = Image::open(&base_image).unwrap();
-        let root_nid = img.sb.root_nid.get() as u64;
-        let dir_nid = img.find_child_nid(root_nid, b"dir").unwrap().unwrap();
-
-        // Use the typed Image API to locate the inode slot without raw byte arithmetic.
-        let inode = img.inode(dir_nid).unwrap();
-        let is_extended = matches!(inode, InodeType::Extended(_));
+        let dir_nid = img.lookup_path(Path::new("/dir")).unwrap().unwrap();
+        let is_extended = matches!(img.inode(dir_nid).unwrap(), InodeType::Extended(_));
         let inodes_start = img.image.len() - img.inodes.len();
         let inode_slot_start = inodes_start + dir_nid as usize * 32;
-        drop(inode);
         drop(img);
 
         let mut image = base_image.clone();
         let slot = &mut image[inode_slot_start..];
         if is_extended {
-            let hdr =
-                ExtendedInodeHeader::mut_from_bytes(&mut slot[..size_of::<ExtendedInodeHeader>()])
-                    .expect("inode slot must be a valid ExtendedInodeHeader");
+            let hdr = ExtendedInodeHeader::mut_from_bytes(
+                &mut slot[..size_of::<ExtendedInodeHeader>()],
+            )
+            .unwrap();
             hdr.nlink = zerocopy::little_endian::U32::new(99);
         } else {
             let hdr =
                 CompactInodeHeader::mut_from_bytes(&mut slot[..size_of::<CompactInodeHeader>()])
-                    .expect("inode slot must be a valid CompactInodeHeader");
+                    .unwrap();
             hdr.nlink = zerocopy::little_endian::U16::new(99);
         }
 
-        let result = erofs_to_filesystem::<Sha256HashValue>(&image);
-        let err = result.expect_err("corrupted directory nlink should be rejected");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("nlink mismatch"),
-            "expected directory nlink mismatch error, got: {msg}",
-        );
-
-        // Note: fsck.erofs (as of 1.9) does not validate nlink counts.
+        let err = erofs_to_filesystem::<Sha256HashValue>(&image).unwrap_err();
+        assert!(format!("{err:#}").contains("nlink mismatch"));
     }
 
     #[test]
     fn test_inode_blocks_rejects_oversized_range() {
-        // Build a minimal valid EROFS image, then corrupt the root inode's
-        // size field to an astronomically large value.  blocks() must
-        // reject it instead of producing a trillion-element iterator.
-        //
-        // The corrupted size must be a multiple of block_size so that
-        // additional_bytes() (which uses `size % block_size` for FlatInline)
-        // stays the same and the inode still parses successfully.
-        let dumpfile = "/ 0 40755 1 0 0 0 0.0 - - -\n";
-        let fs = dumpfile_to_filesystem::<Sha256HashValue>(dumpfile).unwrap();
-        let mut image = mkfs_erofs(&mut ValidatedFileSystem::new(fs).unwrap());
+        let vfs = TestTree::new().validate();
+        let mut image = mkfs_erofs_with_options(
+            &vfs,
+            &ErofsOptions::default().with_sb_checksum(false),
+        );
 
         let img = Image::open(&image).unwrap();
         let root_nid = img.sb.root_nid.get() as u64;
         let block_size = img.block_size;
-
-        // Use the typed Image API to locate the inode slot without raw byte arithmetic.
-        let inode = img.inode(root_nid).unwrap();
-        let is_extended = matches!(inode, InodeType::Extended(_));
+        let is_extended = matches!(img.inode(root_nid).unwrap(), InodeType::Extended(_));
         let inodes_start = img.image.len() - img.inodes.len();
         let inode_slot_start = inodes_start + root_nid as usize * 32;
-        drop(inode);
         drop(img);
 
-        // Use a huge size that is a multiple of block_size (4096) so inline
-        // tail size stays 0 and the inode remains parseable.
         let huge_size: u64 = (block_size as u64) * 1_000_000_000;
-
         let slot = &mut image[inode_slot_start..];
         if is_extended {
-            let hdr =
-                ExtendedInodeHeader::mut_from_bytes(&mut slot[..size_of::<ExtendedInodeHeader>()])
-                    .expect("inode slot must be a valid ExtendedInodeHeader");
+            let hdr = ExtendedInodeHeader::mut_from_bytes(
+                &mut slot[..size_of::<ExtendedInodeHeader>()],
+            )
+            .unwrap();
             hdr.size = zerocopy::little_endian::U64::new(huge_size);
         } else {
             let hdr =
                 CompactInodeHeader::mut_from_bytes(&mut slot[..size_of::<CompactInodeHeader>()])
-                    .expect("inode slot must be a valid CompactInodeHeader");
+                    .unwrap();
             hdr.size = zerocopy::little_endian::U32::new(huge_size as u32);
         }
 
         let img = Image::open(&image).unwrap();
         let root = img.root().unwrap();
-        let result = img.inode_blocks(&root);
-        assert!(
-            result.is_err(),
-            "blocks() should reject oversized block range"
-        );
-        let err = result.unwrap_err().to_string();
+        let err = img.inode_blocks(&root).unwrap_err().to_string();
         assert!(err.contains("exceeds image"), "unexpected error: {err}");
     }
 
-    /// Regression test for a fuzzer-found crash where duplicate directory entry
-    /// names caused orphaned leaves (the second insert silently replaced the
-    /// first in the BTreeMap, leaving the first leaf unreferenced).
     #[test]
     fn test_duplicate_dirent_rejected() {
-        // Build a valid V2 image with two files (V2 for predictable byte layout)
-        let dumpfile = r#"/ 0 40755 2 0 0 0 1000.0 - - -
-/aaa 5 100644 1 0 0 0 1000.0 - hello -
-/bbb 5 100644 1 0 0 0 1000.0 - world -
-"#;
-        let fs = dumpfile_to_filesystem::<Sha256HashValue>(dumpfile).unwrap();
-        let image = mkfs_erofs_versioned(
-            &mut ValidatedFileSystem::new(fs).unwrap(),
-            FormatVersion::V2,
+        let mut t = TestTree::new();
+        t.inline_file("aaa", b"hello");
+        t.inline_file("bbb", b"world");
+        let image = mkfs_erofs_with_options(
+            &t.validate(),
+            &ErofsOptions::default().with_sb_checksum(false),
         );
 
-        // Sanity: the unmodified image round-trips fine
         erofs_to_filesystem::<Sha256HashValue>(&image).unwrap();
 
-        // Corrupt the image: rename "bbb" to "aaa" so there's a duplicate
         let mut bad = image.clone();
-        let needle = b"bbb";
         let pos = bad
-            .windows(needle.len())
-            .position(|w| w == needle)
+            .windows(3)
+            .position(|w| w == b"bbb")
             .expect("filename not found in image");
-        bad[pos..pos + needle.len()].copy_from_slice(b"aaa");
+        bad[pos..pos + 3].copy_from_slice(b"aaa");
 
         let err = erofs_to_filesystem::<Sha256HashValue>(&bad).unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("Duplicate directory entry"),
-            "unexpected error: {msg}"
-        );
+        assert!(format!("{err:#}").contains("Duplicate directory entry"));
     }
 
-    /// Regression test for the block-boundary EUCLEAN bug (bug.md).
-    ///
-    /// Old kernels (< 6.12) return EFSCORRUPTED from erofs_fill_symlink() when:
-    ///   (inode_offset % block_size) + inode_and_xattr_size + symlink_len > block_size
-    ///
-    /// The V1 writer previously used the wrong condition (derived from the
-    /// non-symlink branch of the C reference) and padded the wrong target
-    /// (inline_start rather than inode_start), silently producing images that
-    /// would EUCLEAN on CentOS Stream 9 (kernel 5.14) for symlinks with large
-    /// SELinux xattrs such as those in /etc/pki/ca-trust/extracted/pem/directory-hash/.
-    ///
-    /// This test:
-    ///  1. Builds a V1 image that forces a symlink inode near a block boundary
-    ///     by packing enough filler inodes before it.
-    ///  2. Asserts the validator passes (writer fixed the layout).
-    ///  3. Asserts the symlink round-trips correctly.
-    ///
-    /// The construction: inode table starts at offset 1152. We add enough
-    /// compact filler inodes (FIFOs, 32 bytes each with min mtime) to push
-    /// the subsequent symlink to a position where the old code would have
-    /// placed it straddling the 4096-byte boundary.
     #[test]
-    fn test_v1_symlink_block_boundary_euclean_regression() {
-        use crate::erofs::{format::FormatVersion, writer::mkfs_erofs_versioned};
-
-        // A realistic SELinux label of the kind found on ca-trust symlinks.
-        // 76 bytes — enough that header(64) + xattr(~140) + symlink(23) > 4096
-        // when the inode starts near offset 3968 within a block.
-        let selinux_label = "system_u:object_r:cert_t:s0\x00".repeat(2);
-        // Trim to exactly 56 bytes so xattr body is predictable
-        let selinux_label = &selinux_label[..selinux_label.len().min(56)];
-
-        // Build the dumpfile: root + many compact filler FIFOs + the victim symlink.
-        //
-        // Filler FIFOs: mtime=0, no xattrs → compact inode (32 bytes each in V1).
-        // The inode table starts at 1152. We need to fill up to offset ~3968 within
-        // some 4096-block, which is (3968 - 1152) % 4096 = 2816 bytes = 88 compact inodes
-        // in the first block.  Add a few more to cross into block 1 and land the
-        // victim at the right position in block 1.
-        //
-        // We overshoot slightly and rely on the writer's fix to pad correctly.
-        // The validator then confirms no inode violates the kernel condition.
-        let mut dumpfile = String::from("/ 0 40755 2 0 0 0 0.0 - - -\n");
+    fn test_symlink_block_boundary_euclean_regression() {
+        let mut t = TestTree::with_root_mtime(0);
         for i in 0..120usize {
-            dumpfile.push_str(&format!("/filler{i:03} 0 10644 1 0 0 0 0.0 - - -\n"));
+            t.fifo(&format!("filler{i:03}"));
         }
-        // Victim: symlink with a large SELinux xattr.
-        let target = "/etc/pki/ca-trust/source"; // 24-byte target
-        let target_len = target.len();
-        let xattr_val_hex: String = selinux_label
-            .bytes()
-            .map(|b| format!("\\x{b:02x}"))
-            .collect();
-        dumpfile.push_str(&format!(
-            "/victim {target_len} 120777 1 0 0 0 0.0 {target} - - security.selinux={xattr_val_hex}\n"
-        ));
-
-        let fs = dumpfile_to_filesystem::<Sha256HashValue>(&dumpfile).unwrap();
-        let image = mkfs_erofs_versioned(
-            &mut ValidatedFileSystem::new(fs).unwrap(),
-            FormatVersion::V1,
+        let target = "/etc/pki/ca-trust/source";
+        let mut sym_stat = stat_full(0o777, 0, 0, 0);
+        sym_stat.xattrs.insert(
+            Box::from(OsStr::new("security.selinux")),
+            Box::from(&b"system_u:object_r:cert_t:s0\0system_u:object_r:cert_t:s0\0"[..54]),
         );
+        t.symlink_stat("victim", sym_stat, target);
 
-        // The validator must pass: the writer should have padded the inode
-        // to a block boundary so the kernel condition is never violated.
+        let image = mkfs_erofs(&t.validate());
         Image::open(&image)
             .unwrap()
             .fsck_metadata()
-            .expect("V1 writer should produce valid inline layout (block-boundary fix)");
+            .expect("writer should produce valid inline symlink layout");
 
-        // The symlink target must round-trip correctly.
-        let fs_rt =
-            erofs_to_filesystem::<Sha256HashValue>(&image).expect("image should parse cleanly");
-        let victim_id = fs_rt
-            .root
-            .leaf_id(std::ffi::OsStr::new("victim"))
-            .expect("victim symlink not found in round-tripped filesystem");
-        let link_target = match &fs_rt.leaves[victim_id.0].content {
-            crate::tree::LeafContent::Symlink(t) => t.clone(),
-            other => panic!("victim should be a symlink, got {other:?}"),
-        };
-        assert_eq!(
-            link_target.as_ref(),
-            std::ffi::OsStr::new(target),
-            "symlink target mismatch after V1 round-trip"
-        );
+        let fs_rt = erofs_to_filesystem::<Sha256HashValue>(&image).unwrap();
+        let victim_id = fs_rt.root.leaf_id(OsStr::new("victim")).unwrap();
+        match &fs_rt.leaves[victim_id.0].content {
+            LeafContent::Symlink(s) => assert_eq!(s.as_ref(), OsStr::new(target)),
+            other => panic!("expected symlink, got {other:?}"),
+        }
     }
 
-    /// Tests that `fsck_metadata` catches a V1 image where symlink
-    /// padding was suppressed, causing the inode+inline data to cross a block
-    /// boundary.  Uses `WriterFaults` to inject the fault rather than raw byte
-    /// surgery, so the image is otherwise structurally coherent.
     #[test]
-    fn test_v1_inline_layout_validator_catches_bad_layout() {
-        use crate::erofs::{
-            format::FormatVersion,
-            writer::{WriterFaults, mkfs_erofs_versioned, mkfs_erofs_with_faults},
-        };
-
-        // Layout math (all sizes in bytes, block_size = 4096):
-        //
-        // A symlink crosses a block boundary when:
-        //   symlink_pos % 4096 + 32 (inode) + target_len > 4096
-        //   => symlink_pos % 4096 > 4096 - 32 - target_len
-        //
-        // With target_len = SYMLINK_MAX = 1024 (crate::SYMLINK_MAX):
-        //   symlink_pos % 4096 > 3040  (i.e. slot >= 96 within a block)
-        //
-        // Inode table layout (V1):
-        //   Bytes 0..1152  : composefs header (32 B) + pad to 1024 + EROFS superblock (128 B)
-        //                    = 36 slots (NID 0-35)
-        //   NID 36         : root inode (32 B inode header)
-        //   NID 36 inline  : root dir entries (inline, variable)
-        //
-        // With 50 filler files named "f00".."f49" (sort before "link"):
-        //   - 51 dirents: 51 * 12 = 612 B
-        //   - names: 50*3 + 4 = 154 B
-        //   - total inline: 766 B
-        //   - root occupies: 32 + ~766 = 798 B (slot-padded)
-        //   - 50 empty files: 50 * 32 = 1600 B
-        //   - symlink (without block-boundary padding): NID 113, pos_in_block=3616
-        //     3616 + 32 + 1024 = 4672 > 4096 → crossing condition ✓
-        //
-        // Note: the *good* image places the symlink at pos_in_block == 0 because
-        // the writer correctly pads it to a block boundary.  We verify crossing
-        // by checking the *bad* image (padding suppressed) instead.
-
-        // filler_count=50 places the symlink at NID 113 (pos_in_block=3616).
-        // Without the block-boundary padding: 3616 + 32 + 1024 = 4672 > 4096 ✓
-        // The assertion below verifies this whenever the test runs.
-        let filler_count = 50usize;
-        let mut lines = String::from("/ 0 40755 2 0 0 0 0.0 - - -\n");
-        for i in 0..filler_count {
-            lines.push_str(&format!("/f{i:02} 0 100644 1 0 0 0 0.0 - - -\n"));
+    fn test_inline_layout_validator_catches_bad_layout() {
+        let mut t = TestTree::with_root_mtime(0);
+        for i in 0..55usize {
+            t.fifo(&format!("f{i:02}"));
         }
-        let target = "a".repeat(crate::SYMLINK_MAX);
-        lines.push_str(&format!(
-            "/link {len} 120777 1 0 0 0 0.0 {target} - -\n",
-            len = target.len(),
-            target = target,
-        ));
-        let fs = dumpfile_to_filesystem::<Sha256HashValue>(&lines).unwrap();
-        let mut vfs = ValidatedFileSystem::new(fs).unwrap();
+        let target = "a".repeat(1024);
+        t.symlink_stat("link", stat_full(0o777, 0, 0, 0), &target);
+        let vfs = t.validate();
+        let opts = ErofsOptions::default().with_sb_checksum(false);
 
-        // The good image must pass validation.
-        let good_image = mkfs_erofs_versioned(&mut vfs, FormatVersion::V1);
+        let good_image = mkfs_erofs_with_options(&vfs, &opts);
         Image::open(&good_image)
             .unwrap()
             .fsck_metadata()
             .expect("valid image should pass");
 
-        // Build the faulted image (symlink pad suppressed).
         let mut faults = WriterFaults::new(42);
-        faults.skip_symlink_pad_rate = 1.0; // always skip padding
-        let bad_image = mkfs_erofs_with_faults(&mut vfs, FormatVersion::V1, faults);
+        faults.skip_symlink_pad_rate = 1.0;
+        let bad_image = mkfs_erofs_with_faults(&vfs, &opts, faults);
 
-        // Confirm the symlink in the bad image actually crosses a block boundary —
-        // i.e. the fault injection put the symlink at a dangerous slot.
-        {
-            let img = Image::open(&bad_image).unwrap();
-            let root_nid = img.sb.root_nid.get() as u64;
-            let link_nid = img
-                .find_child_nid(root_nid, b"link")
-                .unwrap()
-                .expect("link nid not found");
-            let link_offset = (link_nid * 32) as usize;
-            let pos_in_block = link_offset % 4096;
-            assert!(
-                pos_in_block + 32 + crate::SYMLINK_MAX > 4096,
-                "symlink at pos_in_block={pos_in_block} does not cross a block boundary \
-                 in the bad image (32+{symlink_max}={total} ≤ 4096); \
-                 increase filler_count (currently {filler_count})",
-                symlink_max = crate::SYMLINK_MAX,
-                total = 32 + crate::SYMLINK_MAX,
-            );
-        }
+        let img = Image::open(&bad_image).unwrap();
+        let link_nid = img.lookup_path(Path::new("/link")).unwrap().unwrap();
+        let pos_in_block = ((link_nid * 32) as usize) % 4096;
+        assert!(
+            pos_in_block + 32 + target.len() > 4096,
+            "expected crossing layout, got pos_in_block={pos_in_block}"
+        );
 
-        // The faulted image must fail validation.
-        let result = Image::open(&bad_image).unwrap().fsck_metadata();
-        assert!(
-            result.is_err(),
-            "validator should reject image with suppressed symlink padding"
-        );
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.contains("EUCLEAN") || msg.contains("nid"),
-            "error should mention EUCLEAN or nid, got: {msg}"
-        );
+        let msg = img.fsck_metadata().unwrap_err().to_string();
+        assert!(msg.contains("EUCLEAN") || msg.contains("nid"), "got: {msg}");
     }
 
-    /// B2: Files with a negative `st_mtim_sec` (pre-epoch mtime) must not corrupt
-    /// the V1 superblock `build_time` field.
-    ///
-    /// `calculate_min_mtime` casts `st_mtim_sec as u64`.  A value of -1 wraps to
-    /// `u64::MAX`, which is larger than any positive timestamp, so positive mtimes
-    /// are correctly selected as the minimum.  This test verifies that a filesystem
-    /// containing one inode with mtime = -1 and one with mtime = 1000 produces a
-    /// V1 image whose superblock `build_time` equals 1000.
     #[test]
     fn test_negative_mtime_does_not_corrupt_build_time() {
-        use std::{collections::BTreeMap, ffi::OsStr};
-
-        use crate::{
-            erofs::{format::FormatVersion, writer::mkfs_erofs_versioned},
-            fsverity::Sha256HashValue,
-            generic_tree::{LeafContent, Stat},
-            tree::{self, RegularFile},
-        };
-
-        let root_stat = Stat {
-            st_mode: 0o40755,
-            st_uid: 0,
-            st_gid: 0,
-            st_mtim_sec: 1000,
-            st_mtim_nsec: 0,
-            xattrs: BTreeMap::new(),
-        };
-
-        let mut fs = tree::FileSystem::<Sha256HashValue>::new(root_stat);
-
-        // Inode with negative mtime (-1).  As u64 this wraps to u64::MAX, which
-        // is larger than 1000, so it should NOT win the minimum comparison.
-        let neg_stat = Stat {
-            st_mode: 0o100644,
-            st_uid: 0,
-            st_gid: 0,
-            st_mtim_sec: -1,
-            st_mtim_nsec: 0,
-            xattrs: BTreeMap::new(),
-        };
-        let leaf_id = fs.push_leaf(
-            neg_stat,
-            LeafContent::Regular(RegularFile::Inline(Box::new([]))),
-        );
-        fs.root
-            .insert(OsStr::new("neg"), tree::Inode::leaf(leaf_id));
-
-        let image = mkfs_erofs_versioned(
-            &mut ValidatedFileSystem::new(fs).unwrap(),
-            FormatVersion::V1,
-        );
-        let img = Image::open(&image).expect("failed to open V1 image");
-
-        // The superblock build_time must be 1000 (the root mtime), not u64::MAX or 0.
-        assert_eq!(
-            img.sb.build_time.get(),
-            1000,
-            "build_time should be the positive minimum mtime (1000), \
-             not the wrapped negative value"
-        );
+        let mut t = TestTree::new();
+        t.inline_file_stat("neg", stat_full(0o644, 0, 0, -1), b"");
+        let image = mkfs_erofs(&t.validate());
+        let img = Image::open(&image).unwrap();
+        assert_eq!(img.sb.build_time.get(), 1000);
     }
 
-    /// B3: Directories with enough entries to span multiple 4096-byte blocks must
-    /// survive a round-trip through the V2 EROFS writer.
-    ///
-    /// Each dirent is 12 bytes (header) + name length bytes.  With 50 entries of
-    /// 90-byte names: 50 × (12 + 90) = 5100 bytes > 4096, which forces
-    /// `Directory::from_entries` to split across at least two blocks.
-    ///
-    /// This test verifies that all entry names survive the round-trip intact.
     #[test]
     fn test_multiblock_directory_round_trip() {
-        use std::{collections::BTreeMap, ffi::OsStr};
-
-        use crate::{
-            erofs::writer::mkfs_erofs,
-            fsverity::Sha256HashValue,
-            generic_tree::{LeafContent, Stat},
-            tree::{self, RegularFile},
-        };
-
-        let root_stat = Stat {
-            st_mode: 0o40755,
-            st_uid: 0,
-            st_gid: 0,
-            st_mtim_sec: 1000,
-            st_mtim_nsec: 0,
-            xattrs: BTreeMap::new(),
-        };
-
-        let leaf_stat = Stat {
-            st_mode: 0o100644,
-            st_uid: 0,
-            st_gid: 0,
-            st_mtim_sec: 1000,
-            st_mtim_nsec: 0,
-            xattrs: BTreeMap::new(),
-        };
-
-        let mut fs = tree::FileSystem::<Sha256HashValue>::new(root_stat.clone());
-
-        const N: usize = 50;
-        let mut expected_names: Vec<String> = vec![".".into(), "..".into()];
-
-        // Build a subdirectory with N entries, each with a 90-byte name.
-        // N × (12 + 90) = 5100 bytes — forces a multi-block directory.
-        let mut subdir = tree::Directory::<Sha256HashValue>::new(root_stat);
-        for i in 0..N {
+        let mut t = TestTree::new();
+        t.mkdir("bigdir");
+        let mut expected_names = vec![".".to_string(), "..".to_string()];
+        for i in 0..50usize {
             let name = format!("{:0>90}", i);
-            let leaf_id = fs.push_leaf(
-                leaf_stat.clone(),
-                LeafContent::Regular(RegularFile::Inline(Box::new([]))),
-            );
-            subdir.insert(OsStr::new(&name), tree::Inode::leaf(leaf_id));
+            t.inline_file(&format!("bigdir/{name}"), b"");
             expected_names.push(name);
         }
+        let image = mkfs_erofs(&t.validate());
+        let img = Image::open(&image).unwrap();
 
-        fs.root.insert(
-            OsStr::new("bigdir"),
-            tree::Inode::Directory(Box::new(subdir)),
-        );
+        let bigdir_nid = img.lookup_path(Path::new("/bigdir")).unwrap().unwrap();
+        let expected_refs: Vec<&str> = expected_names.iter().map(|s| s.as_str()).collect();
+        validate_directory_entries(&img, bigdir_nid, &expected_refs);
 
-        let image = mkfs_erofs(&mut ValidatedFileSystem::new(fs).unwrap());
-        let img = Image::open(&image).expect("failed to open image");
-
-        // Locate "bigdir" in root
-        let root_nid = img.sb.root_nid.get() as u64;
-        let bigdir_nid = img
-            .find_child_nid(root_nid, b"bigdir")
-            .expect("find_child_nid error")
-            .expect("bigdir not found in root");
-
-        // Collect all entry names from bigdir (blocks + inline)
-        let bigdir_inode = img.inode(bigdir_nid).unwrap();
-        let mut found_names: Vec<String> = Vec::new();
-        if let Some(inline) = bigdir_inode.inline() {
-            let inline_block = DirectoryBlock::ref_from_bytes(inline).unwrap();
-            for entry in inline_block.entries().unwrap() {
-                let entry = entry.unwrap();
-                found_names.push(String::from_utf8(entry.name.to_vec()).unwrap());
-            }
-        }
-        for blkid in img.inode_blocks(&bigdir_inode).unwrap() {
-            let block = img.directory_block(blkid).unwrap();
-            for entry in block.entries().unwrap() {
-                let entry = entry.unwrap();
-                found_names.push(String::from_utf8(entry.name.to_vec()).unwrap());
-            }
-        }
-
-        found_names.sort();
-        expected_names.sort();
-
-        assert_eq!(
-            found_names, expected_names,
-            "multi-block directory lost entries after round-trip"
-        );
-
-        // Verify the image is a valid EROFS filesystem that can be round-tripped
-        let _fs_rt = erofs_to_filesystem::<Sha256HashValue>(&image)
-            .expect("erofs_to_filesystem failed on multi-block directory image");
-
-        // Sanity: verify the image passes fsck.erofs if available
+        erofs_to_filesystem::<Sha256HashValue>(&image).unwrap();
         if let Some(ok) = run_fsck_erofs(&image) {
-            assert!(
-                ok,
-                "fsck.erofs reported errors in multi-block directory image"
-            );
+            assert!(ok, "fsck.erofs failed on multi-block directory image");
         }
     }
 
-    /// `ValidatedFileSystem::new` must reject a hardlinked whiteout.
-    /// A whiteout (chardev rdev=0) with nlink > 1 is semantically invalid.
     #[test]
     fn test_hardlinked_whiteout_writer_rejects() {
-        use std::ffi::OsStr;
-
-        use crate::{
-            erofs::writer::ValidatedFileSystem,
-            fsverity::Sha256HashValue,
-            generic_tree::{LeafContent, Stat},
-            tree,
-        };
-
-        let root_stat = Stat {
-            st_mode: 0o40755,
-            st_uid: 0,
-            st_gid: 0,
-            st_mtim_sec: 1000,
-            st_mtim_nsec: 0,
-            xattrs: Default::default(),
-        };
-        let whiteout_stat = Stat {
-            st_mode: 0o20000,
-            st_uid: 0,
-            st_gid: 0,
-            st_mtim_sec: 1000,
-            st_mtim_nsec: 0,
-            xattrs: Default::default(),
-        };
-
-        let mut fs = tree::FileSystem::<Sha256HashValue>::new(root_stat);
-        let leaf_id = fs.push_leaf(whiteout_stat, LeafContent::CharacterDevice(0));
+        let mut fs = FileSystem::<Sha256HashValue>::new(stat_mode(0o755));
+        let leaf_id = fs.push_leaf(stat_mode(0o644), LeafContent::CharacterDevice(0));
+        fs.root.insert(OsStr::new("whiteout"), Inode::leaf(leaf_id));
         fs.root
-            .insert(OsStr::new("whiteout"), tree::Inode::leaf(leaf_id));
-        fs.root.insert(
-            OsStr::new("hardlink_to_whiteout"),
-            tree::Inode::leaf(leaf_id),
-        );
+            .insert(OsStr::new("hardlink_to_whiteout"), Inode::leaf(leaf_id));
 
-        let result = ValidatedFileSystem::new(fs);
-        assert!(
-            result.is_err(),
-            "ValidatedFileSystem::new should reject hardlinked whiteout"
-        );
-        let err = result.unwrap_err();
-        assert!(
-            err.to_string().contains("whiteout inode has nlink > 1"),
-            "unexpected error message: {err}"
-        );
+        let err = ValidatedFileSystem::new(fs).unwrap_err();
+        assert!(err.to_string().contains("whiteout inode has nlink > 1"));
     }
 
-    // ── Epoch-invariant validation tests ──────────────────────────────────────
-
-    /// Helper: build a simple filesystem from a dumpfile and write it as an
-    /// Epoch2 (V2) EROFS image.
-    fn build_epoch2_image(dumpfile: &str) -> Box<[u8]> {
-        use crate::erofs::{
-            format::FormatVersion,
-            writer::{ValidatedFileSystem, mkfs_erofs_versioned},
-        };
-        let fs = crate::dumpfile::dumpfile_to_filesystem::<Sha256HashValue>(dumpfile).unwrap();
-        mkfs_erofs_versioned(
-            &mut ValidatedFileSystem::new(fs).unwrap(),
-            FormatVersion::V2,
-        )
-    }
-
-    /// Helper: build a filesystem from a dumpfile and write it as an Epoch1 (V1)
-    /// EROFS image.
-    fn build_epoch1_image(dumpfile: &str) -> Box<[u8]> {
-        use crate::erofs::writer::ValidatedFileSystem;
-        use crate::erofs::{format::FormatVersion, writer::mkfs_erofs_versioned};
-        let fs = crate::dumpfile::dumpfile_to_filesystem::<Sha256HashValue>(dumpfile).unwrap();
-        mkfs_erofs_versioned(
-            &mut ValidatedFileSystem::new(fs).unwrap(),
-            FormatVersion::V1,
-        )
-    }
-
-    /// An Epoch2 image produced by the Rust writer must pass epoch-invariant validation.
-    #[test]
-    fn test_epoch2_image_passes_epoch_invariants() {
-        let dumpfile = r#"/ 0 40755 2 0 0 0 1000.0 - - -
-/file 5 100644 1 0 0 0 1000.0 - hello -
-/dir 0 40755 2 0 0 0 1000.0 - - -
-/dir/nested 3 100644 1 0 0 0 1000.0 - abc -
-"#;
-        let image = build_epoch2_image(dumpfile);
-        Image::open(&image)
-            .unwrap()
-            .fsck_metadata()
-            .expect("Epoch2 image should pass epoch-invariant validation");
-    }
-
-    /// An Epoch1 image produced by the Rust V1 writer must pass epoch-invariant
-    /// validation (exactly 256 root stubs, no native whiteouts elsewhere).
-    #[test]
-    fn test_epoch1_image_passes_epoch_invariants() {
-        let dumpfile = r#"/ 0 40755 2 0 0 0 1000.0 - - -
-/file 5 100644 1 0 0 0 1000.0 - hello -
-/dir 0 40755 2 0 0 0 1000.0 - - -
-/dir/nested 3 100644 1 0 0 0 1000.0 - abc -
-"#;
-        let image = build_epoch1_image(dumpfile);
-        Image::open(&image)
-            .unwrap()
-            .fsck_metadata()
-            .expect("Epoch1 image should pass epoch-invariant validation");
-    }
-
-    /// An Epoch2 image must not contain escaped whiteouts (regular file +
-    /// trusted.overlay.overlay.whiteout xattr). We craft one by building a V1
-    /// image with a user whiteout (which gets escaped in V1) and patching
-    /// composefs_version → 2, then verify that validate_epoch_invariants rejects it.
-    #[test]
-    fn test_epoch2_image_with_escaped_whiteout_fails_epoch_invariants() {
-        use crate::erofs::format::FormatVersion;
-        use crate::erofs::writer::{ValidatedFileSystem, mkfs_erofs_versioned};
-        use crate::generic_tree::{LeafContent, Stat};
-        use std::ffi::OsStr;
-
-        // Build a filesystem with a user whiteout (char-device rdev=0). When
-        // written as V1, the writer escapes it to a regular file + xattr.
-        let mut fs = crate::tree::FileSystem::<Sha256HashValue>::new(Stat {
-            st_mode: 0o755,
-            st_uid: 0,
-            st_gid: 0,
-            st_mtim_sec: 0,
-            st_mtim_nsec: 0,
-            xattrs: Default::default(),
-        });
-        let wh_id = fs.push_leaf(
-            Stat {
-                st_mode: 0o777,
-                st_uid: 0,
-                st_gid: 0,
-                st_mtim_sec: 0,
-                st_mtim_nsec: 0,
-                xattrs: Default::default(),
-            },
-            LeafContent::CharacterDevice(0), // rdev=0 → whiteout
-        );
-        fs.root
-            .insert(OsStr::new("mywhiteout"), crate::tree::Inode::leaf(wh_id));
-
-        let mut image = mkfs_erofs_versioned(
-            &mut ValidatedFileSystem::new(fs).unwrap(),
-            FormatVersion::V1,
-        )
-        .to_vec();
-
-        // Patch composefs_version → 2; the escaped whiteout xattr is still present.
-        const COMPOSEFS_VERSION_OFFSET: usize = 12;
-        image[COMPOSEFS_VERSION_OFFSET..COMPOSEFS_VERSION_OFFSET + 4]
-            .copy_from_slice(&2u32.to_le_bytes());
-
-        let result = Image::open(&image).unwrap().fsck_metadata();
-        let err = result.expect_err("Epoch2 image with escaped whiteout should be rejected");
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("escaped whiteout") || msg.contains("Epoch2"),
-            "expected escaped-whiteout error, got: {msg}",
-        );
-    }
-
-    /// An Epoch1 image with fewer than 256 root stubs must be rejected.
-    /// We craft this by building a V2 (Epoch2) image and patching
-    /// composefs_version → 1, turning it into an "Epoch1" image that lacks the
-    /// 256 required stubs.
-    #[test]
-    fn test_epoch1_image_missing_stubs_fails_epoch_invariants() {
-        // A V2 image has no stubs at all.  Patching its composefs_version to 1
-        // makes the validator treat it as Epoch1 and count 0 stubs (≠ 256).
-        let dumpfile = "/ 0 40755 2 0 0 0 1000.0 - - -\n";
-        let mut image = build_epoch2_image(dumpfile).to_vec();
-
-        // composefs_version is at offset 12 in ComposefsHeader (4th U32).
-        const COMPOSEFS_VERSION_OFFSET: usize = 12;
-        image[COMPOSEFS_VERSION_OFFSET..COMPOSEFS_VERSION_OFFSET + 4]
-            .copy_from_slice(&1u32.to_le_bytes());
-
-        let result = Image::open(&image).unwrap().fsck_metadata();
-        let err = result.expect_err("Epoch1 image missing stubs should be rejected");
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("hex-named") || msg.contains("256") || msg.contains("Epoch1"),
-            "expected stub-count error, got: {msg}",
-        );
-    }
-
-    /// The reader must reject an image with a hardlinked whiteout.
-    ///
-    /// We build a valid image with a hardlinked chardev(rdev=1), which the writer
-    /// accepts.  We then patch the inode's `u` field (rdev) from 1 to 0 in the raw
-    /// image bytes, turning it into a whiteout on-disk while leaving nlink > 1.
-    /// The reader must detect this and return an error.
     #[test]
     fn test_hardlinked_whiteout_reader_rejects() {
-        use std::ffi::OsStr;
-
-        use crate::{
-            fsverity::Sha256HashValue,
-            generic_tree::{LeafContent, Stat},
-            tree,
-        };
-
-        let root_stat = Stat {
-            st_mode: 0o40755,
-            st_uid: 0,
-            st_gid: 0,
-            st_mtim_sec: 1000,
-            st_mtim_nsec: 0,
-            xattrs: Default::default(),
-        };
-        let chardev_stat = Stat {
-            st_mode: 0o20000,
-            st_uid: 0,
-            st_gid: 0,
-            st_mtim_sec: 1000,
-            st_mtim_nsec: 0,
-            xattrs: Default::default(),
-        };
-
-        let mut fs = tree::FileSystem::<Sha256HashValue>::new(root_stat);
-        // Use rdev=1 (not a whiteout) so the writer accepts the hardlink.
-        let leaf_id = fs.push_leaf(chardev_stat, LeafContent::CharacterDevice(1));
-        fs.root
-            .insert(OsStr::new("chardev"), tree::Inode::leaf(leaf_id));
-        fs.root.insert(
-            OsStr::new("hardlink_to_chardev"),
-            tree::Inode::leaf(leaf_id),
+        let mut t = TestTree::new();
+        let id = t.chrdev("chardev", 1, stat_mode(0o644));
+        t.hardlink("hardlink_to_chardev", id);
+        let base_image = mkfs_erofs_with_options(
+            &t.validate(),
+            &ErofsOptions::default().with_sb_checksum(false),
         );
 
-        use crate::erofs::writer::mkfs_erofs;
-        let base_image = mkfs_erofs(&mut ValidatedFileSystem::new(fs).unwrap());
+        erofs_to_filesystem::<Sha256HashValue>(&base_image).unwrap();
 
-        // Sanity: the unpatched image must be accepted.
-        erofs_to_filesystem::<Sha256HashValue>(&base_image)
-            .expect("unmodified image with rdev=1 hardlink should be accepted");
-
-        // Locate the chardev inode in the image using the erofs Image API.
         let img = Image::open(&base_image).unwrap();
-        let root_nid = img.sb.root_nid.get() as u64;
-        let chardev_nid = img
-            .find_child_nid(root_nid, b"chardev")
-            .unwrap()
-            .expect("chardev entry must exist");
-
-        // Parse the inode via the Image API to learn its layout (compact vs
-        // extended) and locate its slot in the image.  We record what we need
-        // before releasing the shared borrow so we can take `&mut` afterwards.
-        let inode = img.inode(chardev_nid).unwrap();
-        let is_extended = matches!(inode, InodeType::Extended(_));
-        // The inode region is the `inodes` sub-slice of `image`; the slot for
-        // NID n starts at n*32 bytes into that region.
+        let chardev_nid = img.lookup_path(Path::new("/chardev")).unwrap().unwrap();
+        let is_extended = matches!(img.inode(chardev_nid).unwrap(), InodeType::Extended(_));
         let inodes_start = img.image.len() - img.inodes.len();
         let inode_slot_start = inodes_start + chardev_nid as usize * 32;
-        drop(inode);
         drop(img);
 
-        // Mutate a copy of the image: set the `u` field (rdev) from 1 → 0,
-        // turning the chardev into a whiteout on-disk while leaving nlink > 1.
-        // Use zerocopy to reinterpret the slot bytes as the concrete header type
-        // so we get a typed `&mut` rather than raw byte arithmetic.
         let mut image = base_image.to_vec();
         let slot = &mut image[inode_slot_start..];
         if is_extended {
-            use core::mem::size_of;
-            let hdr =
-                ExtendedInodeHeader::mut_from_bytes(&mut slot[..size_of::<ExtendedInodeHeader>()])
-                    .expect("inode slot must be a valid ExtendedInodeHeader");
-            assert_eq!(hdr.u.get(), 1, "expected rdev=1 before patching");
+            let hdr = ExtendedInodeHeader::mut_from_bytes(
+                &mut slot[..size_of::<ExtendedInodeHeader>()],
+            )
+            .unwrap();
+            assert_eq!(hdr.u.get(), 1);
             hdr.u = zerocopy::little_endian::U32::new(0);
         } else {
-            use core::mem::size_of;
             let hdr =
                 CompactInodeHeader::mut_from_bytes(&mut slot[..size_of::<CompactInodeHeader>()])
-                    .expect("inode slot must be a valid CompactInodeHeader");
-            assert_eq!(hdr.u.get(), 1, "expected rdev=1 before patching");
+                    .unwrap();
+            assert_eq!(hdr.u.get(), 1);
             hdr.u = zerocopy::little_endian::U32::new(0);
         }
 
-        // The reader must reject the patched image.
-        let result = erofs_to_filesystem::<Sha256HashValue>(&image);
-        let err = result.expect_err("reader should reject image with hardlinked whiteout");
-        let err_msg = format!("{err:#}");
+        let err = erofs_to_filesystem::<Sha256HashValue>(&image).unwrap_err();
+        assert!(format!("{err:#}").contains("nlink"));
+    }
+
+    #[test]
+    fn test_sb_checksum_valid_and_detects_corruption() {
+        let mut t = TestTree::new();
+        t.inline_file("file.txt", b"checksum test");
+        let image = mkfs_erofs_with_options(&t.validate(), &ErofsOptions::default());
+
+        let img = Image::open(&image).unwrap().validate_erofs().unwrap();
+        img.verify_superblock_checksum().unwrap();
+        erofs_to_filesystem::<Sha256HashValue>(&image).unwrap();
+        if let Some(ok) = run_fsck_erofs(&image) {
+            assert!(ok, "fsck.erofs must accept our CRC32C superblock checksum");
+        }
+
+        // Corrupt a field inside the superblock (volume_name byte in block 0).
+        let mut corrupt_sb = image.to_vec();
+        corrupt_sb[EROFS_SUPER_OFFSET + 48] ^= 0x01;
+        let err = Image::open(&corrupt_sb)
+            .unwrap()
+            .verify_superblock_checksum()
+            .unwrap_err();
+        assert!(err.to_string().contains("checksum"), "got: {err}");
+        assert!(erofs_to_filesystem::<Sha256HashValue>(&corrupt_sb).is_err());
+        if let Some(out) = run_fsck_erofs_output(&corrupt_sb) {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() || stderr.contains("checksum"),
+                "fsck.erofs must report superblock checksum error: stderr={stderr}"
+            );
+        }
+
+        // Corrupt a byte in a block-0 inode (block 0 beyond superblock is covered by SB_CHKSUM).
+        let mut corrupt_inode_blk0 = image.to_vec();
+        corrupt_inode_blk0[EROFS_SUPER_OFFSET + size_of::<Superblock>() + 2] ^= 0x80;
+        let err = Image::open(&corrupt_inode_blk0)
+            .unwrap()
+            .verify_superblock_checksum()
+            .unwrap_err();
+        assert!(err.to_string().contains("checksum"), "got: {err}");
+        assert!(erofs_to_filesystem::<Sha256HashValue>(&corrupt_inode_blk0).is_err());
+        if let Some(out) = run_fsck_erofs_output(&corrupt_inode_blk0) {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() || stderr.contains("checksum"),
+                "fsck.erofs must report block-0 inode checksum error: stderr={stderr}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_pure_erofs_multiblock_files_and_fsck_extract() {
+        let sizes = [0usize, 100, 2048, 2049, 4096, 4500, 10_000];
+        let mut t = TestTree::new();
+        t.with_root_xattr("security.selinux", b"system_u:object_r:root_t:s0");
+        let mut expected = BTreeMap::new();
+
+        for &sz in &sizes {
+            let mut st = stat_mode(0o644);
+            st.xattrs
+                .insert(Box::from(OsStr::new("lustre.foo")), Box::from(b"bar".as_slice()));
+            let payload: Vec<u8> = (0..sz).map(|i| ((i * 17 + sz) & 0xff) as u8).collect();
+            let path = format!("data/f_{sz}");
+            t.inline_file_stat(&path, st, &payload);
+            expected.insert(path, payload);
+        }
+        let target_id = t.inline_file("shared_a", b"hardlink content");
+        t.hardlink("shared_b", target_id);
+        t.symlink("sym", "/data/f_100");
+
+        let uuid = [0x42u8; 16];
+        let opts = ErofsOptions::default()
+            .with_uuid(uuid)
+            .with_volume_name("test-vol")
+            .unwrap();
+        let vfs = t.validate();
+        let image = mkfs_erofs_with_options(&vfs, &opts);
+
+        let img = Image::open(&image).unwrap().validate_erofs().unwrap();
+        assert!(img.composefs_header().is_none());
+        assert_eq!(img.uuid(), uuid);
+        assert_eq!(img.volume_name(), b"test-vol");
+
+        for (path, exp) in &expected {
+            let nid = img.lookup_path(Path::new(path)).unwrap().unwrap();
+            let inode = img.inode(nid).unwrap();
+            assert_eq!(img.read_file_data(&inode).unwrap(), *exp, "read {path}");
+            let xattrs = img.inode_xattrs(&inode).unwrap();
+            assert!(
+                xattrs.iter().any(|(k, v)| k == b"lustre.foo" && v == b"bar"),
+                "expected lustre.foo on {path}, got {xattrs:?}"
+            );
+        }
+
+        let mut debug_out = Vec::new();
+        debug_img(&mut debug_out, &image).unwrap();
+        let debug_str = String::from_utf8(debug_out).unwrap();
+        assert!(!debug_str.contains("ComposefsHeader"));
+        assert!(debug_str.contains("Superblock"));
+
+        let rt = erofs_to_filesystem::<Sha256HashValue>(&image).unwrap();
+        assert_fs_eq(&vfs.0, &rt);
+
+        if have_fsck_erofs() {
+            let td = tempfile::TempDir::new().unwrap();
+            let img_path = td.path().join("vol.erofs");
+            let extract_dir = td.path().join("out");
+            std::fs::write(&img_path, &image).unwrap();
+            let status = std::process::Command::new("fsck.erofs")
+                .arg(format!("--extract={}", extract_dir.display()))
+                .arg(&img_path)
+                .output()
+                .unwrap();
+            assert!(
+                status.status.success(),
+                "fsck.erofs --extract failed: {}",
+                String::from_utf8_lossy(&status.stderr)
+            );
+            for (path, exp) in &expected {
+                let got = std::fs::read(extract_dir.join(path)).unwrap();
+                assert_eq!(got, *exp, "fsck.erofs extracted mismatch for {path}");
+            }
+            assert_eq!(
+                std::fs::read(extract_dir.join("shared_a")).unwrap(),
+                b"hardlink content"
+            );
+            assert_eq!(
+                std::fs::read(extract_dir.join("shared_b")).unwrap(),
+                b"hardlink content"
+            );
+        }
+    }
+
+    #[test]
+    fn test_read_real_mkfs_erofs_image() {
+        if !have_mkfs_erofs() {
+            return;
+        }
+        let td = tempfile::TempDir::new().unwrap();
+        let src = td.path().join("src");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+
+        let small: Vec<u8> = b"hello mkfs.erofs\n".to_vec();
+        let medium: Vec<u8> = (0..5000).map(|i| (i & 0xff) as u8).collect();
+        let large: Vec<u8> = (0..12_000).map(|i| ((i * 7) & 0xff) as u8).collect();
+
+        std::fs::write(src.join("small.txt"), &small).unwrap();
+        std::fs::write(src.join("sub/medium.bin"), &medium).unwrap();
+        std::fs::write(src.join("sub/large.bin"), &large).unwrap();
+        std::fs::hard_link(src.join("small.txt"), src.join("sub/small_link.txt")).unwrap();
+        std::os::unix::fs::symlink("../small.txt", src.join("sub/sym")).unwrap();
+
+        let img_path = td.path().join("real.erofs");
+        let uuid_str = "01020304-0506-0708-090a-0b0c0d0e0f10";
+        let output = std::process::Command::new("mkfs.erofs")
+            .args(["-L", "mkfs-test", "-U", uuid_str])
+            .arg(&img_path)
+            .arg(&src)
+            .output()
+            .unwrap();
         assert!(
-            err_msg.contains("nlink"),
-            "error message should mention nlink, got: {err_msg}"
+            output.status.success(),
+            "mkfs.erofs failed: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
+
+        let bytes = std::fs::read(&img_path).unwrap();
+        let img = Image::open(&bytes).unwrap().validate_erofs().unwrap();
+        assert!(img.composefs_header().is_none());
+        assert_eq!(img.volume_name(), b"mkfs-test");
+        assert_eq!(
+            img.uuid(),
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        );
+        img.verify_superblock_checksum().unwrap();
+
+        for (p, exp) in [
+            ("small.txt", &small),
+            ("sub/medium.bin", &medium),
+            ("sub/large.bin", &large),
+            ("sub/small_link.txt", &small),
+        ] {
+            let nid = img.lookup_path(Path::new(p)).unwrap().unwrap();
+            let inode = img.inode(nid).unwrap();
+            assert_eq!(&img.read_file_data(&inode).unwrap(), exp, "mismatch on {p}");
+        }
+
+        let sym_nid = img.lookup_path(Path::new("sub/sym")).unwrap().unwrap();
+        let sym_inode = img.inode(sym_nid).unwrap();
+        assert_eq!(img.read_file_data(&sym_inode).unwrap(), b"../small.txt");
+
+        let fs_rt = erofs_to_filesystem::<Sha256HashValue>(&bytes).unwrap();
+        assert!(fs_rt.root.leaf_id(OsStr::new("small.txt")).is_ok());
+
+        let mut debug_out = Vec::new();
+        debug_img(&mut debug_out, &bytes).unwrap();
+        assert!(String::from_utf8(debug_out).unwrap().contains("Superblock"));
     }
 }

@@ -272,155 +272,14 @@ impl std::ops::BitOr<u32> for FileType {
 
 /// EROFS format version number
 pub const VERSION: U32 = U32::new(1);
-/// Composefs-specific version number (V2, the legacy composefs-rs format)
+/// Composefs-specific version number for legacy V2 images
 pub const COMPOSEFS_VERSION: U32 = U32::new(2);
-/// Composefs-specific version number for V0 (C-compatible, no user whiteouts)
+/// Composefs-specific version number for V0 (no user whiteouts)
 pub const COMPOSEFS_VERSION_V0: U32 = U32::new(0);
-/// Composefs-specific version number for V1 (C-compatible, composefs_version=1 always)
+/// Composefs-specific version number for V1 (default composefs header)
 pub const COMPOSEFS_VERSION_V1: U32 = U32::new(1);
 /// Magic number identifying composefs images
 pub const COMPOSEFS_MAGIC: U32 = U32::new(0xd078629a);
-
-/// Format version for composefs images
-///
-/// This enum represents the different format versions supported by composefs.
-/// The format version affects the on-disk layout, the `composefs_version` header
-/// field, and build-time handling.
-///
-/// Serialized as an integer for `meta.json`: V0 → `0`, V1 → `1`, V2 → `2`.
-#[repr(u32)]
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Default,
-    Hash,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    serde_repr::Serialize_repr,
-    serde_repr::Deserialize_repr,
-)]
-pub enum FormatVersion {
-    /// Format V0: compact inodes, BFS ordering, whiteout table.
-    ///
-    /// Byte-for-byte compatible with C `mkcomposefs` (default mode).
-    /// Build time is set to the minimum mtime across all inodes.
-    /// The `composefs_version` header field is `0` normally, auto-bumped to `1`
-    /// when user-visible whiteout char-devices are present in the input tree
-    /// (matching C `mkcomposefs` behaviour).
-    V0 = 0,
-    /// Format V1: same EROFS layout as V0 (compact inodes, BFS, whiteout table),
-    /// but `composefs_version` is always `1` in the header.
-    ///
-    /// Equivalent to C `mkcomposefs --min-version=1`.  Default format for new
-    /// repositories: unconditionally signals support for data-only layers and
-    /// is compatible with both C `mkcomposefs` 1.0.8 and composefs-rs.
-    #[default]
-    V1 = 1,
-    /// Format V2: extended inodes, DFS ordering, no whiteout table,
-    /// `composefs_version=2`.
-    ///
-    /// composefs-rs's original format, now legacy: superseded by V1 as the
-    /// default, but still used by older bootc deployments.
-    V2 = 2,
-}
-
-/// The on-disk layout epoch — collapses the three [`FormatVersion`]s into two
-/// structurally distinct layouts.
-///
-/// V0 and V1 share the same EROFS layout (compact inodes, BFS ordering, whiteout
-/// table); they differ only in the `composefs_version` header value.  V2 uses an
-/// entirely different layout (extended inodes, DFS ordering, no whiteout table).
-///
-/// Use `version.epoch()` in `match` arms that select between the two layouts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FormatEpoch {
-    /// Compact-inode layout (V0 and V1).
-    Epoch1,
-    /// Extended-inode layout (V2).
-    Epoch2,
-}
-
-impl FormatVersion {
-    /// The EROFS format versions relevant to boot images. Excludes the
-    /// legacy `V0` variant, which composefs-rs never produces for boot images.
-    pub const BOOT_VERSIONS: [FormatVersion; 2] = [FormatVersion::V1, FormatVersion::V2];
-
-    /// Returns the [`FormatEpoch`] — the structural on-disk layout family.
-    ///
-    /// V0 and V1 both map to [`FormatEpoch::Epoch1`] (same EROFS layout, different
-    /// `composefs_version` header value).  V2 maps to [`FormatEpoch::Epoch2`].
-    pub fn epoch(self) -> FormatEpoch {
-        match self {
-            FormatVersion::V0 | FormatVersion::V1 => FormatEpoch::Epoch1,
-            FormatVersion::V2 => FormatEpoch::Epoch2,
-        }
-    }
-
-    /// Returns the `composefs_version` field value written to the EROFS header.
-    pub fn composefs_version(self) -> U32 {
-        match self {
-            FormatVersion::V0 => COMPOSEFS_VERSION_V0,
-            FormatVersion::V1 => COMPOSEFS_VERSION_V1,
-            FormatVersion::V2 => COMPOSEFS_VERSION,
-        }
-    }
-}
-
-/// Configuration for which EROFS format versions to generate when committing images.
-///
-/// `default` is the primary format — it receives any named ref when committing
-/// images and is the version returned by single-format operations.  `extra`
-/// lists additional format versions to generate alongside it (no named ref).
-/// Duplicates of `default` in `extra` are silently ignored.
-///
-/// Persisted directly in `meta.json` as `{"default": <version>, "extra": [...]}`.
-/// Single-format configs serialize compactly as `{"default": <version>}` because
-/// `extra` is skipped when empty.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct FormatConfig {
-    /// Primary format version (gets the named ref; used by `commit_image`).
-    pub default: FormatVersion,
-    /// Additional format versions to generate alongside `default`.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
-    pub extra: std::collections::BTreeSet<FormatVersion>,
-}
-
-impl Default for FormatConfig {
-    /// Returns a single-V1 config, matching the default for newly created repositories.
-    fn default() -> Self {
-        Self::single(FormatVersion::V1)
-    }
-}
-
-impl FormatConfig {
-    /// Create a config that generates only a single format version.
-    pub fn single(v: FormatVersion) -> Self {
-        Self {
-            default: v,
-            extra: std::collections::BTreeSet::new(),
-        }
-    }
-
-    /// Iterate all format versions in generation order: `default` first, then
-    /// `extra` in sorted order (excluding any duplicate of `default`).
-    pub fn versions(&self) -> impl Iterator<Item = FormatVersion> + '_ {
-        std::iter::once(self.default).chain(
-            self.extra
-                .iter()
-                .copied()
-                .filter(move |v| *v != self.default),
-        )
-    }
-}
-
-impl From<FormatVersion> for FormatConfig {
-    fn from(v: FormatVersion) -> Self {
-        Self::single(v)
-    }
-}
 
 /// Flag indicating the presence of ACL data
 pub const COMPOSEFS_FLAGS_HAS_ACL: U32 = U32::new(1 << 0);
@@ -443,6 +302,12 @@ pub struct ComposefsHeader {
 
 /* Superblock */
 
+/// Byte offset of the EROFS superblock within block 0 (`EROFS_SUPER_OFFSET`).
+pub const EROFS_SUPER_OFFSET: usize = 1024;
+
+/// Initial CRC32C state after hashing `MAGIC_V1` + zeroed `checksum` starting from `0xFFFF_FFFF`.
+pub const SB_CHKSUM_SEED: u32 = 0x5045_B54A;
+
 /// EROFS version 1 magic number
 pub const MAGIC_V1: U32 = U32::new(0xE0F5E1E2);
 
@@ -453,11 +318,11 @@ pub const FEATURE_COMPAT_SB_CHKSUM: u32 = 0x0000_0001;
 pub const FEATURE_COMPAT_MTIME: u32 = 0x0000_0002;
 /// xattr name filter (bloom filter) support
 pub const FEATURE_COMPAT_XATTR_FILTER: u32 = 0x0000_0004;
-/// Mask of feature_compat bits supported by composefs.
-///
-/// The kernel defines additional compat flags (shared EA in metabox,
-/// plain xattr prefixes, ishare xattrs) that composefs does not use.
-/// Unknown compat bits are rejected by `restrict_to_composefs()`.
+/// Plain (unpacked) long xattr prefixes stored directly in metadata blocks
+pub const FEATURE_COMPAT_PLAIN_XATTR_PFX: u32 = 0x0000_0010;
+/// Image page-cache sharing xattrs (`ishare`)
+pub const FEATURE_COMPAT_ISHARE_XATTRS: u32 = 0x0000_0020;
+/// Mask of feature_compat bits supported in legacy composefs-restricted mode.
 pub const FEATURE_COMPAT_SUPPORTED: u32 =
     FEATURE_COMPAT_SB_CHKSUM | FEATURE_COMPAT_MTIME | FEATURE_COMPAT_XATTR_FILTER;
 
@@ -644,8 +509,11 @@ pub const XATTR_INDEX_POSIX_ACL_ACCESS: u8 = 2;
 /// EROFS xattr prefix index for `system.posix_acl_default` (index 3).
 pub const XATTR_INDEX_POSIX_ACL_DEFAULT: u8 = 3;
 /// EROFS xattr prefix index for `lustre.` (index 5).
-/// Absent from C mkcomposefs v1.0.8's prefix table; V1 writer skips it.
 pub const XATTR_INDEX_LUSTRE: u8 = 5;
+/// Bit flag on `XAttrHeader::name_index` indicating a long xattr prefix (`0x80`).
+pub const XATTR_LONG_PREFIX: u8 = 0x80;
+/// Mask extracting the long xattr prefix table index (`0x7f`).
+pub const XATTR_LONG_PREFIX_MASK: u8 = 0x7f;
 
 // Overlay xattr keys used by composefs V1 whiteout escaping.
 // Named to match the C mkcomposefs OVERLAY_XATTR_* constants.
@@ -680,11 +548,6 @@ pub const XATTR_SECURITY_SELINUX: &[u8] = b"security.selinux";
 /// Indices 1–6 map to the well-known EROFS prefix constants:
 ///   EROFS_XATTR_INDEX_USER=1, POSIX_ACL_ACCESS=2, POSIX_ACL_DEFAULT=3,
 ///   EROFS_XATTR_INDEX_TRUSTED=4, EROFS_XATTR_INDEX_LUSTRE=5, EROFS_XATTR_INDEX_SECURITY=6.
-///
-/// **V1 compatibility note:** C mkcomposefs v1.0.8 does NOT include `lustre.` (index 5)
-/// in its prefix table. Any `lustre.*` xattr is therefore encoded with prefix index 0
-/// (raw fallback) by C. For V1 images the writer must skip index 5 during prefix
-/// matching so that `lustre.*` xattrs fall through to the empty-string fallback.
 pub const XATTR_PREFIXES: [&[u8]; 7] = [
     b"",
     b"user.",
@@ -694,6 +557,62 @@ pub const XATTR_PREFIXES: [&[u8]; 7] = [
     b"lustre.",
     b"security.",
 ];
+
+const CRC32C_POLY: u32 = 0x82F6_3B78;
+
+const fn build_crc32c_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ CRC32C_POLY;
+            } else {
+                crc >>= 1;
+            }
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+static CRC32C_TABLE: [u32; 256] = build_crc32c_table();
+
+fn crc32c_raw(mut crc: u32, data: &[u8]) -> u32 {
+    for &b in data {
+        crc = (crc >> 8) ^ CRC32C_TABLE[((crc as u8) ^ b) as usize];
+    }
+    crc
+}
+
+/// Compute the Linux kernel EROFS CRC32C superblock checksum for block 0.
+///
+/// Matches `erofs_superblock_csum_verify()` in Linux `fs/erofs/super.c`:
+/// skips the 4-byte `magic` and 4-byte `checksum` fields (folded into
+/// [`SB_CHKSUM_SEED`]) and hashes the remainder of block 0 using raw
+/// reflected Castagnoli CRC32C (polynomial `0x82F6_3B78`, no final invert).
+///
+/// Returns `None` if `blkszbits` is out of range (`9..=16`) or `image` is
+/// shorter than block 0.
+pub fn erofs_superblock_checksum(image: &[u8], blkszbits: u8) -> Option<u32> {
+    if !(9..=16).contains(&blkszbits) {
+        return None;
+    }
+    let block_size = 1usize << blkszbits;
+    let region_len = if block_size > EROFS_SUPER_OFFSET {
+        block_size - EROFS_SUPER_OFFSET
+    } else {
+        block_size
+    };
+    let len = region_len.checked_sub(8)?;
+    let start = EROFS_SUPER_OFFSET + 8;
+    let slice = image.get(start..start + len)?;
+    Some(crc32c_raw(SB_CHKSUM_SEED, slice))
+}
 
 /* Directories */
 
@@ -716,59 +635,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_format_config_single() {
-        let cfg = FormatConfig::single(FormatVersion::V1);
-        let versions: Vec<_> = cfg.versions().collect();
-        assert_eq!(versions, vec![FormatVersion::V1]);
+    fn test_crc32c_seed_matches_magic() {
+        let mut prefix = [0u8; 8];
+        prefix[0..4].copy_from_slice(MAGIC_V1.as_bytes());
+        assert_eq!(crc32c_raw(0xFFFF_FFFF, &prefix), SB_CHKSUM_SEED);
     }
 
     #[test]
-    fn test_format_config_with_extra() {
-        let cfg = FormatConfig {
-            default: FormatVersion::V1,
-            extra: [FormatVersion::V2].into(),
-        };
-        let versions: Vec<_> = cfg.versions().collect();
-        // default first, then extra in sorted order
-        assert_eq!(versions, vec![FormatVersion::V1, FormatVersion::V2]);
-    }
+    fn test_superblock_checksum_full_reference() {
+        let mut block = [0u8; 4096];
+        block[EROFS_SUPER_OFFSET..EROFS_SUPER_OFFSET + 4].copy_from_slice(MAGIC_V1.as_bytes());
+        block[EROFS_SUPER_OFFSET + 12] = BLOCK_BITS;
+        block[EROFS_SUPER_OFFSET + 48..EROFS_SUPER_OFFSET + 60]
+            .copy_from_slice(b"test-volume\0");
 
-    #[test]
-    fn test_format_config_dedup() {
-        // Duplicating default in extra must not yield it twice.
-        let cfg = FormatConfig {
-            default: FormatVersion::V1,
-            extra: [FormatVersion::V1, FormatVersion::V2].into(),
-        };
-        let versions: Vec<_> = cfg.versions().collect();
-        assert_eq!(versions, vec![FormatVersion::V1, FormatVersion::V2]);
-    }
+        let csum = erofs_superblock_checksum(&block, BLOCK_BITS).unwrap();
+        let full = crc32c_raw(0xFFFF_FFFF, &block[EROFS_SUPER_OFFSET..]);
+        assert_eq!(csum, full);
 
-    #[test]
-    fn test_format_config_from() {
-        assert_eq!(
-            FormatConfig::from(FormatVersion::V1),
-            FormatConfig::single(FormatVersion::V1)
-        );
-    }
-
-    #[test]
-    fn test_format_version_ordering() {
-        assert!(FormatVersion::V0 < FormatVersion::V1);
-        assert!(FormatVersion::V1 < FormatVersion::V2);
-    }
-
-    #[test]
-    fn test_format_version_epoch() {
-        assert_eq!(FormatVersion::V0.epoch(), FormatEpoch::Epoch1);
-        assert_eq!(FormatVersion::V1.epoch(), FormatEpoch::Epoch1);
-        assert_eq!(FormatVersion::V2.epoch(), FormatEpoch::Epoch2);
-    }
-
-    #[test]
-    fn test_composefs_version_values() {
-        assert_eq!(FormatVersion::V0.composefs_version().get(), 0);
-        assert_eq!(FormatVersion::V1.composefs_version().get(), 1);
-        assert_eq!(FormatVersion::V2.composefs_version().get(), 2);
+        assert!(erofs_superblock_checksum(&block[..2048], BLOCK_BITS).is_none());
+        assert!(erofs_superblock_checksum(&block, 8).is_none());
+        assert!(erofs_superblock_checksum(&block, 17).is_none());
     }
 }

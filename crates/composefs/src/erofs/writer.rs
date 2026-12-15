@@ -1,35 +1,15 @@
-//! EROFS image generation from composefs trees.
+//! EROFS image generation from filesystem trees.
 //!
 //! The public entry points are:
 //!
-//! - [`mkfs_erofs`] — generate a single EROFS image using the repository's default format
-//! - [`mkfs_erofs_versioned`] — generate an image for a specific [`FormatVersion`]
+//! - [`mkfs_erofs_with_options`] — generate an EROFS image with explicit [`ErofsOptions`]
+//! - [`mkfs_erofs`] — generate a default composefs EROFS image (with header and CAS redirects)
+//! - [`mkfs_erofs_with_redirect`] — generate a composefs EROFS image with CAS or native redirects
 //!
-//! Both require a [`ValidatedFileSystem`], which is the type-safe gate: constructing
+//! All require a [`ValidatedFileSystem`], which is the type-safe gate: constructing
 //! one runs [`fsck`](crate::tree::FileSystem::fsck) and checks EROFS-specific invariants
 //! (e.g. whiteout inodes must not be hardlinked). A validated filesystem cannot panic the
 //! writer.
-//!
-//! ## Format versions
-//!
-//! Three on-disk formats are supported, selected by [`FormatVersion`]:
-//!
-//! **V0** (`FormatVersion::V0`) is byte-for-byte compatible with C `mkcomposefs` default
-//! output.  It uses compact inodes (32 bytes) where the inode fits, extended (64 bytes)
-//! otherwise; collects inodes in BFS order; includes a 256-entry whiteout stub table at the
-//! start of the inode area; sets `build_time` to the minimum mtime; and encodes user-visible
-//! whiteout files (chr 0,0) via `trusted.overlay.opaque=x` xattrs rather than storing them
-//! directly.  The `composefs_version` header field is `0` normally and auto-upgrades to `1`
-//! when user whiteouts are present.
-//!
-//! **V1** (`FormatVersion::V1`, the default) uses the same EROFS layout as V0 but always
-//! writes `composefs_version=1` in the header — equivalent to C `mkcomposefs --min-version=1`.
-//! This is the recommended default for new repositories.
-//!
-//! **V2** (`FormatVersion::V2`) is composefs-rs's original, now legacy format, kept for
-//! repositories that predate V1 support. It always uses extended inodes (64 bytes), collects
-//! inodes in DFS order, omits the whiteout stub table, sets `build_time` to 0, and sets
-//! `composefs_version` to 2. Whiteout files are stored without escaping.
 //!
 //! ## Two-pass layout + emit design
 //!
@@ -37,23 +17,24 @@
 //! output that counts bytes and records the byte offset of every inode, block, and data
 //! region without writing anything. The second pass uses a `SecondPass` output that
 //! serializes bytes into a buffer. EROFS node IDs (nids) and cross-region offsets can only
-//! be computed after the first pass, so all [`InodeRef::Known`] references are resolved
+//! be computed after the first pass, so all inode and block references are resolved
 //! between the two passes.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     mem::size_of,
     num::NonZeroUsize,
     os::unix::ffi::OsStrExt,
 };
 
+use anyhow::ensure;
 use xxhash_rust::xxh32::xxh32;
 use zerocopy::{Immutable, IntoBytes};
 
 use crate::{
     erofs::{
         composefs::OverlayMetacopy,
-        format::{self, FormatEpoch},
+        format::{self},
         reader::round_up,
     },
     fsverity::FsVerityHashValue,
@@ -70,6 +51,125 @@ pub enum RedirectMode {
     /// Native tree-relative path: `/<canonical-dfs-path>` (e.g. `/bin/app`).
     /// Identical-content files share the canonical (first DFS-sorted) path for that digest.
     Native,
+}
+
+/// Options controlling EROFS image generation in [`mkfs_erofs_with_options`].
+///
+/// [`Default::default`] produces a standard Linux kernel EROFS image without a
+/// composefs header or overlayfs xattr rewriting, with CRC32C superblock checksum
+/// and compact inodes enabled. Use [`ErofsOptions::composefs`] to build an overlayfs
+/// composefs metadata image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErofsOptions {
+    /// Superblock filesystem UUID (16 bytes).
+    pub uuid: [u8; 16],
+    /// Superblock volume label (up to 16 bytes, NUL-padded).
+    pub volume_name: [u8; 16],
+    /// Explicit superblock `build_time` (`(seconds, nanoseconds)`).
+    /// When `None`, uses the minimum `(mtime, mtime_nsec)` across all inodes.
+    pub build_time: Option<(u64, u32)>,
+    /// Enable `FEATURE_COMPAT_SB_CHKSUM` and write the superblock CRC32C checksum.
+    pub sb_checksum: bool,
+    /// Use 32-byte compact inodes when metadata fits (64-byte extended otherwise).
+    pub compact_inodes: bool,
+    /// Prepend the 32-byte composefs header before the superblock at byte 0..32.
+    pub composefs_header: bool,
+    /// Add `trusted.overlay.opaque=y` on the root directory and escape user
+    /// `trusted.overlay.*` xattrs as `trusted.overlay.overlay.*`.
+    pub overlay_root_opaque: bool,
+    /// Controls `trusted.overlay.redirect` paths emitted for external files.
+    pub redirect: RedirectMode,
+}
+
+impl Default for ErofsOptions {
+    fn default() -> Self {
+        Self {
+            uuid: [0u8; 16],
+            volume_name: [0u8; 16],
+            build_time: None,
+            sb_checksum: true,
+            compact_inodes: true,
+            composefs_header: false,
+            overlay_root_opaque: false,
+            redirect: RedirectMode::Cas,
+        }
+    }
+}
+
+impl ErofsOptions {
+    /// Returns options for building an overlayfs composefs metadata image.
+    ///
+    /// Enables `composefs_header` and `overlay_root_opaque` along with superblock
+    /// CRC32C checksums, compact inodes, and the specified [`RedirectMode`].
+    pub fn composefs(redirect: RedirectMode) -> Self {
+        Self {
+            composefs_header: true,
+            overlay_root_opaque: true,
+            redirect,
+            ..Self::default()
+        }
+    }
+
+    /// Sets the 16-byte superblock filesystem UUID.
+    pub fn with_uuid(mut self, uuid: [u8; 16]) -> Self {
+        self.uuid = uuid;
+        self
+    }
+
+    /// Sets the superblock volume label (at most 16 bytes, no interior NULs).
+    pub fn with_volume_name(mut self, name: &str) -> anyhow::Result<Self> {
+        let bytes = name.as_bytes();
+        ensure!(
+            bytes.len() <= 16,
+            "EROFS volume name {:?} exceeds 16 bytes ({} bytes)",
+            name,
+            bytes.len()
+        );
+        ensure!(
+            !bytes.contains(&0),
+            "EROFS volume name {:?} must not contain NUL bytes",
+            name
+        );
+        self.volume_name = [0u8; 16];
+        self.volume_name[..bytes.len()].copy_from_slice(bytes);
+        Ok(self)
+    }
+
+    /// Sets an explicit superblock `build_time` (`(seconds, nanoseconds)`).
+    pub fn with_build_time(mut self, secs: u64, nsec: u32) -> Self {
+        self.build_time = Some((secs, nsec));
+        self
+    }
+
+    /// Enables or disables the superblock CRC32C checksum (`FEATURE_COMPAT_SB_CHKSUM`).
+    pub fn with_sb_checksum(mut self, enabled: bool) -> Self {
+        self.sb_checksum = enabled;
+        self
+    }
+
+    /// Enables or disables 32-byte compact inodes when metadata fits.
+    pub fn with_compact_inodes(mut self, enabled: bool) -> Self {
+        self.compact_inodes = enabled;
+        self
+    }
+
+    /// Enables or disables writing the composefs header at bytes 0..32.
+    pub fn with_composefs_header(mut self, enabled: bool) -> Self {
+        self.composefs_header = enabled;
+        self
+    }
+
+    /// Enables or disables root `trusted.overlay.opaque=y` and `trusted.overlay.*` escaping.
+    pub fn with_overlay_root_opaque(mut self, enabled: bool) -> Self {
+        self.overlay_root_opaque = enabled;
+        self
+    }
+
+    /// Sets the [`RedirectMode`] used for external files.
+    pub fn with_redirect(mut self, redirect: RedirectMode) -> Self {
+        self.redirect = redirect;
+        self
+    }
 }
 
 /// A composefs filesystem tree validated for EROFS serialization.
@@ -226,17 +326,15 @@ impl WriterFaults {
 
 /// Bundles the parameters that are constant across a single `write_erofs` call.
 struct WriteContext {
-    version: format::FormatVersion,
-    min_mtime: (u64, u32),
+    build_time: (u64, u32),
+    uuid: [u8; 16],
+    volume_name: [u8; 16],
+    sb_checksum: bool,
+    compact_inodes: bool,
+    composefs_header: bool,
     header_flags: u32,
-    /// The `composefs_version` value written to the ComposefsHeader.
-    ///
-    /// For V2: always 2 (COMPOSEFS_VERSION).
-    /// For V1: 0 normally, but 1 when the tree contains user-land whiteouts (char
-    /// devices with rdev=0 that were escaped by the V1 writer).  This matches C
-    /// mkcomposefs, which bumps `options->version` from 0 to 1 when it encounters
-    /// a whiteout in the input tree (before adding the 256 overlay stubs).
-    composefs_version: u32,
+    has_shared_xattrs: bool,
+    has_chunked_files: bool,
     #[cfg(test)]
     faults: Option<WriterFaults>,
 }
@@ -276,11 +374,15 @@ trait Output {
 
     // --- Typed write methods: note + write bundled, removing duplication ---
 
-    /// Write the composefs header and pad to 1024 bytes.
-    fn write_composefs_header(&mut self, hdr: format::ComposefsHeader) {
+    /// Write the composefs header (or zeroes for plain kernel EROFS) and pad to EROFS_SUPER_OFFSET.
+    fn write_preamble(&mut self, header: Option<format::ComposefsHeader>) {
         self.note_header_emitted();
-        self.write(hdr.as_bytes());
-        self.pad(1024);
+        if let Some(hdr) = header {
+            self.write(hdr.as_bytes());
+            self.pad(format::EROFS_SUPER_OFFSET);
+        } else {
+            self.write_zeros(format::EROFS_SUPER_OFFSET);
+        }
     }
 
     /// Write the EROFS superblock.
@@ -304,8 +406,8 @@ trait Output {
         (offset.get() / INODE_SLOT_SIZE) as u64
     }
 
-    /// Shared xattr reference value (V1 format), or 0 as a placeholder in the first pass.
-    fn get_xattr_v1(&self, idx: usize) -> u32 {
+    /// Shared xattr reference value relative to `xattr_blkaddr`, or 0 in the first pass.
+    fn get_xattr_ref(&self, idx: usize) -> u32 {
         let (Some(absolute_offset), Some(inodes_end)) =
             (self.get_xattr_offset(idx), self.get_inodes_end())
         else {
@@ -318,17 +420,6 @@ trait Output {
             .expect("shared xattr offset must be >= inode table end");
         let raw_ref = (offset_within_block + xattr_offset_from_inodes_end) / XATTR_WORD_SIZE;
         raw_ref
-            .try_into()
-            .expect("xattr reference index exceeds u32::MAX")
-    }
-
-    /// Shared xattr reference value (V2 format), or 0 as a placeholder in the first pass.
-    fn get_xattr_v2(&self, idx: usize) -> u32 {
-        let Some(offset) = self.get_xattr_offset(idx) else {
-            return 0;
-        };
-        assert_eq!(offset.get() % XATTR_WORD_SIZE, 0);
-        (offset.get() / XATTR_WORD_SIZE)
             .try_into()
             .expect("xattr reference index exceeds u32::MAX")
     }
@@ -352,41 +443,11 @@ trait Output {
 }
 
 /// Extended attribute stored in EROFS format.
-///
-/// The derived Ord sorts by (prefix, suffix, value) which is used for V2.
-/// For V1, use `cmp_by_full_key` which sorts by full key name (prefix string + suffix)
-/// to match C mkcomposefs behavior.
 #[derive(PartialOrd, PartialEq, Eq, Ord, Clone)]
 struct XAttr {
     prefix: u8,
     suffix: Box<[u8]>,
     value: Box<[u8]>,
-}
-
-impl XAttr {
-    /// Compare by full key name (prefix string + suffix), then by value.
-    /// This matches C mkcomposefs `cmp_xattr` which uses `strcmp(na->key, nb->key)`.
-    /// Uses lazy iterator chaining to avoid heap allocation on every comparison.
-    ///
-    /// Value tiebreaker uses length-first comparison to match C `xattrs_ht_sort()`,
-    /// which compares `value_len` before `memcmp`.  This differs from Rust's
-    /// lexicographic `[u8]::cmp` when values have different lengths (e.g.
-    /// `\x00\x00` vs `\xee`: lexicographic says `\x00\x00 < \xee`, but
-    /// length-first says `\xee < \x00\x00` because 1 < 2).
-    fn cmp_by_full_key(&self, other: &Self) -> std::cmp::Ordering {
-        let self_key = format::XATTR_PREFIXES[self.prefix as usize]
-            .iter()
-            .chain(self.suffix.iter());
-        let other_key = format::XATTR_PREFIXES[other.prefix as usize]
-            .iter()
-            .chain(other.suffix.iter());
-        self_key.cmp(other_key).then_with(|| {
-            self.value
-                .len()
-                .cmp(&other.value.len())
-                .then_with(|| self.value.cmp(&other.value))
-        })
-    }
 }
 
 #[derive(Clone, Default)]
@@ -401,20 +462,10 @@ struct InodeXAttrs {
 type InodeIdx = usize;
 
 /// Reference to an inode in a directory entry.
-///
-/// Used in [`DirEnt`] during BFS in [`InodeCollector::collect_tree`].  When a hardlink's
-/// canonical occurrence hasn't been BFS-processed yet, the entry is stored as
-/// `Deferred(leaf_id)` and resolved to `Known(nid)` in the post-BFS resolution pass.
 #[derive(Debug, Clone, Copy)]
-enum InodeRef {
-    Known(InodeIdx),
-    Deferred(LeafId),
-}
-
-#[derive(Debug)]
 struct DirEnt<'a> {
     name: &'a [u8],
-    inode: InodeRef,
+    inode: InodeIdx,
     file_type: format::FileType,
 }
 
@@ -439,12 +490,10 @@ struct Directory<'a> {
 struct Leaf<'a, ObjectID: FsVerityHashValue> {
     content: &'a tree::LeafContent<ObjectID>,
     nlink: usize,
-    /// Epoch1 only: number of full data blocks for inline content.
-    /// Matches C mkcomposefs which splits large inline files into data blocks
-    /// plus an optional inline tail. Zero for V2 or small files.
+    /// Number of full data blocks allocated for inline content, long symlinks,
+    /// or promoted chunk index tables.
     n_data_blocks: u32,
-    /// Epoch1 only: size of the inline tail. When the tail exceeds half a block,
-    /// it's promoted to a full data block (n_data_blocks++) and tail becomes 0.
+    /// Byte size of inline tail stored directly after the inode's xattrs.
     inline_tail_size: usize,
 }
 
@@ -458,9 +507,6 @@ struct Inode<'a, ObjectID: FsVerityHashValue> {
     stat: &'a tree::Stat,
     xattrs: InodeXAttrs,
     content: InodeContent<'a, ObjectID>,
-    /// V1 only: this inode was originally a char device with rdev=0 (overlay whiteout)
-    /// and has been escaped to a regular file per C mkcomposefs v1.0.8 behavior.
-    escaped_whiteout: bool,
 }
 
 impl XAttr {
@@ -478,20 +524,14 @@ impl XAttr {
 
 impl InodeXAttrs {
     /// Returns the serialized byte size of this xattr block.
-    fn byte_size(&self, version: format::FormatVersion) -> usize {
+    fn byte_size(&self) -> usize {
         let mut counter = FirstPass::default();
-        self.write(&mut counter, version);
+        self.write(&mut counter);
         counter.offset
     }
 
-    fn add(&mut self, name: &[u8], value: &[u8], version: format::FormatVersion) {
+    fn add(&mut self, name: &[u8], value: &[u8]) {
         for (idx, prefix) in format::XATTR_PREFIXES.iter().enumerate().rev() {
-            // V1 compatibility: C mkcomposefs v1.0.8 does not include lustre. (index 5)
-            // in its prefix table, so lustre.* xattrs use index 0 (raw fallback) in C.
-            // Skip index 5 for V1 images to match that behavior.
-            if version.epoch() == FormatEpoch::Epoch1 && idx == 5 {
-                continue;
-            }
             if let Some(suffix) = name.strip_prefix(*prefix) {
                 self.filter |= 1 << (xxh32(suffix, format::XATTR_FILTER_SEED + idx as u32) % 32);
                 self.local.push(XAttr {
@@ -505,19 +545,15 @@ impl InodeXAttrs {
         unreachable!("{:?}", std::str::from_utf8(name)); // worst case: we matched the empty prefix (0)
     }
 
-    fn write(&self, output: &mut impl Output, version: format::FormatVersion) {
-        if self.filter != 0 {
+    fn write(&self, output: &mut impl Output) {
+        if !self.shared.is_empty() || !self.local.is_empty() {
             output.write_struct(format::InodeXAttrHeader {
                 name_filter: (!self.filter).into(),
                 shared_count: self.shared.len() as u8,
                 ..Default::default()
             });
             for idx in &self.shared {
-                let xattr_ref = match version.epoch() {
-                    FormatEpoch::Epoch1 => output.get_xattr_v1(*idx),
-                    FormatEpoch::Epoch2 => output.get_xattr_v2(*idx),
-                };
-                output.write(&xattr_ref.to_le_bytes());
+                output.write(&output.get_xattr_ref(*idx).to_le_bytes());
             }
             for attr in &self.local {
                 attr.write(output);
@@ -581,13 +617,9 @@ impl<'a> Directory<'a> {
         let mut nameofs = size_of::<format::DirectoryEntryHeader>() * block.len();
 
         for entry in block {
-            let inode_idx = match entry.inode {
-                InodeRef::Known(idx) => idx,
-                InodeRef::Deferred(_) => panic!("all inodes must be resolved before writing"),
-            };
             output.write_struct(format::DirectoryEntryHeader {
                 name_offset: (nameofs as u16).into(),
-                inode_offset: output.get_nid(inode_idx).into(),
+                inode_offset: output.get_nid(entry.inode).into(),
                 file_type: entry.file_type.into(),
                 ..Default::default()
             });
@@ -678,8 +710,20 @@ fn compute_chunk_count(file_size: u64) -> u32 {
     file_size.div_ceil(chunksize) as u32
 }
 
+fn write_slice_blocks(output: &mut impl Output, data: &[u8], n_blocks: u32) {
+    let block_size = format::BLOCK_SIZE as usize;
+    for i in 0..n_blocks as usize {
+        let start = i * block_size;
+        let end = (start + block_size).min(data.len());
+        if start < data.len() {
+            output.write(&data[start..end]);
+        }
+        output.pad(block_size);
+    }
+}
+
 impl<ObjectID: FsVerityHashValue> Leaf<'_, ObjectID> {
-    fn inode_meta(&self, version: format::FormatVersion, block_offset: usize) -> InodeMeta {
+    fn inode_meta(&self, block_offset: usize) -> InodeMeta {
         let (layout, i_u, size) = match &self.content {
             tree::LeafContent::Regular(tree::RegularFile::Inline(data)) => {
                 if data.is_empty() {
@@ -700,12 +744,7 @@ impl<ObjectID: FsVerityHashValue> Leaf<'_, ObjectID> {
                 | tree::RegularFile::ExternalNoVerity(.., size)
                 | tree::RegularFile::Sparse(size),
             ) => {
-                let chunk_format = match version.epoch() {
-                    // Epoch1: compute chunk format from file size
-                    FormatEpoch::Epoch1 => compute_chunk_format(*size),
-                    // Epoch2: hardcode 31 (single-chunk layout)
-                    FormatEpoch::Epoch2 => 31,
-                };
+                let chunk_format = compute_chunk_format(*size);
                 let i_u = if self.n_data_blocks > 0 {
                     let blkaddr = (block_offset / format::BLOCK_SIZE as usize) as u32;
                     (blkaddr & 0xFFFF0000) | chunk_format
@@ -724,9 +763,15 @@ impl<ObjectID: FsVerityHashValue> Leaf<'_, ObjectID> {
                 (format::DataLayout::FlatPlain, 0, 0)
             }
             tree::LeafContent::Symlink(target) => {
-                if self.n_data_blocks > 0 {
+                if target.is_empty() {
+                    (format::DataLayout::FlatPlain, 0, 0)
+                } else if self.n_data_blocks > 0 {
                     let blkaddr = (block_offset / format::BLOCK_SIZE as usize) as u32;
-                    (format::DataLayout::FlatPlain, blkaddr, target.len() as u64)
+                    if self.inline_tail_size > 0 {
+                        (format::DataLayout::FlatInline, blkaddr, target.len() as u64)
+                    } else {
+                        (format::DataLayout::FlatPlain, blkaddr, target.len() as u64)
+                    }
                 } else {
                     (format::DataLayout::FlatInline, 0, target.len() as u64)
                 }
@@ -756,8 +801,10 @@ impl<ObjectID: FsVerityHashValue> Leaf<'_, ObjectID> {
                     output.write(b"\xff\xff\xff\xff");
                 }
             }
-            tree::LeafContent::Symlink(target) if self.n_data_blocks == 0 => {
-                output.write(target.as_bytes());
+            tree::LeafContent::Symlink(target) if self.inline_tail_size > 0 => {
+                let data = target.as_bytes();
+                let tail_start = data.len() - self.inline_tail_size;
+                output.write(&data[tail_start..]);
             }
             _ => {}
         }
@@ -768,30 +815,21 @@ impl<ObjectID: FsVerityHashValue> Leaf<'_, ObjectID> {
             let block_size = format::BLOCK_SIZE as usize;
             match self.content {
                 tree::LeafContent::Regular(tree::RegularFile::Inline(data)) => {
-                    for i in 0..self.n_data_blocks as usize {
-                        let start = i * block_size;
-                        let end = (start + block_size).min(data.len());
-                        if start < data.len() {
-                            output.write(&data[start..end]);
-                        }
-                        output.pad(block_size);
-                    }
+                    write_slice_blocks(output, data, self.n_data_blocks);
                 }
                 tree::LeafContent::Symlink(target) => {
-                    let data = target.as_bytes();
-                    let len = data.len().min(block_size);
-                    output.write(&data[..len]);
-                    output.pad(block_size);
+                    write_slice_blocks(output, target.as_bytes(), self.n_data_blocks);
                 }
                 tree::LeafContent::Regular(
-                    tree::RegularFile::External(..)
-                    | tree::RegularFile::ExternalNoVerity(..)
-                    | tree::RegularFile::Sparse(..),
+                    tree::RegularFile::External(.., size)
+                    | tree::RegularFile::ExternalNoVerity(.., size)
+                    | tree::RegularFile::Sparse(size),
                 ) => {
-                    const LCFS_MAX_NONINLINE_CHUNKS: usize = 1024;
-                    for _ in 0..LCFS_MAX_NONINLINE_CHUNKS {
+                    let count = compute_chunk_count(*size) as usize;
+                    for _ in 0..count {
                         output.write(b"\xff\xff\xff\xff");
                     }
+                    output.pad(block_size);
                 }
                 _ => {}
             }
@@ -808,11 +846,6 @@ impl<ObjectID: FsVerityHashValue> Inode<'_, ObjectID> {
     }
 
     fn file_type(&self) -> format::FileType {
-        // V1 whiteout escaping: char device (rdev=0) entries are written as regular files
-        // to match C mkcomposefs v1.0.8 behavior.
-        if self.escaped_whiteout {
-            return format::FileType::RegularFile;
-        }
         match &self.content {
             InodeContent::Directory(..) => format::FileType::Directory,
             InodeContent::Leaf(leaf) => match &leaf.content {
@@ -833,67 +866,47 @@ impl<ObjectID: FsVerityHashValue> Inode<'_, ObjectID> {
     /// Check if this inode can use compact format (32 bytes instead of 64).
     ///
     /// Compact format is used when:
-    /// - mtime matches min_mtime (stored in superblock build_time)
+    /// - mtime (sec and nsec) matches `build_time` stored in the superblock
     /// - nlink, uid, gid fit in u16
     /// - size fits in u32
-    fn fits_in_compact(&self, min_mtime: (u64, u32), size: u64, nlink: usize) -> bool {
-        // mtime (both sec and nsec) must match the minimum (which will be stored in superblock
-        // build_time / build_time_nsec). The C implementation requires both to match.
-        if self.stat.st_mtim_sec as u64 != min_mtime.0 {
+    fn fits_in_compact(&self, build_time: (u64, u32), size: u64, nlink: usize) -> bool {
+        if self.stat.st_mtim_sec as u64 != build_time.0 {
             return false;
         }
-        if self.stat.st_mtim_nsec != min_mtime.1 {
+        if self.stat.st_mtim_nsec != build_time.1 {
             return false;
         }
-
-        // nlink must fit in u16
         if nlink > u16::MAX as usize {
             return false;
         }
-
-        // uid and gid must fit in u16
         if self.stat.st_uid > u16::MAX as u32 || self.stat.st_gid > u16::MAX as u32 {
             return false;
         }
-
-        // size must fit in u32
         if size > u32::MAX as u64 {
             return false;
         }
-
         true
     }
 
-    /// Handle inline tail padding for V1 format.
-    ///
-    /// Port of C mkcomposefs `compute_erofs_inode_padding_for_tail()`.
+    /// Pad before writing a `FlatInline` inode so inline tail data never crosses a block boundary.
     ///
     /// Two branches based on file type:
-    /// - Symlinks: pad the *inode start* to a block boundary whenever the inode + xattrs +
-    ///   symlink target would cross into a new block (prevents EFSCORRUPTED on old kernels).
-    /// - All other FlatInline types (dirs, inline files): pad the *tail* only if it would
-    ///   cross into yet another block after inline_start.
-    fn pad_inline_tail_v1(
+    /// - Symlinks: pad the *inode start* to a block boundary whenever inode + xattrs +
+    ///   symlink target would cross into a new block (prevents EFSCORRUPTED on < 6.12 kernels).
+    /// - All other `FlatInline` types (dirs, inline files): pad the inode start only if
+    ///   `inline_start` + `inline_size` would cross a block boundary.
+    fn pad_inline_tail(
         &self,
         output: &mut impl Output,
         inode_and_xattr_size: u64,
-        size: u64,
+        inline_size: u64,
         #[cfg(test)] ctx: &mut WriteContext,
         #[cfg(not(test))] _ctx: &mut WriteContext,
     ) {
         let block_size = u64::from(format::BLOCK_SIZE);
         let current_pos: u64 = output.len().try_into().unwrap();
-        let inline_size = size % block_size;
 
         if matches!(self.file_type(), format::FileType::Symlink) {
-            // Symlink branch: pad *inode start* to a block boundary when
-            // inode + xattrs + symlink target would cross into a new block.
-            // Matches C: pos_block != end_block.
-            //
-            // Old kernels (< 6.12) return EFSCORRUPTED from erofs_fill_symlink()
-            // when (inode_offset % block_size) + inode_and_xattr_size + inline_size
-            // > block_size.  Padding the inode start to a block boundary prevents
-            // this because then inode_offset % block_size == 0.
             #[cfg(test)]
             let skip_pad = ctx
                 .faults
@@ -905,30 +918,16 @@ impl<ObjectID: FsVerityHashValue> Inode<'_, ObjectID> {
 
             if !skip_pad {
                 let total_size = inode_and_xattr_size + inline_size;
-                // Does [current_pos, current_pos+total_size) cross a block boundary?
-                // block_offset tells us how far into the current block we are;
-                // if adding total_size exceeds block_size, we spill into the next block.
-                if block_offset(current_pos) + total_size > block_size {
-                    // Align inode start to the next block boundary so the inode
-                    // doesn't straddle a block (prevents EUCLEAN on old kernels).
-                    // block_size (4096) is divisible by 32 (EROFS slot size),
-                    // so slot alignment is preserved after this padding.
-                    // None means current_pos is already block-aligned; no padding needed.
-                    if let Some(pad_size) = bytes_to_block_boundary(current_pos) {
-                        output.write_zeros(pad_size as usize);
-                    }
+                if block_offset(current_pos) + total_size > block_size
+                    && let Some(pad_size) = bytes_to_block_boundary(current_pos)
+                {
+                    output.write_zeros(pad_size as usize);
                 }
             }
         } else {
-            // Non-symlink branch (dirs, inline files): pad the *tail* to fit
-            // within the block that inline_start lands in.
-            // Matches C: block_remainder < inline_size, pad = block_remainder
-            // rounded up to the next 32-byte slot boundary.
             let inline_start = current_pos
                 .checked_add(inode_and_xattr_size)
                 .expect("image position + inode header size cannot overflow u64");
-            // If inline_start is block-aligned, block_remainder would be BLOCK_SIZE which
-            // always exceeds inline_size (< BLOCK_SIZE), so no padding — None is correct.
             if let Some(block_remainder) = bytes_to_block_boundary(inline_start)
                 && block_remainder < inline_size
             {
@@ -939,31 +938,10 @@ impl<ObjectID: FsVerityHashValue> Inode<'_, ObjectID> {
         }
     }
 
-    /// Handle inline tail padding for V2 format (origin/main algorithm).
-    fn pad_inline_tail_v2(&self, output: &mut impl Output, inode_and_xattr_size: u64, size: u64) {
-        let block_size = u64::from(format::BLOCK_SIZE);
-        let inline_start: u64 = output.len().try_into().unwrap();
-        let inline_start = inline_start
-            .checked_add(inode_and_xattr_size)
-            .expect("image position + inode header size cannot overflow u64");
-        // Restore origin/main logic: end_of_metadata is the last byte of the metadata,
-        // inline_end is the last byte of the inline data.  If they land in different
-        // blocks we must pad so the inline data starts at a fresh block boundary.
-        let end_of_metadata = inline_start - 1;
-        let inline_end = inline_start + (size % block_size);
-        if end_of_metadata / block_size != inline_end / block_size {
-            let pad_size = (block_size - end_of_metadata % block_size) as usize;
-            output.write_zeros(pad_size);
-            output.pad(INODE_SLOT_SIZE);
-        }
-    }
-
     fn write_inode(&self, output: &mut impl Output, idx: usize, ctx: &mut WriteContext) {
-        let version = ctx.version;
-        let min_mtime = ctx.min_mtime;
         let meta = match &self.content {
             InodeContent::Directory(dir) => dir.inode_meta(output.get_block_start(idx)),
-            InodeContent::Leaf(leaf) => leaf.inode_meta(version, output.get_block_start(idx)),
+            InodeContent::Leaf(leaf) => leaf.inode_meta(output.get_block_start(idx)),
         };
         let InodeMeta {
             layout,
@@ -972,11 +950,8 @@ impl<ObjectID: FsVerityHashValue> Inode<'_, ObjectID> {
             nlink,
         } = meta;
 
-        let xattr_size = self.xattrs.byte_size(version);
-
-        // V1: compact inodes when possible; V2: always extended
-        let use_compact =
-            version.epoch() == FormatEpoch::Epoch1 && self.fits_in_compact(min_mtime, size, nlink);
+        let xattr_size = self.xattrs.byte_size();
+        let use_compact = ctx.compact_inodes && self.fits_in_compact(ctx.build_time, size, nlink);
 
         let inode_header_size = if use_compact {
             size_of::<format::CompactInodeHeader>()
@@ -984,33 +959,10 @@ impl<ObjectID: FsVerityHashValue> Inode<'_, ObjectID> {
             size_of::<format::ExtendedInodeHeader>()
         };
 
-        // We need to make sure the inline part doesn't overlap a block boundary
         output.pad(INODE_SLOT_SIZE);
 
-        // Epoch1 promoted symlinks: target was moved to a data block but we
-        // still need to pad the inode start to a block boundary, matching C
-        // compute_erofs_inode_padding_for_tail which uses the original
-        // (pre-promotion) total_size for the block-crossing check.
-        let is_promoted_symlink = version.epoch() == FormatEpoch::Epoch1
-            && matches!(self.file_type(), format::FileType::Symlink)
-            && matches!(layout, format::DataLayout::FlatPlain);
-        if is_promoted_symlink {
-            let block_size = u64::from(format::BLOCK_SIZE);
-            let current_pos: u64 = output.len().try_into().unwrap();
-            let original_total_size = (inode_header_size + xattr_size) as u64 + size;
-            let pos_block = current_pos / block_size;
-            let end_block = (current_pos + original_total_size - 1) / block_size;
-            if pos_block != end_block
-                && let Some(pad_size) = bytes_to_block_boundary(current_pos)
-            {
-                output.write_zeros(pad_size as usize);
-            }
-        }
-
-        // Promoted ChunkBased: chunk indices moved to data block, pad inode
-        // start to block boundary (matching C compute_erofs_inode_padding_for_tail).
-        let is_promoted_chunk_based = version.epoch() == FormatEpoch::Epoch1
-            && matches!(layout, format::DataLayout::ChunkBased)
+        // ChunkBased with promoted chunk index table: align inode start to block boundary.
+        let is_promoted_chunk_based = matches!(layout, format::DataLayout::ChunkBased)
             && self.chunk_inline_tail_size() == 0
             && matches!(&self.content, InodeContent::Leaf(leaf) if leaf.n_data_blocks > 0);
         if is_promoted_chunk_based {
@@ -1020,10 +972,8 @@ impl<ObjectID: FsVerityHashValue> Inode<'_, ObjectID> {
             }
         }
 
-        // ChunkBased inodes in Epoch1 have inline chunk index data that
-        // needs the same non-symlink tail padding as FlatInline data.
-        if version.epoch() == FormatEpoch::Epoch1
-            && matches!(layout, format::DataLayout::ChunkBased)
+        // Inline ChunkBased index arrays must also stay within one block.
+        if matches!(layout, format::DataLayout::ChunkBased)
             && self.chunk_inline_tail_size() > 0
         {
             let current_pos: u64 = output.len().try_into().unwrap();
@@ -1041,15 +991,12 @@ impl<ObjectID: FsVerityHashValue> Inode<'_, ObjectID> {
 
         if matches!(layout, format::DataLayout::FlatInline) {
             let inode_and_xattr_size: u64 = (inode_header_size + xattr_size).try_into().unwrap();
-
-            match version.epoch() {
-                FormatEpoch::Epoch1 => {
-                    self.pad_inline_tail_v1(output, inode_and_xattr_size, size, ctx);
-                }
-                FormatEpoch::Epoch2 => {
-                    self.pad_inline_tail_v2(output, inode_and_xattr_size, size);
-                }
-            }
+            let block_size = u64::from(format::BLOCK_SIZE);
+            let inline_size = match &self.content {
+                InodeContent::Leaf(leaf) => leaf.inline_tail_size as u64,
+                InodeContent::Directory(_) => size % block_size,
+            };
+            self.pad_inline_tail(output, inode_and_xattr_size, inline_size, ctx);
         }
 
         let xattr_icount: u16 = match xattr_size {
@@ -1064,12 +1011,10 @@ impl<ObjectID: FsVerityHashValue> Inode<'_, ObjectID> {
         };
 
         output.note_inode();
+        let ino = (output.len() / INODE_SLOT_SIZE) as u32;
 
         if use_compact {
             let format = format::InodeLayout::Compact | layout;
-
-            // V1: use sequential ino
-            let ino = idx as u32;
 
             output.write_struct(format::CompactInodeHeader {
                 format,
@@ -1087,19 +1032,6 @@ impl<ObjectID: FsVerityHashValue> Inode<'_, ObjectID> {
         } else {
             let format = format::InodeLayout::Extended | layout;
 
-            // V1 uses the BFS index as i_ino (matching C mkcomposefs behaviour).
-            // V2 uses the NID (byte offset / INODE_SLOT_SIZE) for 32-bit stat compatibility.
-            let ino = match version.epoch() {
-                FormatEpoch::Epoch1 => idx as u32,
-                FormatEpoch::Epoch2 => (output.len() / INODE_SLOT_SIZE) as u32,
-            };
-
-            // Epoch2 does not store sub-second mtime precision (mtime_nsec=0).
-            // Epoch1 (V0/V1) preserves full nanosecond precision.
-            let mtime_nsec: u32 = match version.epoch() {
-                FormatEpoch::Epoch1 => self.stat.st_mtim_nsec,
-                FormatEpoch::Epoch2 => 0,
-            };
             output.write_struct(format::ExtendedInodeHeader {
                 format,
                 xattr_icount: xattr_icount.into(),
@@ -1110,13 +1042,13 @@ impl<ObjectID: FsVerityHashValue> Inode<'_, ObjectID> {
                 uid: self.stat.st_uid.into(),
                 gid: self.stat.st_gid.into(),
                 mtime: (self.stat.st_mtim_sec as u64).into(),
-                mtime_nsec: mtime_nsec.into(),
+                mtime_nsec: self.stat.st_mtim_nsec.into(),
                 nlink: (nlink as u32).into(),
                 ..Default::default()
             });
         }
 
-        self.xattrs.write(output, version);
+        self.xattrs.write(output);
 
         match &self.content {
             InodeContent::Directory(dir) => dir.write_inline(output),
@@ -1139,7 +1071,7 @@ struct InodeCollector<'a, ObjectID: FsVerityHashValue> {
     hardlinks: HashMap<LeafId, InodeIdx>,
     fs: &'a tree::FileSystem<ObjectID>,
     nlink_map: Vec<u32>,
-    version: format::FormatVersion,
+    escape_overlay_xattrs: bool,
     native_redirects: Option<HashMap<ObjectID, Vec<u8>>>,
 }
 
@@ -1160,64 +1092,52 @@ impl<'a, ObjectID: FsVerityHashValue> InodeCollector<'a, ObjectID> {
     ) -> InodeIdx {
         let mut xattrs = InodeXAttrs::default();
 
-        // We need to record extra xattrs for some files.  These come first.
+        // Record overlayfs metadata xattrs for external / sparse files.
         if let InodeContent::Leaf(Leaf {
             content: tree::LeafContent::Regular(tree::RegularFile::External(id, ..)),
             ..
         }) = content
         {
             let metacopy = OverlayMetacopy::new(id);
-            xattrs.add(
-                format::XATTR_OVERLAY_METACOPY,
-                metacopy.as_bytes(),
-                self.version,
-            );
+            xattrs.add(format::XATTR_OVERLAY_METACOPY, metacopy.as_bytes());
             let redirect = self.resolve_redirect(id);
-            xattrs.add(
-                format::XATTR_OVERLAY_REDIRECT,
-                redirect.as_ref(),
-                self.version,
-            );
+            xattrs.add(format::XATTR_OVERLAY_REDIRECT, redirect.as_ref());
         } else if let InodeContent::Leaf(Leaf {
             content: tree::LeafContent::Regular(tree::RegularFile::ExternalNoVerity(id, ..)),
             ..
         }) = content
         {
-            xattrs.add(format::XATTR_OVERLAY_METACOPY, b"", self.version);
+            xattrs.add(format::XATTR_OVERLAY_METACOPY, b"");
             let redirect = self.resolve_redirect(id);
-            xattrs.add(
-                format::XATTR_OVERLAY_REDIRECT,
-                redirect.as_ref(),
-                self.version,
-            );
+            xattrs.add(format::XATTR_OVERLAY_REDIRECT, redirect.as_ref());
         } else if let InodeContent::Leaf(Leaf {
             content: tree::LeafContent::Regular(tree::RegularFile::Sparse(..)),
             ..
         }) = content
         {
-            xattrs.add(format::XATTR_OVERLAY_METACOPY, b"", self.version);
+            xattrs.add(format::XATTR_OVERLAY_METACOPY, b"");
         }
 
-        // Add the normal xattrs.  They're already listed in sorted order.
+        // Add user / kernel xattrs (already sorted in BTreeMap order).
         for (name, value) in stat.xattrs.iter() {
             let name = name.as_bytes();
 
-            if let Some(escapee) = name.strip_prefix(format::XATTR_OVERLAY_PREFIX) {
+            if self.escape_overlay_xattrs
+                && let Some(escapee) = name.strip_prefix(format::XATTR_OVERLAY_PREFIX)
+            {
                 let escaped = [format::XATTR_OVERLAY_ESCAPED_PREFIX, escapee].concat();
-                xattrs.add(&escaped, value, self.version);
+                xattrs.add(&escaped, value);
             } else {
-                xattrs.add(name, value, self.version);
+                xattrs.add(name, value);
             }
         }
 
-        // Allocate an inode for ourselves.  At first we write all xattrs as local.  Later (after
-        // we've determined which xattrs ought to be shared) we'll come and move some of them over.
+        // Allocate an inode slot; shared xattrs will be deduplicated after tree collection.
         let inode = self.inodes.len();
         self.inodes.push(Inode {
             stat,
             xattrs,
             content,
-            escaped_whiteout: false,
         });
         inode
     }
@@ -1233,53 +1153,43 @@ impl<'a, ObjectID: FsVerityHashValue> InodeCollector<'a, ObjectID> {
 
         let leaf = self.fs.leaf(leaf_id);
 
-        // Hardlinked whiteouts are semantically invalid: a whiteout represents the
-        // absence of a file in an overlay, so having nlink > 1 is meaningless.
-        // ValidatedFileSystem guarantees this invariant was checked at construction time.
         debug_assert!(
             !(matches!(leaf.content, tree::LeafContent::CharacterDevice(0)) && nlink > 1),
             "ValidatedFileSystem guarantees whiteout nlink == 1"
         );
-        let (n_data_blocks, inline_tail_size) = if self.version.epoch() == FormatEpoch::Epoch1 {
-            match &leaf.content {
-                tree::LeafContent::Regular(tree::RegularFile::Inline(data)) => {
-                    if data.is_empty() {
-                        (0, 0)
-                    } else {
-                        let block_size = format::BLOCK_SIZE as usize;
-                        let mut n_blocks = data.len() / block_size;
-                        let mut tail = data.len() % block_size;
-                        if tail > block_size / 2 {
-                            n_blocks += 1;
-                            tail = 0;
-                        }
-                        (n_blocks as u32, tail)
+        let block_size = format::BLOCK_SIZE as usize;
+        let (n_data_blocks, inline_tail_size) = match &leaf.content {
+            tree::LeafContent::Regular(tree::RegularFile::Inline(data)) => {
+                if data.is_empty() {
+                    (0, 0)
+                } else {
+                    let mut n_blocks = data.len() / block_size;
+                    let mut tail = data.len() % block_size;
+                    if tail > block_size / 2 {
+                        n_blocks += 1;
+                        tail = 0;
                     }
+                    (n_blocks as u32, tail)
                 }
-                tree::LeafContent::Symlink(target) => {
-                    // Initial: no data blocks, tail = target length.
-                    // May be promoted to data block later by fixup_symlink_data_blocks
-                    // when inode_header + xattr_size + target_len >= BLOCK_SIZE.
+            }
+            tree::LeafContent::Symlink(target) => {
+                if target.len() >= block_size {
+                    (target.len().div_ceil(block_size) as u32, 0)
+                } else {
+                    // May be promoted to a data block by fixup_data_blocks when
+                    // inode_header + xattr_size + target_len >= BLOCK_SIZE.
                     (0, target.len())
                 }
-                tree::LeafContent::Regular(
-                    tree::RegularFile::External(.., size)
-                    | tree::RegularFile::ExternalNoVerity(.., size)
-                    | tree::RegularFile::Sparse(size),
-                ) if *size > 0 => {
-                    let chunk_count = compute_chunk_count(*size);
-                    (0, chunk_count as usize * 4)
-                }
-                _ => (0, 0),
             }
-        } else {
-            match &leaf.content {
-                tree::LeafContent::Regular(tree::RegularFile::Inline(data)) => (0, data.len()),
-                tree::LeafContent::Regular(tree::RegularFile::External(..)) => {
-                    (0, 4) // single null chunk index
-                }
-                _ => (0, 0),
+            tree::LeafContent::Regular(
+                tree::RegularFile::External(.., size)
+                | tree::RegularFile::ExternalNoVerity(.., size)
+                | tree::RegularFile::Sparse(size),
+            ) if *size > 0 => {
+                let chunk_count = compute_chunk_count(*size);
+                (0, chunk_count as usize * 4)
             }
+            _ => (0, 0),
         };
         let inode = self.push_inode(
             &leaf.stat,
@@ -1298,21 +1208,19 @@ impl<'a, ObjectID: FsVerityHashValue> InodeCollector<'a, ObjectID> {
         inode
     }
 
-    /// Collect inodes using depth-first traversal (V2 / origin/main behavior).
+    /// Collect inodes using depth-first traversal (root is always nid 36 / index 0).
     fn collect_dir(&mut self, dir: &'a tree::Directory<ObjectID>, parent: InodeIdx) -> InodeIdx {
-        // The root inode number needs to fit in a u16.  That more or less compels us to write the
-        // directory inode before the inode of the children of the directory.  Reserve a slot.
         let me = self.push_inode(&dir.stat, InodeContent::Directory(Directory::default()));
 
         let mut entries = vec![
             DirEnt {
                 name: b".",
-                inode: InodeRef::Known(me),
+                inode: me,
                 file_type: format::FileType::Directory,
             },
             DirEnt {
                 name: b"..",
-                inode: InodeRef::Known(parent),
+                inode: parent,
                 file_type: format::FileType::Directory,
             },
         ];
@@ -1324,339 +1232,15 @@ impl<'a, ObjectID: FsVerityHashValue> InodeCollector<'a, ObjectID> {
             };
             entries.push(DirEnt {
                 name: name.as_bytes(),
-                inode: InodeRef::Known(child),
+                inode: child,
                 file_type: self.inodes[child].file_type(),
             });
         }
 
         entries.sort_unstable_by_key(|e| e.name);
 
-        // Now that we know the actual content, we can write it to our reserved slot
         self.inodes[me].content = InodeContent::Directory(Directory::from_entries(entries));
         me
-    }
-
-    /// Returns true if this leaf entry is an overlay whiteout stub generated internally
-    /// by `add_overlay_whiteouts()`, as opposed to a user-provided whiteout. These stubs
-    /// must NOT be escaped during V1 whiteout processing.
-    fn is_overlay_whiteout_stub(
-        &self,
-        name: &[u8],
-        leaf_id: LeafId,
-        me: InodeIdx,
-        root_inode: InodeIdx,
-    ) -> bool {
-        let root_stat = &self.fs.root.stat;
-        let leaf_stat = &self.fs.leaf(leaf_id).stat;
-        let selinux_key = std::ffi::OsStr::new("security.selinux");
-        let expected_xattrs = if root_stat.xattrs.contains_key(selinux_key) {
-            1
-        } else {
-            0
-        };
-        let has_correct_xattrs = leaf_stat.xattrs.len() == expected_xattrs
-            && (expected_xattrs == 0
-                || leaf_stat.xattrs.get(selinux_key) == root_stat.xattrs.get(selinux_key));
-
-        me == root_inode
-            && name.len() == 2
-            && name
-                .iter()
-                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-            && leaf_stat.st_mode == 0o644
-            && leaf_stat.st_uid == root_stat.st_uid
-            && leaf_stat.st_gid == root_stat.st_gid
-            && leaf_stat.st_mtim_sec == root_stat.st_mtim_sec
-            && leaf_stat.st_mtim_nsec == root_stat.st_mtim_nsec
-            && has_correct_xattrs
-    }
-
-    /// Returns true if a leaf content is a V1 overlay whiteout (char device, rdev=0).
-    fn is_v1_whiteout(content: &tree::LeafContent<ObjectID>) -> bool {
-        matches!(content, tree::LeafContent::CharacterDevice(0))
-    }
-
-    /// Collect all inodes using queue-based breadth-first traversal (V1).
-    ///
-    /// This algorithm matches the C mkcomposefs `lcfs_compute_tree()` function which uses
-    /// a linked-list queue to process directories. All nodes at depth N are assigned inode
-    /// numbers before any nodes at depth N+1.
-    ///
-    /// For V1, char device entries with rdev=0 (overlay whiteouts) are escaped to regular
-    /// files matching C mkcomposefs v1.0.8 `add_overlayfs_xattrs()` behavior:
-    ///   - Child entry: converted to regular file + gets `trusted.overlay.overlay.whiteout=""`
-    ///     and `user.overlay.whiteout=""` xattrs.
-    ///   - Parent directory: gets `trusted.overlay.overlay.whiteouts=""`,
-    ///     `user.overlay.whiteouts=""`, `trusted.overlay.overlay.opaque=x`,
-    ///     `user.overlay.opaque=x` xattrs (added at most once per directory).
-    fn collect_tree(&mut self, root: &'a tree::Directory<ObjectID>) {
-        use std::collections::VecDeque;
-
-        // Pre-pass: for each multi-link leaf, find which directory holds the canonical
-        // (first DFS sorted-order) occurrence.
-        //
-        // In C mkcomposefs, when a dumpfile is parsed, the first occurrence of each
-        // inode (same content / nlink target) is the "original" and subsequent occurrences
-        // are "hardlinks" (with link_to pointer). During BFS, hardlinks are SKIPPED — only
-        // originals get inode numbers. Hardlink directory entries use the original's nid.
-        //
-        // The dumpfile is written in DFS sorted order (see write_dumpfile). So the canonical
-        // occurrence is whichever path appears first in that DFS traversal.
-        //
-        // We replicate this: when BFS encounters a non-canonical occurrence of a multi-link
-        // leaf (its canonical directory doesn't match the current directory), we defer the
-        // nid assignment until the canonical occurrence is processed.
-        //
-        // KEY: we record the DIRECTORY POINTER of the canonical occurrence, not just the
-        // leaf_id, because two occurrences of the same leaf share the same leaf_id — we
-        // need the directory pointer to distinguish canonical from non-canonical at BFS time.
-        let canonical_dirs = Self::find_canonical_dirs(root, &self.nlink_map);
-
-        let root_inode = self.push_inode(&root.stat, InodeContent::Directory(Directory::default()));
-        let mut queue: VecDeque<(&'a tree::Directory<ObjectID>, InodeIdx, InodeIdx)> =
-            VecDeque::new();
-        queue.push_back((root, root_inode, root_inode));
-
-        // dir_entries: accumulates (me, parent, entries) for each directory processed in BFS order.
-        // Leaf entries whose canonical occurrence hasn't been BFS-processed yet are stored as
-        // InodeRef::Deferred(leaf_id) and resolved in a single post-BFS pass once all canonical
-        // inodes have been assigned.
-        let mut dir_entries: Vec<(InodeIdx, InodeIdx, Vec<DirEnt<'a>>)> = vec![]; // (me, parent, entries)
-
-        while let Some((dir, parent, me)) = queue.pop_front() {
-            let mut entries = vec![
-                DirEnt {
-                    name: b".",
-                    inode: InodeRef::Known(me),
-                    file_type: format::FileType::Directory,
-                },
-                DirEnt {
-                    name: b"..",
-                    inode: InodeRef::Known(parent),
-                    file_type: format::FileType::Directory,
-                },
-            ];
-            let mut dir_has_whiteout = false;
-
-            for (name, inode) in dir.sorted_entries() {
-                match inode {
-                    tree::Inode::Directory(subdir) => {
-                        let child = self.push_inode(
-                            &subdir.stat,
-                            InodeContent::Directory(Directory::default()),
-                        );
-                        queue.push_back((subdir, me, child));
-                        entries.push(DirEnt {
-                            name: name.as_bytes(),
-                            inode: InodeRef::Known(child),
-                            file_type: format::FileType::Directory,
-                        });
-                    }
-                    tree::Inode::Leaf(leaf_id, _) => {
-                        // V1 whiteout escaping: char device with rdev=0 → regular file.
-                        // Matches C mkcomposefs v1.0.8 `rewrite_tree_node_for_erofs()`, which
-                        // escapes user-provided char devices.
-                        //
-                        // IMPORTANT: the 256 stubs added by add_overlay_whiteouts() are NOT
-                        // escaped in C — they are added AFTER `rewrite_tree_node_for_erofs()`
-                        // so they never go through escaping. We skip them by detecting root-level
-                        // 2-char hex entries (the names used by add_overlay_whiteouts()) THAT ALSO
-                        // exactly match the metadata applied by add_overlay_whiteouts(). This
-                        // correctly distinguishes them from user-provided whiteouts that happen
-                        // to have a 2-char hex name.
-                        let name_bytes = name.as_bytes();
-                        let is_stub =
-                            self.is_overlay_whiteout_stub(name_bytes, *leaf_id, me, root_inode);
-
-                        // Determine if this occurrence is canonical (first in DFS order).
-                        //
-                        // For multi-link leaves (nlink > 1), the canonical occurrence is the
-                        // one in the directory recorded by find_canonical_dirs(). We compare
-                        // the current directory pointer to identify it precisely.
-                        //
-                        // For single-link leaves (nlink = 1), there is only one occurrence,
-                        // so it is always canonical (no entry in canonical_dirs).
-                        let nlink = self.nlink_map[leaf_id.0];
-                        let is_canonical = if nlink > 1 {
-                            // Multi-link: canonical iff this is the recorded canonical directory.
-                            // We use pointer identity (std::ptr::eq) to match the current
-                            // directory reference against the one recorded during the DFS
-                            // pre-pass.  The pointers are stable borrows from the tree, which
-                            // outlives this entire function.
-                            canonical_dirs
-                                .get(leaf_id)
-                                .is_some_and(|&p| std::ptr::eq(p, dir))
-                        } else {
-                            // Single-link: always canonical
-                            true
-                        };
-
-                        let child_ref = if is_canonical {
-                            // Canonical occurrence: create nid now.
-                            InodeRef::Known(self.collect_leaf(*leaf_id))
-                        } else if let Some(&nid) = self.hardlinks.get(leaf_id) {
-                            // Non-canonical, and the canonical has already been processed.
-                            InodeRef::Known(nid)
-                        } else {
-                            // Non-canonical, and canonical hasn't been assigned a nid yet
-                            // (canonical is in a deeper directory, not yet BFS-processed).
-                            // Store as Deferred; resolved in the post-BFS pass.
-                            InodeRef::Deferred(*leaf_id)
-                        };
-
-                        // Apply whiteout escaping on the first canonical occurrence only.
-                        //
-                        // `is_canonical` is true for any entry whose directory pointer matches
-                        // the canonical directory, so if a whiteout leaf and its hardlink both
-                        // live in the same directory, both appear "canonical" by that check.
-                        // We guard with `!escaped_whiteout` to ensure the xattrs are added
-                        // exactly once — on the very first encounter of the inode.
-                        if is_canonical
-                            && matches!(child_ref, InodeRef::Known(_))
-                            && self.version.epoch() == FormatEpoch::Epoch1
-                            && !is_stub
-                            && Self::is_v1_whiteout(&self.fs.leaf(*leaf_id).content)
-                        {
-                            let InodeRef::Known(child) = child_ref else {
-                                unreachable!()
-                            };
-                            if !self.inodes[child].escaped_whiteout {
-                                self.inodes[child].escaped_whiteout = true;
-                                // Add per-entry whiteout xattrs (already-escaped names):
-                                // C adds OVERLAY_XATTR_ESCAPED_WHITEOUT and OVERLAY_XATTR_USERXATTR_WHITEOUT.
-                                self.inodes[child].xattrs.add(
-                                    format::XATTR_OVERLAY_WHITEOUT,
-                                    b"",
-                                    self.version,
-                                );
-                                self.inodes[child].xattrs.add(
-                                    format::XATTR_USERXATTR_WHITEOUT,
-                                    b"",
-                                    self.version,
-                                );
-                                dir_has_whiteout = true;
-                            }
-                        }
-
-                        // file_type for the dir entry: for Deferred entries, use a placeholder;
-                        // it will be corrected in the post-BFS resolution pass.
-                        let file_type = if let InodeRef::Known(child) = child_ref {
-                            // file_type() already returns RegularFile when escaped_whiteout=true
-                            self.inodes[child].file_type()
-                        } else {
-                            // Deferred; file_type will be updated in the resolution pass
-                            format::FileType::RegularFile
-                        };
-
-                        entries.push(DirEnt {
-                            name: name.as_bytes(),
-                            inode: child_ref,
-                            file_type,
-                        });
-                    }
-                }
-            }
-
-            // Epoch1: if this directory had whiteout children, add parent xattrs.
-            // C adds WHITEOUTS + USERXATTR_WHITEOUTS for all versions, and
-            // OPAQUE + USERXATTR_OPAQUE only for version >= 1.
-            if self.version.epoch() == FormatEpoch::Epoch1 && dir_has_whiteout {
-                self.inodes[me]
-                    .xattrs
-                    .add(format::XATTR_OVERLAY_WHITEOUTS, b"", self.version);
-                self.inodes[me]
-                    .xattrs
-                    .add(format::XATTR_USERXATTR_WHITEOUTS, b"", self.version);
-                if self.version == format::FormatVersion::V1 {
-                    self.inodes[me]
-                        .xattrs
-                        .add(format::XATTR_OVERLAY_OPAQUE, b"x", self.version);
-                    self.inodes[me]
-                        .xattrs
-                        .add(format::XATTR_USERXATTR_OPAQUE, b"x", self.version);
-                }
-            }
-
-            entries.sort_unstable_by_key(|e| e.name);
-
-            dir_entries.push((me, parent, entries));
-        }
-
-        // Post-BFS: resolve all Deferred entries.
-        // At this point all canonical leaves have been assigned nids and are in self.hardlinks.
-        for (_me, _parent, entries) in &mut dir_entries {
-            for entry in entries.iter_mut() {
-                if let InodeRef::Deferred(leaf_id) = entry.inode {
-                    let nid = *self
-                        .hardlinks
-                        .get(&leaf_id)
-                        .expect("canonical leaf must have been assigned a nid during BFS");
-                    entry.inode = InodeRef::Known(nid);
-                    entry.file_type = self.inodes[nid].file_type();
-                }
-            }
-        }
-
-        // Build directory content for each directory inode.
-        for (me, _parent, entries) in dir_entries {
-            self.inodes[me].content = InodeContent::Directory(Directory::from_entries(entries));
-        }
-    }
-
-    /// DFS pre-pass: find which directory contains the canonical occurrence of each
-    /// multi-link leaf (first encounter in DFS sorted order).
-    ///
-    /// C mkcomposefs parses dumpfiles in DFS sorted order. The first occurrence of each
-    /// leaf (by `LeafId`) is the "original"; subsequent occurrences are "hardlinks".
-    /// Only originals get inode numbers in BFS; hardlinks reuse the original's nid.
-    ///
-    /// The dumpfile writer (`write_dumpfile`) uses DFS sorted traversal, so we replicate
-    /// the same traversal here to determine canonical occurrences.
-    ///
-    /// Note: we cannot simplify to "first BFS encounter wins" because DFS and BFS visit
-    /// directories at different depths in different order (e.g. DFS visits `/a/deep/`
-    /// before `/b/`, while BFS visits `/b/` first). Changing the canonical ordering
-    /// would break binary compatibility with C mkcomposefs.
-    ///
-    /// Returns a `HashMap<LeafId, *const Directory>` mapping each multi-link leaf to the
-    /// directory pointer where its canonical (first DFS) occurrence lives.
-    /// Single-link leaves are NOT in the map (they're trivially canonical anywhere).
-    ///
-    /// We use raw pointers for directory identity comparison (`std::ptr::eq`) rather
-    /// than dereferencing.  The pointers are stable `&'a` borrows from the tree which
-    /// outlives the entire `collect_tree` call.
-    fn find_canonical_dirs(
-        root: &'a tree::Directory<ObjectID>,
-        nlink_map: &[u32],
-    ) -> HashMap<LeafId, *const tree::Directory<ObjectID>> {
-        let mut seen: HashSet<LeafId> = HashSet::new();
-        let mut canonical_dirs: HashMap<LeafId, *const tree::Directory<ObjectID>> = HashMap::new();
-        Self::dfs_find_canonical(root, nlink_map, &mut seen, &mut canonical_dirs);
-        canonical_dirs
-    }
-
-    fn dfs_find_canonical(
-        dir: &'a tree::Directory<ObjectID>,
-        nlink_map: &[u32],
-        seen: &mut HashSet<LeafId>,
-        canonical_dirs: &mut HashMap<LeafId, *const tree::Directory<ObjectID>>,
-    ) {
-        let dir_ptr: *const tree::Directory<ObjectID> = dir;
-        for (_, inode) in dir.sorted_entries() {
-            match inode {
-                tree::Inode::Directory(subdir) => {
-                    Self::dfs_find_canonical(subdir, nlink_map, seen, canonical_dirs);
-                }
-                tree::Inode::Leaf(leaf_id, _) => {
-                    if nlink_map[leaf_id.0] > 1 && seen.insert(*leaf_id) {
-                        // First DFS encounter → canonical occurrence is in this directory.
-                        canonical_dirs.insert(*leaf_id, dir_ptr);
-                        // Second+ encounter → non-canonical (hardlink), dir not recorded
-                    }
-                    // Single-link leaves are always canonical; no need to record them
-                }
-            }
-        }
     }
 
     fn compute_native_redirects(
@@ -1699,10 +1283,9 @@ impl<'a, ObjectID: FsVerityHashValue> InodeCollector<'a, ObjectID> {
 
     pub fn collect(
         fs: &'a tree::FileSystem<ObjectID>,
-        version: format::FormatVersion,
-        redirect: RedirectMode,
+        opts: &ErofsOptions,
     ) -> Vec<Inode<'a, ObjectID>> {
-        let native_redirects = match redirect {
+        let native_redirects = match opts.redirect {
             RedirectMode::Cas => None,
             RedirectMode::Native => Some(Self::compute_native_redirects(&fs.root, fs)),
         };
@@ -1711,42 +1294,21 @@ impl<'a, ObjectID: FsVerityHashValue> InodeCollector<'a, ObjectID> {
             hardlinks: HashMap::new(),
             fs,
             nlink_map: fs.nlinks(),
-            version,
+            escape_overlay_xattrs: opts.composefs_header || opts.overlay_root_opaque,
             native_redirects,
         };
 
-        match version.epoch() {
-            FormatEpoch::Epoch1 => this.collect_tree(&fs.root),
-            FormatEpoch::Epoch2 => {
-                let root_inode = this.collect_dir(&fs.root, 0);
-                assert_eq!(root_inode, 0);
-            }
-        }
+        let root_inode = this.collect_dir(&fs.root, 0);
+        assert_eq!(root_inode, 0);
 
         this.inodes
     }
 }
 
-/// Takes a list of inodes where each inode contains only local xattr values, determines which
-/// xattrs (key, value) pairs appear more than once, and shares them.
-///
-/// For V1: sorts locals by full key, reverses shared table, uses InodesEnd-relative xattr offsets.
-/// For V2: uses natural BTreeMap order (derived Ord), ascending shared table.
-fn share_xattrs(
-    inodes: &mut [Inode<impl FsVerityHashValue>],
-    version: format::FormatVersion,
-) -> Vec<XAttr> {
+/// Promotes repeated xattrs across inodes into the shared xattr table.
+fn share_xattrs(inodes: &mut [Inode<impl FsVerityHashValue>]) -> Vec<XAttr> {
     let mut xattrs: BTreeMap<XAttr, usize> = BTreeMap::new();
 
-    // V1: sort local xattrs by full key to match C behavior
-    // V2: don't sort (insertion order is fine, BTreeMap handles shared ordering)
-    if version.epoch() == FormatEpoch::Epoch1 {
-        for inode in inodes.iter_mut() {
-            inode.xattrs.local.sort_by(|a, b| a.cmp_by_full_key(b));
-        }
-    }
-
-    // Collect all xattrs from the inodes
     for inode in inodes.iter() {
         for attr in &inode.xattrs.local {
             if let Some(count) = xattrs.get_mut(attr) {
@@ -1757,51 +1319,14 @@ fn share_xattrs(
         }
     }
 
-    // Share only xattrs with more than one user
     xattrs.retain(|_k, v| *v > 1);
 
-    let (xattrs, shared): (BTreeMap<XAttr, usize>, Vec<XAttr>) = match version.epoch() {
-        FormatEpoch::Epoch1 => {
-            // C mkcomposefs sorts shared xattrs by full key string (strcmp), then writes
-            // them in DESCENDING order in the shared xattr block.  Our BTreeMap is ordered
-            // by (prefix_index, suffix, value) which differs from strcmp order when prefix
-            // indices don't sort the same way as prefix strings (e.g. "security."=6 sorts
-            // numerically after "trusted."=4, but 'security.' < 'trusted.' lexicographically).
-            // Collect into a Vec, sort by full key ascending, then reverse = descending.
-            let mut sorted: Vec<_> = xattrs.into_iter().collect();
-            sorted.sort_by(|(a, _), (b, _)| a.cmp_by_full_key(b));
-            let n_shared = sorted.len();
-            // Assign indices in descending order: first entry on disk gets the highest ref.
-            // After reversal, sorted[0] (ascending-smallest) ends up last on disk.
-            // We iterate ascending-sorted and assign index = n-1-i so that the entry
-            // written LAST (smallest key in ascending order) gets the SMALLEST index.
-            // Reconstruct a map for the lookup phase below.
-            let xattrs_map: BTreeMap<XAttr, usize> = sorted
-                .iter()
-                .enumerate()
-                .map(|(i, (k, _))| (k.clone(), n_shared - 1 - i))
-                .collect();
+    for (idx, value) in xattrs.values_mut().enumerate() {
+        *value = idx;
+    }
 
-            // Return in descending full-key order (last in ascending = first written)
-            let mut out = sorted;
-            out.reverse();
-            let shared_vec = out.into_iter().map(|(k, _)| k).collect();
-            (xattrs_map, shared_vec)
-        }
-        FormatEpoch::Epoch2 => {
-            // Ascending order: sequential index assignment
-            for (idx, value) in xattrs.values_mut().enumerate() {
-                *value = idx;
-            }
+    let shared_vec = xattrs.keys().cloned().collect();
 
-            // Return in ascending order (natural BTreeMap order)
-            let shared_vec = xattrs.keys().cloned().collect();
-            (xattrs, shared_vec)
-        }
-    };
-
-    // Visit each inode and promote xattrs that are in the shared table.
-    // This is the same for both V1 and V2: remove from local, push index to shared.
     for inode in inodes.iter_mut() {
         inode.xattrs.local.retain(|attr| {
             if let Some(idx) = xattrs.get(attr) {
@@ -1813,7 +1338,7 @@ fn share_xattrs(
         });
     }
 
-    shared
+    shared_vec
 }
 
 fn write_erofs(
@@ -1822,46 +1347,51 @@ fn write_erofs(
     xattrs: &[XAttr],
     ctx: &mut WriteContext,
 ) {
-    let version = ctx.version;
-    let min_mtime = ctx.min_mtime;
-    let header_flags = ctx.header_flags;
-    let composefs_version: u32 = ctx.composefs_version;
-    // Epoch1 (V0/V1) uses minimum mtime for reproducibility; Epoch2 (V2) uses 0.
-    let (build_time, build_time_nsec) = match version.epoch() {
-        FormatEpoch::Epoch1 => min_mtime,
-        FormatEpoch::Epoch2 => (0, 0),
-    };
+    let (build_time, build_time_nsec) = ctx.build_time;
 
-    // Write composefs header (pads to 1024 bytes internally)
-    output.write_composefs_header(format::ComposefsHeader {
+    let composefs_hdr = ctx.composefs_header.then(|| format::ComposefsHeader {
         magic: format::COMPOSEFS_MAGIC,
         version: format::VERSION,
-        flags: header_flags.into(),
-        composefs_version: composefs_version.into(),
+        flags: ctx.header_flags.into(),
+        composefs_version: format::COMPOSEFS_VERSION_V1,
         ..Default::default()
     });
+    output.write_preamble(composefs_hdr);
 
-    // Epoch1 sets xattr_blkaddr; Epoch2 leaves it as 0.
-    let xattr_blkaddr = match version.epoch() {
-        FormatEpoch::Epoch1 => output.get_xattr_blkaddr(),
-        FormatEpoch::Epoch2 => 0,
+    let xattr_blkaddr = if ctx.has_shared_xattrs {
+        output.get_xattr_blkaddr()
+    } else {
+        0
     };
+    let mut feature_compat = format::FEATURE_COMPAT_MTIME | format::FEATURE_COMPAT_XATTR_FILTER;
+    if ctx.sb_checksum {
+        feature_compat |= format::FEATURE_COMPAT_SB_CHKSUM;
+    }
+    let feature_incompat = if ctx.has_chunked_files {
+        format::FEATURE_INCOMPAT_CHUNKED_FILE
+    } else {
+        0
+    };
+
     output.write_superblock(format::Superblock {
         magic: format::MAGIC_V1,
+        checksum: 0.into(),
+        feature_compat: feature_compat.into(),
         blkszbits: format::BLOCK_BITS,
-        feature_compat: (format::FEATURE_COMPAT_MTIME | format::FEATURE_COMPAT_XATTR_FILTER).into(),
         root_nid: (output.get_nid(0) as u16).into(),
         inos: (inodes.len() as u64).into(),
         blocks: output.get_block_count().into(),
         build_time: build_time.into(),
         build_time_nsec: build_time_nsec.into(),
         xattr_blkaddr: xattr_blkaddr.into(),
+        uuid: ctx.uuid,
+        volume_name: ctx.volume_name,
+        feature_incompat: feature_incompat.into(),
         ..Default::default()
     });
 
     // Write inode table
     for (idx, inode) in inodes.iter().enumerate() {
-        // The inode may add padding to itself, so it notes its own offset
         inode.write_inode(output, idx, ctx);
     }
 
@@ -1876,13 +1406,12 @@ fn write_erofs(
     }
 
     // Write blocks from inodes that have them
-    output.pad(4096);
+    output.pad(format::BLOCK_SIZE as usize);
     for inode in inodes.iter() {
         output.note_block();
         inode.write_blocks(output);
     }
 
-    // That's it
     output.note_end();
 }
 
@@ -2054,21 +1583,16 @@ fn calculate_min_mtime(inodes: &[Inode<impl FsVerityHashValue>]) -> (u64, u32) {
         .unwrap_or((0, 0))
 }
 
-/// Return type of [`prepare_erofs_inodes`]:
-/// `(inodes, shared_xattrs, min_mtime, header_flags, composefs_version)`.
-type PreparedInodes<'a, ObjectID> = (Vec<Inode<'a, ObjectID>>, Vec<XAttr>, (u64, u32), u32, u32);
-
-/// Shared setup for all `mkfs_erofs_*` entry points.
+/// Promote symlink targets and chunk index tables to data blocks when needed.
 ///
-/// Epoch1: promote symlink inodes to data-block layout when the inode header +
-/// xattrs + target would fill a full block. Must run after share_xattrs (so
-/// xattr sizes are final) and after calculate_min_mtime (so compact/extended
-/// is deterministic).
-fn fixup_epoch1_data_blocks<ObjectID: FsVerityHashValue>(
+/// Must run after [`share_xattrs`] (so xattr sizes are final) and after
+/// [`calculate_min_mtime`] (so compact vs extended header size is known).
+fn fixup_data_blocks<ObjectID: FsVerityHashValue>(
     inodes: &mut [Inode<ObjectID>],
-    version: format::FormatVersion,
-    min_mtime: (u64, u32),
+    opts: &ErofsOptions,
+    build_time: (u64, u32),
 ) {
+    let block_size = format::BLOCK_SIZE as usize;
     for inode in inodes.iter_mut() {
         let (tail_size, nlink, is_symlink) = match &inode.content {
             InodeContent::Leaf(leaf) if leaf.inline_tail_size > 0 => {
@@ -2079,15 +1603,15 @@ fn fixup_epoch1_data_blocks<ObjectID: FsVerityHashValue>(
         };
 
         if is_symlink {
-            let xattr_size = inode.xattrs.byte_size(version);
-            let use_compact = inode.fits_in_compact(min_mtime, tail_size as u64, nlink);
+            let xattr_size = inode.xattrs.byte_size();
+            let use_compact = opts.compact_inodes && inode.fits_in_compact(build_time, tail_size as u64, nlink);
             let inode_header_size = if use_compact {
                 size_of::<format::CompactInodeHeader>()
             } else {
                 size_of::<format::ExtendedInodeHeader>()
             };
             let total_size = inode_header_size + xattr_size + tail_size;
-            if total_size >= format::BLOCK_SIZE as usize {
+            if total_size >= block_size {
                 let leaf = match &mut inode.content {
                     InodeContent::Leaf(leaf) => leaf,
                     _ => unreachable!(),
@@ -2108,14 +1632,14 @@ fn fixup_epoch1_data_blocks<ObjectID: FsVerityHashValue>(
                 _ => false,
             };
             if is_chunk_based {
-                let xattr_size = inode.xattrs.byte_size(version);
+                let xattr_size = inode.xattrs.byte_size();
                 let overshoot = xattr_size % INODE_SLOT_SIZE;
-                if tail_size + overshoot > format::BLOCK_SIZE as usize {
+                if tail_size + overshoot > block_size {
                     let leaf = match &mut inode.content {
                         InodeContent::Leaf(leaf) => leaf,
                         _ => unreachable!(),
                     };
-                    leaf.n_data_blocks = 1;
+                    leaf.n_data_blocks = tail_size.div_ceil(block_size) as u32;
                     leaf.inline_tail_size = 0;
                 }
             }
@@ -2123,123 +1647,106 @@ fn fixup_epoch1_data_blocks<ObjectID: FsVerityHashValue>(
     }
 }
 
-/// Collects inodes from the filesystem, injects the Epoch1 opaque xattr on the
-/// root directory, computes `header_flags` and `composefs_version`, promotes
-/// repeated xattrs to the shared table, and calculates `min_mtime`.
-///
-/// The `composefs_version` in the header is determined solely by [`FormatVersion`]:
-/// - [`FormatVersion::V0`]: `0` normally, auto-bumped to `1` when user whiteouts present
-/// - [`FormatVersion::V1`]: always `1`
-/// - [`FormatVersion::V2`]: always `2`
-///
-/// Returns `(inodes, shared_xattrs, min_mtime, header_flags, composefs_version)`.
+/// Collects inodes from `fs`, computes shared xattrs, `build_time`, header flags,
+/// and promotes oversized inline symlinks / chunk tables to data blocks.
 fn prepare_erofs_inodes<'a, ObjectID: FsVerityHashValue>(
     fs: &'a tree::FileSystem<ObjectID>,
-    version: format::FormatVersion,
-    redirect: RedirectMode,
-) -> PreparedInodes<'a, ObjectID> {
-    let mut inodes = InodeCollector::collect(fs, version, redirect);
+    opts: &ErofsOptions,
+) -> (Vec<Inode<'a, ObjectID>>, Vec<XAttr>, (u64, u32), u32, bool) {
+    let mut inodes = InodeCollector::collect(fs, opts);
 
-    // For Epoch1 formats, add trusted.overlay.opaque xattr to root directory.
-    // This is done after collection (and thus after xattr escaping) to match
-    // the C implementation behavior.
-    if version.epoch() == FormatEpoch::Epoch1 && !inodes.is_empty() {
+    if opts.overlay_root_opaque && !inodes.is_empty() {
         inodes[0]
             .xattrs
-            .add(format::XATTR_OVERLAY_OPAQUE_ROOT, b"y", version);
+            .add(format::XATTR_OVERLAY_OPAQUE_ROOT, b"y");
     }
 
-    // For Epoch1, compute header flags and composefs_version matching C mkcomposefs behavior.
-    // This must be checked before share_xattrs(), while all xattrs are still local.
-    let (header_flags, composefs_version) = match version.epoch() {
-        FormatEpoch::Epoch1 => {
-            // COMPOSEFS_FLAGS_HAS_ACL (bit 0) is set when any inode has POSIX ACL xattrs.
-            let has_acl = inodes.iter().any(|inode| {
-                inode.xattrs.local.iter().any(|xattr| {
-                    xattr.prefix == format::XATTR_INDEX_POSIX_ACL_ACCESS
-                        || xattr.prefix == format::XATTR_INDEX_POSIX_ACL_DEFAULT
-                })
-            });
-            let flags = if has_acl {
-                format::COMPOSEFS_FLAGS_HAS_ACL.get()
-            } else {
-                0
-            };
+    let has_chunked_files = inodes.iter().any(|inode| {
+        matches!(
+            inode.content,
+            InodeContent::Leaf(Leaf {
+                content: tree::LeafContent::Regular(
+                    tree::RegularFile::External(..)
+                        | tree::RegularFile::ExternalNoVerity(..)
+                        | tree::RegularFile::Sparse(..)
+                ),
+                ..
+            })
+        )
+    });
 
-            // C library writes composefs_version directly from the version option.
-            // V0 always writes 0, V1 always writes 1.
-            let cfs_ver = version.composefs_version().get();
-
-            (flags, cfs_ver)
+    let header_flags = if opts.composefs_header {
+        let has_acl = inodes.iter().any(|inode| {
+            inode.xattrs.local.iter().any(|xattr| {
+                xattr.prefix == format::XATTR_INDEX_POSIX_ACL_ACCESS
+                    || xattr.prefix == format::XATTR_INDEX_POSIX_ACL_DEFAULT
+            })
+        });
+        if has_acl {
+            format::COMPOSEFS_FLAGS_HAS_ACL.get()
+        } else {
+            0
         }
-        FormatEpoch::Epoch2 => (0u32, format::COMPOSEFS_VERSION.get()),
+    } else {
+        0
     };
 
-    let xattrs = share_xattrs(&mut inodes, version);
-    let min_mtime = calculate_min_mtime(&inodes);
+    let xattrs = share_xattrs(&mut inodes);
+    let build_time = opts
+        .build_time
+        .unwrap_or_else(|| calculate_min_mtime(&inodes));
 
-    if version.epoch() == FormatEpoch::Epoch1 {
-        fixup_epoch1_data_blocks(&mut inodes, version, min_mtime);
-    }
+    fixup_data_blocks(&mut inodes, opts, build_time);
 
-    (inodes, xattrs, min_mtime, header_flags, composefs_version)
+    (inodes, xattrs, build_time, header_flags, has_chunked_files)
 }
 
-/// Creates an EROFS filesystem image from a composefs tree using the default format (V1).
-///
-/// This function performs a two-pass generation:
-/// 1. First pass determines the layout and sizes of all structures
-/// 2. Second pass writes the actual image data
-///
-/// Returns the complete EROFS image as a byte array.
+/// Creates a composefs EROFS metadata image (composefs header, CAS redirects,
+/// superblock checksum, and compact inodes when eligible).
 pub fn mkfs_erofs<ObjectID: FsVerityHashValue>(fs: &ValidatedFileSystem<ObjectID>) -> Box<[u8]> {
+    mkfs_erofs_with_options(fs, &ErofsOptions::composefs(RedirectMode::Cas))
+}
+
+/// Creates a composefs EROFS image with an explicit [`RedirectMode`] (`Cas` or `Native`).
+pub fn mkfs_erofs_with_redirect<ObjectID: FsVerityHashValue>(
+    fs: &ValidatedFileSystem<ObjectID>,
+    redirect: RedirectMode,
+) -> Box<[u8]> {
+    mkfs_erofs_with_options(fs, &ErofsOptions::composefs(redirect))
+}
+
+/// Creates an EROFS filesystem image controlled by explicit [`ErofsOptions`].
+pub fn mkfs_erofs_with_options<ObjectID: FsVerityHashValue>(
+    fs: &ValidatedFileSystem<ObjectID>,
+    opts: &ErofsOptions,
+) -> Box<[u8]> {
     mkfs_erofs_inner(
         &fs.0,
-        format::FormatVersion::default(),
-        RedirectMode::Cas,
+        opts,
         #[cfg(test)]
         None,
     )
 }
 
 /// Internal two-pass EROFS image generator shared by all public entry points.
-///
-/// Runs a layout pass (first pass) followed by an emit pass (second pass).
-/// When `faults` is `Some`, decisions are recorded during the first pass and
-/// replayed during the second so both passes make identical choices.
-///
-/// Takes an immutable reference to the filesystem.  For Epoch1 (V0/V1) formats,
-/// whiteout stubs are added to a temporary clone so the caller's tree is never
-/// mutated.
 pub(crate) fn mkfs_erofs_inner<ObjectID: FsVerityHashValue>(
     fs: &tree::FileSystem<ObjectID>,
-    version: format::FormatVersion,
-    redirect: RedirectMode,
+    opts: &ErofsOptions,
     #[cfg(test)] faults: Option<WriterFaults>,
 ) -> Box<[u8]> {
-    // For Epoch1 (V0/V1) formats, whiteout stubs must be present during image
-    // generation.  Clone the tree and add stubs to the clone so the caller's
-    // filesystem is never mutated.
-    let fs_with_whiteouts;
-    let fs = if version.epoch() == FormatEpoch::Epoch1 {
-        fs_with_whiteouts = {
-            let mut cloned = fs.clone();
-            cloned.add_overlay_whiteouts();
-            cloned
-        };
-        &fs_with_whiteouts
-    } else {
-        fs
-    };
-
-    let (inodes, xattrs, min_mtime, header_flags, composefs_version) =
-        prepare_erofs_inodes(fs, version, redirect);
+    let (inodes, xattrs, build_time, header_flags, has_chunked_files) =
+        prepare_erofs_inodes(fs, opts);
 
     let mut ctx = WriteContext {
-        version,
-        min_mtime,
+        build_time,
+        uuid: opts.uuid,
+        volume_name: opts.volume_name,
+        sb_checksum: opts.sb_checksum,
+        compact_inodes: opts.compact_inodes,
+        composefs_header: opts.composefs_header,
         header_flags,
-        composefs_version,
+        has_shared_xattrs: !xattrs.is_empty(),
+        has_chunked_files,
         #[cfg(test)]
         faults,
     };
@@ -2261,168 +1768,171 @@ pub(crate) fn mkfs_erofs_inner<ObjectID: FsVerityHashValue>(
     };
     write_erofs(&mut second_pass, &inodes, &xattrs, &mut ctx);
 
+    if opts.sb_checksum {
+        let csum = format::erofs_superblock_checksum(&second_pass.output, format::BLOCK_BITS)
+            .expect("EROFS image must contain at least one full block");
+        let csum_off = format::EROFS_SUPER_OFFSET + 4;
+        second_pass.output[csum_off..csum_off + 4].copy_from_slice(&csum.to_le_bytes());
+    }
+
     second_pass.output.into_boxed_slice()
 }
 
-/// Creates an EROFS filesystem image from a composefs tree with an explicit format version.
-///
-/// The `version` parameter controls the format version:
-/// - [`FormatVersion::V0`]: C `mkcomposefs` compatible (compact inodes, BFS, whiteout table).
-///   `composefs_version` is `0` normally, auto-bumped to `1` when user whiteouts are present.
-/// - [`FormatVersion::V1`]: Same layout as V0 but `composefs_version` is always `1`.
-///   Equivalent to C `mkcomposefs --min-version=1`.
-/// - [`FormatVersion::V2`]: Legacy composefs-rs format (extended inodes, DFS, `composefs_version=2`).
-///
-/// Whiteout stubs for Epoch1 formats (V0/V1) are added automatically.
-///
-/// Returns the complete EROFS image as a byte array.
-pub fn mkfs_erofs_versioned<ObjectID: FsVerityHashValue>(
-    fs: &ValidatedFileSystem<ObjectID>,
-    version: format::FormatVersion,
-) -> Box<[u8]> {
-    mkfs_erofs_inner(
-        &fs.0,
-        version,
-        RedirectMode::Cas,
-        #[cfg(test)]
-        None,
-    )
-}
-
-/// Creates an EROFS filesystem image from a composefs tree with an explicit format version
-/// and redirect mode (`Cas` default `/xx/<62-hex>` or `Native` `/<canonical-dfs-path>`).
-pub fn mkfs_erofs_with_redirect<ObjectID: FsVerityHashValue>(
-    fs: &ValidatedFileSystem<ObjectID>,
-    version: format::FormatVersion,
-    redirect: RedirectMode,
-) -> Box<[u8]> {
-    mkfs_erofs_inner(
-        &fs.0,
-        version,
-        redirect,
-        #[cfg(test)]
-        None,
-    )
-}
-
-/// Test-only: write a versioned EROFS image with fault injection.
-///
-/// `faults` controls which writer invariants are intentionally violated.
-/// Pass `WriterFaults::new(seed)` with the desired rates set.
+/// Test-only: write an EROFS image with fault injection.
 #[cfg(test)]
 pub(crate) fn mkfs_erofs_with_faults<ObjectID: FsVerityHashValue>(
     fs: &ValidatedFileSystem<ObjectID>,
-    version: format::FormatVersion,
+    opts: &ErofsOptions,
     faults: WriterFaults,
 ) -> Box<[u8]> {
-    mkfs_erofs_inner(&fs.0, version, RedirectMode::Cas, Some(faults))
+    mkfs_erofs_inner(&fs.0, opts, Some(faults))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::compute_chunk_format;
+    use std::{collections::BTreeMap, ffi::OsStr};
+
+    use super::{ErofsOptions, RedirectMode, ValidatedFileSystem, compute_chunk_format, mkfs_erofs_with_options, mkfs_erofs_with_redirect};
+    use crate::{
+        erofs::{
+            format,
+            reader::{DirectoryBlock, Image, InodeOps, InodeType, collect_objects, erofs_to_filesystem},
+        },
+        fsverity::{FsVerityHashValue, Sha256HashValue},
+        generic_tree::{Directory, Inode, LeafContent, Stat},
+        tree::{FileSystem, RegularFile},
+    };
+    use zerocopy::FromBytes;
+
+    fn test_stat(mode: u32) -> Stat {
+        Stat {
+            st_mode: mode,
+            st_uid: 0,
+            st_gid: 0,
+            st_mtim_sec: 1000,
+            st_mtim_nsec: 0,
+            xattrs: BTreeMap::new(),
+        }
+    }
 
     /// Unit tests for `compute_chunk_format` with boundary values.
-    ///
-    /// The function converts a file size into the EROFS chunk-format field:
-    ///   chunkbits = ilog2(size - 1) + 1, clamped to [BLOCK_BITS=12, 43]
-    ///   result    = chunkbits - BLOCK_BITS
     #[test]
     fn test_compute_chunk_format_boundary_values() {
-        // size=1: file_size <= 1 branch → chunkbits=1 → clamped to 12 → result 0
         assert_eq!(compute_chunk_format(1), 0, "size=1");
-        // size=2: ilog2(1)+1=1 → clamped to 12 → result 0
         assert_eq!(compute_chunk_format(2), 0, "size=2");
-        // size=4096: ilog2(4095)+1=12 → no clamp → result 0
         assert_eq!(compute_chunk_format(4096), 0, "size=4096");
-        // size=4097: ilog2(4096)+1=13 → result 1
         assert_eq!(compute_chunk_format(4097), 1, "size=4097");
-        // size=1<<20: ilog2((1<<20)-1)+1=20 → result 8
         assert_eq!(compute_chunk_format(1 << 20), 8, "size=1<<20");
-        // size=(1<<20)+1: ilog2(1<<20)+1=21 → result 9
         assert_eq!(compute_chunk_format((1 << 20) + 1), 9, "size=(1<<20)+1");
     }
 
-    /// Generating a V2 image after a V1 image from the same `FileSystem` must
-    /// produce the same bytes as generating V2 alone.
-    ///
-    /// This is the regression test for the bug where `add_overlay_whiteouts()`
-    /// permanently mutated the tree during V1 generation, leaving 256 whiteout
-    /// stub entries in the root that then polluted the subsequent V2 image.
     #[test]
-    fn test_v2_digest_unaffected_by_prior_v1_generation() {
-        use crate::{
-            dumpfile::dumpfile_to_filesystem,
-            erofs::{
-                format::FormatVersion,
-                writer::{ValidatedFileSystem, mkfs_erofs_inner},
-            },
-            fsverity::Sha256HashValue,
-        };
+    fn test_erofs_options_volume_name_validation() {
+        let ok = ErofsOptions::default().with_volume_name("1234567890123456").unwrap();
+        assert_eq!(&ok.volume_name, b"1234567890123456");
 
-        // A modest filesystem with a couple of entries to make the image non-trivial.
-        // Format: path size mode nlink uid gid rdev mtime payload content digest
-        let dumpfile = concat!(
-            "/ 0 40755 2 0 0 0 1000.0 - - -\n",
-            "/usr 0 40755 2 0 0 0 1000.0 - - -\n",
-            "/usr/lib 0 40755 2 0 0 0 1000.0 - - -\n",
-            "/usr/lib/libfoo.so 5 100644 1 0 0 0 1000.0 - hello -\n",
+        let short = ErofsOptions::default().with_volume_name("nix-cfs").unwrap();
+        assert_eq!(&short.volume_name[..8], b"nix-cfs\0");
+
+        assert!(ErofsOptions::default().with_volume_name("12345678901234567").is_err());
+        assert!(ErofsOptions::default().with_volume_name("bad\0name").is_err());
+    }
+
+    #[test]
+    fn test_pure_kernel_erofs_options_and_metadata() {
+        let mut root_stat = test_stat(0o755);
+        root_stat.xattrs.insert(
+            Box::from(OsStr::new("lustre.lov")),
+            Box::from(b"val".as_slice()),
         );
+        let mut fs = FileSystem::<Sha256HashValue>::new(root_stat);
+        let mut fstat = test_stat(0o644);
+        fstat.st_mtim_nsec = 123_456_789;
+        let fid = fs.push_leaf(fstat, LeafContent::Regular(RegularFile::Inline(Box::from(b"hello".as_slice()))));
+        fs.root.insert(OsStr::new("hello.txt"), Inode::leaf(fid));
 
-        // Build V2-alone image first (before any V1 has touched the tree).
-        let fs_v2_only = dumpfile_to_filesystem::<Sha256HashValue>(dumpfile).unwrap();
-        let v2_alone = mkfs_erofs_inner(
-            &ValidatedFileSystem::new(fs_v2_only).unwrap().0,
-            FormatVersion::V2,
-            super::RedirectMode::Cas,
-            None,
-        );
+        let uuid = [0x11u8; 16];
+        let opts = ErofsOptions::default()
+            .with_uuid(uuid)
+            .with_volume_name("pure-erofs")
+            .unwrap()
+            .with_build_time(2000, 42)
+            .with_compact_inodes(false);
+        let validated = ValidatedFileSystem::new(fs).unwrap();
+        let bytes = mkfs_erofs_with_options(&validated, &opts);
 
-        // Now build V1 then V2 from the same filesystem.
-        let fs_both = dumpfile_to_filesystem::<Sha256HashValue>(dumpfile).unwrap();
-        let inner = ValidatedFileSystem::new(fs_both).unwrap().0;
-        let root_entries_before = inner.root.entries.len();
-        let leaves_before = inner.leaves.len();
+        // No ComposefsHeader: first 1024 bytes are zeroed.
+        assert!(bytes[..1024].iter().all(|&b| b == 0));
 
-        let _v1 = mkfs_erofs_inner(&inner, FormatVersion::V1, super::RedirectMode::Cas, None);
+        let img = Image::open(&bytes).unwrap().validate_erofs().unwrap();
+        assert!(img.composefs_header().is_none());
+        assert_eq!(img.uuid(), uuid);
+        assert_eq!(img.volume_name(), b"pure-erofs");
+        assert_eq!(img.sb.build_time.get(), 2000);
+        assert_eq!(img.sb.build_time_nsec.get(), 42);
+        assert_eq!(img.sb.feature_incompat.get(), 0);
+        assert_ne!(img.sb.feature_compat.get() & format::FEATURE_COMPAT_SB_CHKSUM, 0);
+        img.verify_superblock_checksum().unwrap();
 
-        // After V1 generation the tree must be unchanged (clone-based, immutable).
-        assert_eq!(
-            inner.root.entries.len(),
-            root_entries_before,
-            "V1 generation unexpectedly modified the root directory"
-        );
-        assert_eq!(
-            inner.leaves.len(),
-            leaves_before,
-            "V1 generation unexpectedly modified the leaves table"
-        );
+        // compact_inodes=false forces ExtendedInode even when fields fit.
+        let root_inode = img.root().unwrap();
+        assert!(matches!(root_inode, InodeType::Extended(_)));
 
-        let v2_after_v1 = mkfs_erofs_inner(&inner, FormatVersion::V2, super::RedirectMode::Cas, None);
+        // lustre.* xattr uses kernel prefix index 5 (not fallback 0).
+        let xattrs = root_inode.xattrs().unwrap().unwrap();
+        let mut local = xattrs.local().unwrap();
+        let lustre = local.next().unwrap().unwrap();
+        assert_eq!(lustre.header.name_index, format::XATTR_INDEX_LUSTRE);
+        assert_eq!(lustre.suffix().unwrap(), b"lov");
+        assert_eq!(lustre.value().unwrap(), b"val");
+    }
 
-        assert_eq!(
-            v2_alone, v2_after_v1,
-            "V2 image differs depending on whether V1 was generated first"
-        );
+    #[test]
+    fn test_embedded_multiblock_regular_file_boundaries() {
+        let sizes = [0usize, 1, 64, 2048, 2049, 4096, 4097, 6144, 6145, 10_000];
+        let mut fs = FileSystem::<Sha256HashValue>::new(test_stat(0o755));
+        let mut expected: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+
+        for &sz in &sizes {
+            let name = format!("file_{sz}");
+            let data: Vec<u8> = (0..sz).map(|i| ((i * 31 + sz) & 0xff) as u8).collect();
+            expected.insert(name.clone(), data.clone());
+            let id = fs.push_leaf(
+                test_stat(0o644),
+                LeafContent::Regular(RegularFile::Inline(data.into_boxed_slice())),
+            );
+            fs.root.insert(OsStr::new(&name), Inode::leaf(id));
+        }
+
+        let validated = ValidatedFileSystem::new(fs).unwrap();
+        let img_bytes = mkfs_erofs_with_options(&validated, &ErofsOptions::default());
+        let img = Image::open(&img_bytes).unwrap().validate_erofs().unwrap();
+        img.fsck_metadata().unwrap();
+
+        for (name, exp_data) in &expected {
+            let nid = img
+                .lookup_path(std::path::Path::new(name))
+                .unwrap()
+                .expect("file must exist");
+            let inode = img.inode(nid).unwrap();
+            let got = img.read_file_data(&inode).unwrap();
+            assert_eq!(&got, exp_data, "mismatch for {name}");
+        }
+
+        let rt = erofs_to_filesystem::<Sha256HashValue>(&img_bytes).unwrap();
+        for (name, exp_data) in &expected {
+            let lid = rt.root.leaf_id(OsStr::new(name)).unwrap();
+            match &rt.leaf(lid).content {
+                LeafContent::Regular(RegularFile::Inline(data)) => {
+                    assert_eq!(data.as_ref(), exp_data.as_slice(), "round-trip {name}");
+                }
+                other => panic!("expected inline for {name}, got {other:?}"),
+            }
+        }
     }
 
     #[test]
     fn test_native_redirect_erofs_deterministic_and_deduped() {
-        use std::ffi::OsStr;
-        use zerocopy::FromBytes;
-
-        use crate::{
-            dumpfile::dumpfile_to_filesystem,
-            erofs::{
-                format::FormatVersion,
-                reader::{DirectoryBlock, Image, InodeOps, InodeType, collect_objects, erofs_to_filesystem},
-                writer::{RedirectMode, ValidatedFileSystem, mkfs_erofs_with_redirect},
-            },
-            fsverity::{FsVerityHashValue, Sha256HashValue},
-            generic_tree::LeafContent,
-            tree::RegularFile,
-        };
-
         let digest_dup = Sha256HashValue::from_hex(
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         )
@@ -2432,31 +1942,55 @@ mod tests {
         )
         .unwrap();
 
-        let dump = format!(
-            concat!(
-                "/ 0 40755 2 0 0 0 1000.0 - - -\n",
-                "/a 0 40755 2 0 0 0 1000.0 - - -\n",
-                "/a/dup 4096 100755 2 0 0 0 1000.0 {p_dup} - {d_dup}\n",
-                "/bin 0 40755 2 0 0 0 1000.0 - - -\n",
-                "/bin/app 4096 100755 1 0 0 0 1000.0 {p_uniq} - {d_uniq}\n",
-                "/bin/link 3 120777 1 0 0 0 1000.0 app - -\n",
-                "/etc 0 40755 2 0 0 0 1000.0 - - -\n",
-                "/etc/tiny 5 100644 1 0 0 0 1000.0 - hello -\n",
-                "/z 0 40755 2 0 0 0 1000.0 - - -\n",
-                "/z/dup-copy 4096 100755 1 0 0 0 1000.0 {p_dup} - {d_dup}\n",
-                "/z/dup-hardlink 4096 @100755 2 0 0 0 1000.0 /a/dup - -\n",
-            ),
-            p_dup = digest_dup.to_object_pathname(),
-            d_dup = digest_dup.to_hex(),
-            p_uniq = digest_unique.to_object_pathname(),
-            d_uniq = digest_unique.to_hex(),
-        );
+        let build_tree = || {
+            let mut fs = FileSystem::<Sha256HashValue>::new(test_stat(0o755));
 
-        let fs1 = ValidatedFileSystem::new(dumpfile_to_filesystem::<Sha256HashValue>(&dump).unwrap()).unwrap();
-        let fs2 = ValidatedFileSystem::new(dumpfile_to_filesystem::<Sha256HashValue>(&dump).unwrap()).unwrap();
+            let dup_id = fs.push_leaf(
+                test_stat(0o755),
+                LeafContent::Regular(RegularFile::External(digest_dup.clone(), 4096)),
+            );
+            let mut dir_a = Directory::new(test_stat(0o755));
+            dir_a.insert(OsStr::new("dup"), Inode::leaf(dup_id));
+            fs.root.insert(OsStr::new("a"), Inode::Directory(Box::new(dir_a)));
 
-        let img1 = mkfs_erofs_with_redirect(&fs1, FormatVersion::V1, RedirectMode::Native);
-        let img2 = mkfs_erofs_with_redirect(&fs2, FormatVersion::V1, RedirectMode::Native);
+            let mut dir_bin = Directory::new(test_stat(0o755));
+            let app_id = fs.push_leaf(
+                test_stat(0o755),
+                LeafContent::Regular(RegularFile::External(digest_unique.clone(), 4096)),
+            );
+            let link_id = fs.push_leaf(
+                test_stat(0o777),
+                LeafContent::Symlink(Box::from(OsStr::new("app"))),
+            );
+            dir_bin.insert(OsStr::new("app"), Inode::leaf(app_id));
+            dir_bin.insert(OsStr::new("link"), Inode::leaf(link_id));
+            fs.root.insert(OsStr::new("bin"), Inode::Directory(Box::new(dir_bin)));
+
+            let mut dir_etc = Directory::new(test_stat(0o755));
+            let tiny_id = fs.push_leaf(
+                test_stat(0o644),
+                LeafContent::Regular(RegularFile::Inline(Box::from(b"hello".as_slice()))),
+            );
+            dir_etc.insert(OsStr::new("tiny"), Inode::leaf(tiny_id));
+            fs.root.insert(OsStr::new("etc"), Inode::Directory(Box::new(dir_etc)));
+
+            let mut dir_z = Directory::new(test_stat(0o755));
+            let dup_copy_id = fs.push_leaf(
+                test_stat(0o755),
+                LeafContent::Regular(RegularFile::External(digest_dup.clone(), 4096)),
+            );
+            dir_z.insert(OsStr::new("dup-copy"), Inode::leaf(dup_copy_id));
+            dir_z.insert(OsStr::new("dup-hardlink"), Inode::leaf(dup_id));
+            fs.root.insert(OsStr::new("z"), Inode::Directory(Box::new(dir_z)));
+
+            ValidatedFileSystem::new(fs).unwrap()
+        };
+
+        let fs1 = build_tree();
+        let fs2 = build_tree();
+
+        let img1 = mkfs_erofs_with_redirect(&fs1, RedirectMode::Native);
+        let img2 = mkfs_erofs_with_redirect(&fs2, RedirectMode::Native);
         assert_eq!(img1, img2, "native-redirect EROFS output must be deterministic");
 
         let parsed = Image::open(&img1).unwrap().restrict_to_composefs().unwrap();
