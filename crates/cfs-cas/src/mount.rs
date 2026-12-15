@@ -457,7 +457,7 @@ pub fn umount_image(target: &str, restricted: bool, lazy: bool) -> Result<PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::Sidecar;
+    use crate::store::Sidecar;
     use crate::sign::{sign_ref_in_cas, SignOptions};
     use crate::verity::compute_verity;
     use ed25519_dalek::SigningKey;

@@ -27,6 +27,7 @@ RUN RUSTFLAGS="-C target-feature=+crt-static" \
 FROM scratch
 COPY --from=build /src/target/x86_64-unknown-linux-musl/release/nix-cfs /bin/nix-cfs
 COPY --from=build /src/target/x86_64-unknown-linux-musl/release/cfs-sync /bin/cfs-sync
+COPY --from=build /src/target/x86_64-unknown-linux-musl/release/cfs-oci /bin/cfs-oci
 COPY --from=build /staging/lib/systemd/system/cfs-mount@.service /lib/systemd/system/cfs-mount@.service
 COPY etc/mesh-init/*.toml /etc/mesh-init/
 ENV PATH=/bin

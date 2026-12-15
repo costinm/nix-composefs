@@ -49,7 +49,7 @@ cfs-sync sign app                  # signs app.cfs in CAS with UEFI db key
 
 ## 3. Worker machines (`workers`)
 
-Pull like OCI `pull` (from `signer` or an OCI remote set in `/nix/var/cfs/config`), verifying `signer`'s signature (UEFI `db` or `/nix/var/cfs/config`) and sealing objects with kernel `fs-verity` (`0444`), then mount via `systemd` or `mesh-init`:
+Pull like OCI `pull` (`cfs-sync pull` from `signer`, or `cfs-oci pull` from an OCI remote in `/nix/var/cfs/config`), verifying `signer`'s signature (UEFI `db` or `/nix/var/cfs/config`) and sealing objects with kernel `fs-verity` (`0444`), then mount via `systemd` or `mesh-init`:
 
 ```sh
 cfs-sync pull app                  # uses default remote in /nix/var/cfs/config (or signer/app)

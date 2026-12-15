@@ -15,14 +15,16 @@ use sha2::{Digest, Sha256};
 use tar::Archive;
 use tempfile::NamedTempFile;
 
-use crate::config::{env_string, normalize_ref_name};
-use crate::erofs::collect_objects;
-use crate::native;
-use crate::proto::{is_valid_sidecar_suffix, Sidecar, MAX_CONTROL_FRAME, MAX_SIDECARS, MAX_SIDECAR_SIZE};
-use crate::store::{validate_ref_name, CasStore, RefBundle};
-use crate::verify::verify_bundle;
-use crate::verity::{compute_verity, parse_object_pathname};
-use crate::{PullOptions, SyncReport};
+use cfs_cas::config::{env_string, normalize_ref_name};
+use cfs_cas::erofs::collect_objects;
+use cfs_cas::native;
+use cfs_cas::store::{
+    is_valid_sidecar_suffix, validate_ref_name, CasStore, RefBundle, Sidecar, MAX_CONTROL_FRAME,
+    MAX_SIDECARS, MAX_SIDECAR_SIZE,
+};
+use cfs_cas::verify::verify_bundle;
+use cfs_cas::verity::{compute_verity, parse_object_pathname};
+use cfs_cas::{PullOptions, SyncReport};
 
 const OCI_ACCEPT: &str = "application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json";
 
@@ -69,8 +71,37 @@ pub fn pull_oci(base: &str, opts: &PullOptions) -> Result<SyncReport> {
     pull_oci_with_expected(base, opts, None)
 }
 
+/// Pull an image ref after verifying all `secondary` OCI sources produce identical signed EROFS digests.
+pub fn pull_oci_multi(
+    primary_base: &str,
+    secondary: &[(String, String)],
+    opts: &PullOptions,
+) -> Result<SyncReport> {
+    let mut expected: Option<[u8; 32]> = None;
+    for (sec_base, sec_image) in secondary {
+        let sec_bundle = fetch_oci_bundle(sec_base, sec_image)?;
+        let verify_name = opts
+            .dest_image
+            .as_deref()
+            .unwrap_or_else(|| sec_image.split(':').next().unwrap_or(sec_image));
+        if opts.verify.is_enabled() {
+            verify_bundle(&opts.verify, verify_name, &sec_bundle, Some(&opts.cas))?;
+        }
+        match expected {
+            None => expected = Some(sec_bundle.digest),
+            Some(prev) => ensure!(
+                sec_bundle.digest == prev,
+                "EROFS digest mismatch across builders for {sec_image}: expected {}, got {}",
+                hex::encode(prev),
+                hex::encode(sec_bundle.digest)
+            ),
+        }
+    }
+    pull_oci_with_expected(primary_base, opts, expected)
+}
+
 /// Pull an image ref from an OCI remote base, optionally requiring a matching EROFS digest.
-pub(crate) fn pull_oci_with_expected(
+pub fn pull_oci_with_expected(
     base: &str,
     opts: &PullOptions,
     expected_digest: Option<[u8; 32]>,
@@ -1210,4 +1241,36 @@ fn pct_encode(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_image_tag_parses_tag_or_defaults_to_latest() {
+        assert_eq!(split_image_tag("app"), ("app", "latest"));
+        assert_eq!(split_image_tag("app.cfs:v2"), ("app.cfs", "v2"));
+        assert_eq!(split_image_tag("team/app:release"), ("team/app", "release"));
+        assert_eq!(split_image_tag("host:5000/app"), ("host:5000/app", "latest"));
+    }
+
+    #[test]
+    fn parse_oci_source_handles_all_schemes() {
+        let dir = parse_oci_source("ocidir:///srv/oci-layout").unwrap();
+        assert!(matches!(dir.backend, OciBackend::Dir(ref p) if p == Path::new("/srv/oci-layout")));
+        assert_eq!(dir.prefix, "");
+
+        let oci = parse_oci_source("oci://ghcr.io/costinm/cfs").unwrap();
+        assert!(matches!(oci.backend, OciBackend::Http { ref base } if base == "https://ghcr.io"));
+        assert_eq!(oci.prefix, "costinm/cfs");
+
+        let http = parse_oci_source("http://127.0.0.1:5000/cfs").unwrap();
+        assert!(matches!(http.backend, OciBackend::Http { ref base } if base == "http://127.0.0.1:5000"));
+        assert_eq!(http.prefix, "cfs");
+
+        let bare = parse_oci_source("registry.example:8443/org/cfs").unwrap();
+        assert!(matches!(bare.backend, OciBackend::Http { ref base } if base == "https://registry.example:8443"));
+        assert_eq!(bare.prefix, "org/cfs");
+    }
 }

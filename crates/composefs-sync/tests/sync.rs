@@ -149,8 +149,7 @@ fn populate_cas(
         let mut cur = wire.as_slice();
         let (_, p) = proto::read_frame(&mut cur, 1024).unwrap().unwrap();
         let (_, size, enc) = proto::decode_obj_start(&p).unwrap();
-        store
-            .write_verified_object(&digest, size, enc, &mut cur, false, false)
+        composefs_sync::write_verified_object(&store, &digest, size, enc, &mut cur, false, false)
             .unwrap();
         digests.push(digest);
         entries.push((*name, data.len() as u64));
@@ -597,8 +596,7 @@ fn corrupt_stream_rejected_and_existing_readonly_object_never_overwritten() {
     assert_eq!(kind, proto::MSG_OBJ_START);
     let (_, size, enc) = proto::decode_obj_start(&payload).unwrap();
     assert_eq!(enc, ENC_ZSTD);
-    let err = store
-        .write_verified_object(&expected, size, enc, &mut cur, false, false)
+    let err = composefs_sync::write_verified_object(&store, &expected, size, enc, &mut cur, false, false)
         .unwrap_err();
     assert!(err.to_string().contains("digest mismatch"), "unexpected err: {err:#}");
 
@@ -618,8 +616,7 @@ fn corrupt_stream_rejected_and_existing_readonly_object_never_overwritten() {
     .unwrap();
     let mut bomb_cur = bomb_wire.as_slice();
     let _ = proto::read_frame(&mut bomb_cur, 1024).unwrap().unwrap();
-    let bomb_err = store
-        .write_verified_object(&expected, 128, ENC_ZSTD, &mut bomb_cur, false, false)
+    let bomb_err = composefs_sync::write_verified_object(&store, &expected, 128, ENC_ZSTD, &mut bomb_cur, false, false)
         .unwrap_err();
     assert!(
         bomb_err.to_string().contains("receiving CAS object"),
@@ -638,17 +635,35 @@ fn corrupt_stream_rejected_and_existing_readonly_object_never_overwritten() {
     .unwrap();
     let mut good_cur = good_wire.as_slice();
     let _ = proto::read_frame(&mut good_cur, 1024).unwrap().unwrap();
-    assert!(store
-        .write_verified_object(&expected, good.len() as u64, ENC_RAW, &mut good_cur, false, false)
-        .unwrap());
+    assert!(
+        composefs_sync::write_verified_object(
+            &store,
+            &expected,
+            good.len() as u64,
+            ENC_RAW,
+            &mut good_cur,
+            false,
+            false
+        )
+        .unwrap()
+    );
     let meta1 = fs::metadata(&obj_path).unwrap();
     assert_eq!(meta1.permissions().mode() & 0o777, 0o444);
 
     let mut dup_cur = good_wire.as_slice();
     let _ = proto::read_frame(&mut dup_cur, 1024).unwrap().unwrap();
-    assert!(!store
-        .write_verified_object(&expected, good.len() as u64, ENC_RAW, &mut dup_cur, false, false)
-        .unwrap());
+    assert!(
+        !composefs_sync::write_verified_object(
+            &store,
+            &expected,
+            good.len() as u64,
+            ENC_RAW,
+            &mut dup_cur,
+            false,
+            false
+        )
+        .unwrap()
+    );
     assert_eq!(fs::metadata(&obj_path).unwrap().ino(), meta1.ino());
 }
 
@@ -789,9 +804,16 @@ fn insecure_mode_skips_verity_and_conflicts_with_require_verity() {
     let mut bad_cur = bad_wire.as_slice();
     let _ = proto::read_frame(&mut bad_cur, 1024).unwrap().unwrap();
     let pull_store = CasStore::open_existing(&pull_cas).unwrap();
-    let corrupt_err = pull_store
-        .write_verified_object(&digests[0], bad.len() as u64, ENC_RAW, &mut bad_cur, false, true)
-        .unwrap_err();
+    let corrupt_err = composefs_sync::write_verified_object(
+        &pull_store,
+        &digests[0],
+        bad.len() as u64,
+        ENC_RAW,
+        &mut bad_cur,
+        false,
+        true,
+    )
+    .unwrap_err();
     assert!(
         corrupt_err.to_string().contains("digest mismatch"),
         "unexpected corrupt err: {corrupt_err:#}"
@@ -1195,4 +1217,32 @@ fn config_defaults_and_multi_builder_digest_match() {
     assert!(!worker_mismatch.join("images/refs/app.cfs").exists());
     let _ = wait_with_timeout(s1b, Duration::from_secs(5));
     let _ = wait_with_timeout(s2b, Duration::from_secs(5));
+}
+
+#[cfg(not(feature = "oci"))]
+#[test]
+fn oci_pull_requires_oci_feature_when_disabled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let err = composefs_sync::pull(
+        &RemoteTarget::Oci {
+            base: "http://127.0.0.1:5000/cfs".into(),
+        },
+        &composefs_sync::PullOptions {
+            cas: tmp.path().join("cas"),
+            image: "app".into(),
+            dest_image: None,
+            native_dir: None,
+            require_verity: false,
+            verify_existing: false,
+            insecure: true,
+            verify: composefs_sync::verify::VerifyConfig::default(),
+            compress: false,
+        },
+    )
+    .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("cfs-oci pull"),
+        "expected hint to use `cfs-oci pull`, got: {msg}"
+    );
 }

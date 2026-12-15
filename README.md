@@ -1,6 +1,6 @@
-# nix-composefs (`nix-cfs` / `cfs-sync`)
+# nix-composefs (`nix-cfs` / `cfs-sync` / `cfs-oci`)
 
-Build, sign, sync, and verify composefs V1 EROFS metadata images and CAS digest
+Build, sign, sync, verify, mount, and serve composefs V1 EROFS metadata images and CAS digest
 stores rooted at `/nix/var/cfs` for Nix closures and directory trees. See
 [docs/flow.md](docs/flow.md) for the minimal standard flow and
 [docs/advanced.md](docs/advanced.md) for `bwrap`, OCI remotes, systemd/mesh-init
@@ -15,9 +15,12 @@ is `/nix/var/cfs`, default image suffix is `.cfs` (`.composefs` remains
 supported on read), and `meta.json` is **strictly optional** (`fsverity-sha256-12`
 with 4 KiB blocks and EROFS V1 64-byte inline threshold are used automatically).
 
-`cfs-sync` (`crates/composefs-sync`) is a standalone, OpenSSL-free binary for
-SSH/`unix://`/`tcp://`/OCI CAS sync as well as pure-Rust image signing (`cfs-sync sign`),
-verification (`cfs-sync verify`), and direct read-only mounting (`cfs-sync mount` / `umount`).
+The shared CAS core lives in `crates/cfs-cas`; `cfs-sync`
+(`crates/composefs-sync`) is a standalone OpenSSL-free binary for SSH/`unix://`/`tcp://`
+CAS sync, pure-Rust image signing (`cfs-sync sign`), verification (`cfs-sync verify`),
+and direct read-only mounting (`cfs-sync mount` / `umount`), with optional `--features oci`
+pulling via `crates/cfs-oci-pull`. `cfs-oci` (`crates/cfs-oci`)
+handles read-only OCI Distribution serving (`serve`, `prune-cache`) and OCI pulls (`pull`).
 
 ## Trust model
 
@@ -106,18 +109,20 @@ and carrying no per-file `fs-verity` digests for CAS hardlinking. The composefs
 EROFS image already carries full POSIX metadata, inline data (`<= 64` bytes),
 and exact `objects/xx/<62-hex>` digests for arbitrary directories.
 
-## Serve composefs via OCI
+## Serve & Pull via OCI (`cfs-oci`)
 
 ```sh
 nix-cfs import --image firmware.erofs /path/to/firmware
-nix-cfs serve
+cfs-oci serve
+cfs-oci pull http://127.0.0.1:5000/cfs/firmware
 ```
 
-Serves HTTP GET/HEAD at `/v2/composefs/<ref>` and `/v2/cfs/<ref>` on
-`127.0.0.1:5000` by default (`prune-oci-cache --keep-releases N` prunes stale
-tag history). `cfs-sync pull` also supports OCI remotes (`http://`, `https://`,
-`oci://`, `ocidir://`) natively; see [docs/advanced.md](docs/advanced.md) for
-tag semantics (`latest`, `sharded`, `single`, `from-...`, `since-...`).
+`cfs-oci serve` exposes HTTP GET/HEAD at `/v2/composefs/<ref>` and `/v2/cfs/<ref>` on
+`127.0.0.1:5000` by default (`cfs-oci prune-cache --keep-releases N` prunes stale
+tag history). `cfs-oci pull` supports OCI remotes (`http://`, `https://`,
+`oci://`, `ocidir://`) natively (and `composefs-sync` can optionally include it
+with `--features oci`); see [docs/advanced.md](docs/advanced.md) for tag semantics
+(`latest`, `sharded`, `single`, `from-...`, `since-...`).
 
 ## Sync, Sign, Verify & Mount (`cfs-sync`)
 
@@ -215,7 +220,7 @@ ncp-build
 ncp-test
 ```
 
-The bundle includes `nix-cfs` and `cfs-sync` (with legacy `nix-composefs` /
+The bundle includes `nix-cfs`, `cfs-sync`, and `cfs-oci` (with legacy `nix-composefs` /
 `composefs-sync` symlinks) plus standard composefs, EROFS, and fs-verity runtime tools.
 
 ## Deliberate boundaries

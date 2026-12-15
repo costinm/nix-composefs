@@ -622,7 +622,7 @@ pub fn prepare_native_objects(
 /// Stream a verified object payload directly into a temporary file in its target native
 /// directory, set read-only permissions, enable kernel `fs-verity` (unless `insecure`),
 /// and atomically publish via `renameat`.
-pub(crate) fn write_verified_native_object_with(
+pub fn write_verified_native_object_with(
     native_root_fd: &OwnedFd,
     target: &NativeDigestTarget,
     expected: &[u8; 32],

@@ -8,7 +8,7 @@ use anyhow::{ensure, Context, Result};
 use super::layers::{read_cache_json, Descriptor, PublishedManifest, Release};
 use super::{digest_hex, lock_cache, optional, valid_digest_hex, write_atomic};
 
-pub(crate) fn run(cache: &Path, keep: usize) -> Result<usize> {
+pub fn run(cache: &Path, keep: usize) -> Result<usize> {
     let _lock = lock_cache(cache)?;
     ensure!(
         cache.join("configs").is_dir() && cache.join("recipes").is_dir(),

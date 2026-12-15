@@ -1,26 +1,22 @@
 //! Build, inspect, and check out composefs V1 EROFS images for Nix closures
 //! and directory trees (`nix-cfs`).
 
-use std::net::SocketAddr;
-use std::num::NonZeroUsize;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use anyhow::{bail, Context, Result};
 use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand};
 
-use composefs_sync::config::{
+use cfs_cas::config::{
     ensure_default_config, env_bool, normalize_ref_name, resolve_cas_dir, CfsConfig,
     InitConfigOverrides,
 };
-use composefs_sync::sign::{ensure_builder_keypair, sign_ref_in_cas, SignOptions};
-use composefs_sync::store::CasStore;
+use cfs_cas::sign::{ensure_builder_keypair, sign_ref_in_cas, SignOptions};
+use cfs_cas::store::CasStore;
 use nix_composefs::build::{build, build_source_dir, BuildMode, BuildOptions};
 use nix_composefs::checkout::{checkout, CheckoutOptions};
 use nix_composefs::gc::{gc, GcOptions};
 use nix_composefs::store::{read_completion, read_completion_reader, StorePath};
-
-mod oci;
 
 #[derive(Parser)]
 #[command(name = "nix-cfs", version, about)]
@@ -102,10 +98,6 @@ enum Commands {
     Checkout(CheckoutArgs),
     /// Garbage-collect unreferenced objects while keeping anchored images and hardlinked checkouts.
     Gc(GcArgs),
-    /// Serve composefs images and backing objects via a read-only OCI registry.
-    Serve(ServeArgs),
-    /// Prune retained OCI metadata while the registry is stopped.
-    PruneOciCache(PruneOciCacheArgs),
 }
 
 #[derive(Args)]
@@ -277,34 +269,6 @@ struct GcArgs {
     delete: bool,
 }
 
-#[derive(Args)]
-struct ServeArgs {
-    /// Explicit TCP listen address; when omitted, claims `mesh-init`/`systemd` socket activation
-    /// (`LISTEN_FD`/`LISTEN_FDS`), falling back to `127.0.0.1:5000`.
-    #[arg(long)]
-    listen: Option<SocketAddr>,
-
-    /// Exit cleanly after this many idle seconds with zero active requests (`0` = never exit;
-    /// defaults to `30` when socket-activated, `0` otherwise).
-    #[arg(long)]
-    idle_timeout: Option<u64>,
-
-    /// Directory for retained OCI layers and tag history (default: <cas>/cache/oci).
-    #[arg(long)]
-    cache_dir: Option<PathBuf>,
-}
-
-#[derive(Args)]
-struct PruneOciCacheArgs {
-    /// Retain this many recent publications per ref, plus this many latest releases.
-    #[arg(long)]
-    keep_releases: NonZeroUsize,
-
-    /// Cache directory used by the registry (default: <cas>/cache/oci).
-    #[arg(long)]
-    cache_dir: Option<PathBuf>,
-}
-
 fn main() -> ExitCode {
     if let Err(e) = run() {
         eprintln!("nix-cfs: {e:#}");
@@ -411,18 +375,6 @@ fn run() -> Result<()> {
             ensure_no_top_level_flags(has_top_level, "gc")?;
             run_gc(cas, args.dry_run)
         }
-        Some(Commands::Serve(args)) => {
-            ensure_no_top_level_flags(has_top_level, "serve")?;
-            let cache = args.cache_dir.unwrap_or_else(|| cas.join("cache/oci"));
-            oci::serve(cas, cache, args.listen, args.idle_timeout)
-        }
-        Some(Commands::PruneOciCache(args)) => {
-            ensure_no_top_level_flags(has_top_level, "prune-oci-cache")?;
-            let cache = args.cache_dir.unwrap_or_else(|| cas.join("cache/oci"));
-            let removed = oci::prune::run(&cache, args.keep_releases.get())?;
-            println!("OCI cache: pruned {removed} publication records");
-            Ok(())
-        }
         None => {
             if cli.gc {
                 return run_gc(cas, cli.dry_run);
@@ -454,7 +406,7 @@ fn run() -> Result<()> {
             Cli::command()
                 .error(
                     clap::error::ErrorKind::MissingRequiredArgument,
-                    "either `--image <IMAGE>` or a subcommand (`init`, `build`, `import`, `checkout`, `gc`, `serve`, `prune-oci-cache`) is required",
+                    "either `--image <IMAGE>` or a subcommand (`init`, `build`, `import`, `checkout`, `gc`) is required",
                 )
                 .exit();
         }

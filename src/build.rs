@@ -46,7 +46,7 @@ use rustix::io::Errno;
 use rustix::process::geteuid;
 use tokio::sync::Semaphore;
 
-use composefs_sync::index::{IndexedSource, ObjectIndex, SourceRecord, SourcesIndex};
+use cfs_cas::index::{IndexedSource, ObjectIndex, SourceRecord, SourcesIndex};
 
 use crate::inplace::{scan_completion_in_place, scan_source_dir_in_place, InPlaceStats};
 use crate::store::StorePath;

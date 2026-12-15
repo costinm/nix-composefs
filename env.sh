@@ -73,6 +73,10 @@ cfs-sync-bin() {
     "${NCP_TARGET}/cargo/${NCP_MUSL_TARGET}/release/cfs-sync" "$@"
 }
 
+cfs-oci-bin() {
+    "${NCP_TARGET}/cargo/${NCP_MUSL_TARGET}/release/cfs-oci" "$@"
+}
+
 ncp-run() {
     ncp "$@"
 }

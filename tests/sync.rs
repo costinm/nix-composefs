@@ -1,13 +1,11 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::net::TcpListener;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use base64::Engine;
 use composefs::erofs::reader::collect_objects as upstream_collect_objects;
@@ -286,7 +284,7 @@ fn real_v1_erofs_pull_push_verify_and_checkout_roundtrip() {
 }
 
 #[test]
-fn end_to_end_builder_signer_worker_and_oci_pull() {
+fn end_to_end_builder_signer_worker() {
     let nix_cfs = env!("CARGO_BIN_EXE_nix-cfs");
 
     let tmp = tempfile::tempdir().unwrap();
@@ -294,7 +292,6 @@ fn end_to_end_builder_signer_worker_and_oci_pull() {
     let builder_cas = root.join("builder-cas");
     let signer_cas = root.join("signer-cas");
     let worker_cas = root.join("worker-cas");
-    let oci_worker_cas = root.join("oci-worker-cas");
 
     // 1. Builder init (auto-creates config + keys/builder.key + builder.pub).
     let init_out = Command::new(nix_cfs)
@@ -614,65 +611,11 @@ fn end_to_end_builder_signer_worker_and_oci_pull() {
     s_srv.join().unwrap();
     assert!(worker_cas.join("images/refs/app.cfs").exists());
 
-    // 3b. Worker pulls the EXACT same signed image from live `nix-cfs serve` HTTP OCI registry!
-    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-    let oci_addr = probe.local_addr().unwrap();
-    drop(probe);
-    let mut oci_srv = Command::new(nix_cfs)
-        .args(["--cas"])
-        .arg(&signer_cas)
-        .args(["serve", "--listen", &oci_addr.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    for _ in 0..100 {
-        if std::net::TcpStream::connect(oci_addr).is_ok() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-
-    fs::create_dir_all(&oci_worker_cas).unwrap();
-    fs::write(
-        oci_worker_cas.join("config"),
-        format!(
-            "remote = http://{oci_addr}/cfs\nverify_db = true\nefi_path = {}\n",
-            efi_dir.display()
-        ),
-    )
-    .unwrap();
-    let ow_cfg = CfsConfig::load_for_cas(&oci_worker_cas).unwrap();
-    let ow_target =
-        RemoteTarget::parse(ow_cfg.remote.as_deref(), None, None, None, vec![]).unwrap();
-    let oci_pull_res = pull(
-        &ow_target,
-        &PullOptions {
-            cas: oci_worker_cas.clone(),
-            image: "app".into(),
-            dest_image: None,
-            native_dir: None,
-            require_verity: false,
-            verify_existing: false,
-            insecure: false,
-            verify: VerifyConfig {
-                verify_db: ow_cfg.verify_db.unwrap_or(false),
-                efi_path: ow_cfg.efi_path.clone(),
-                ..Default::default()
-            },
-            compress: true,
-        },
-    );
-    let _ = oci_srv.kill();
-    let _ = oci_srv.wait();
-    oci_pull_res.expect("worker pull from live nix-cfs OCI registry");
-    assert!(oci_worker_cas.join("images/refs/app.cfs").exists());
-
     // 4. Positional checkout `nix-cfs checkout app <DEST>` restores exact files.
     let checkout_out_dir = root.join("checked-out");
     let ck = Command::new(nix_cfs)
         .args(["checkout", "--cas"])
-        .arg(&oci_worker_cas)
+        .arg(&worker_cas)
         .arg("app")
         .arg(&checkout_out_dir)
         .output()
@@ -684,116 +627,6 @@ fn end_to_end_builder_signer_worker_and_oci_pull() {
     );
     assert_eq!(fs::read(checkout_out_dir.join("bin/hello")).unwrap(), payload_bin);
     assert_eq!(fs::read(checkout_out_dir.join("VERSION")).unwrap(), b"1.0\n");
-}
-
-#[test]
-fn nix_cfs_serve_socket_activation_and_idle_exit() {
-    let nix_cfs = env!("CARGO_BIN_EXE_nix-cfs");
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    let src_cas = root.join("src-cas");
-    let dst_cas = root.join("dst-cas");
-    let checkout_dir = root.join("out");
-
-    let tree = root.join("app-tree");
-    fs::create_dir_all(&tree).unwrap();
-    let payload = b"socket-activated-oci-payload\n".repeat(150);
-    fs::write(tree.join("data.bin"), &payload).unwrap();
-
-    let build_out = Command::new(nix_cfs)
-        .args(["build", "--cas"])
-        .arg(&src_cas)
-        .args(["--image", "app"])
-        .arg(&tree)
-        .output()
-        .unwrap();
-    assert!(
-        build_out.status.success(),
-        "nix-cfs build failed: {}",
-        String::from_utf8_lossy(&build_out.stderr)
-    );
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let listener_fd = prepare_listener_fd(OwnedFd::from(listener)).unwrap();
-    let raw = listener_fd.as_raw_fd();
-
-    let mut cmd = Command::new(nix_cfs);
-    cmd.args(["--cas"])
-        .arg(&src_cas)
-        .args(["serve", "--idle-timeout", "1"])
-        .env("LISTEN_FDS", "1")
-        .env_remove("LISTEN_FD")
-        .env_remove("LISTEN_PID")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    // SAFETY: runs post-fork / pre-exec with async-signal-safe fcntl/dup2 calls only.
-    unsafe {
-        cmd.pre_exec(move || {
-            let src = BorrowedFd::borrow_raw(raw);
-            if raw == 3 {
-                rustix::io::fcntl_setfd(src, rustix::io::FdFlags::empty())
-                    .map_err(std::io::Error::from)?;
-            } else {
-                let mut dst = OwnedFd::from_raw_fd(3);
-                let res = rustix::io::dup2(src, &mut dst);
-                std::mem::forget(dst);
-                res.map_err(std::io::Error::from)?;
-            }
-            Ok(())
-        });
-    }
-    let mut srv = cmd.spawn().unwrap();
-    drop(listener_fd);
-
-    pull(
-        &RemoteTarget::Oci {
-            base: format!("http://{addr}/cfs"),
-        },
-        &PullOptions {
-            cas: dst_cas.clone(),
-            image: "app".into(),
-            dest_image: None,
-            native_dir: None,
-            require_verity: false,
-            verify_existing: false,
-            insecure: false,
-            verify: VerifyConfig {
-                pub_keys_b64: vec![src_cas.join("builder.pub").display().to_string()],
-                ..Default::default()
-            },
-            compress: true,
-        },
-    )
-    .unwrap();
-
-    checkout(&CheckoutOptions {
-        cas: dst_cas,
-        image: "app".into(),
-        dest: checkout_dir.clone(),
-        subpath: None,
-        require_verity: false,
-        register_nix_db: false,
-        print_nix_db: false,
-        nix_store_prefix: "/nix/store".into(),
-    })
-    .unwrap();
-    assert_eq!(fs::read(checkout_dir.join("data.bin")).unwrap(), payload);
-
-    // Server should exit cleanly on its own after the 1s idle timeout.
-    let deadline = Instant::now() + Duration::from_secs(6);
-    let status = loop {
-        if let Some(st) = srv.try_wait().unwrap() {
-            break st;
-        }
-        if Instant::now() >= deadline {
-            let _ = srv.kill();
-            panic!("nix-cfs serve did not idle-exit within timeout");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    assert!(status.success(), "nix-cfs serve exited with {status}");
 }
 
 #[test]
@@ -1272,110 +1105,4 @@ fn native_pull_rejects_standard_cas_redirect_image() {
     srv.join().unwrap();
     let msg = format!("{err:#}");
     assert!(msg.contains("--native"), "expected '--native' hint, got: {msg}");
-}
-
-#[test]
-fn oci_serve_and_native_pull_virtual_objects() {
-    let nix_cfs = env!("CARGO_BIN_EXE_nix-cfs");
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    let src_dir = root.join("src");
-    let builder_cas = root.join("builder-cas");
-    let worker_cas = root.join("worker-cas");
-    let worker_data = root.join("opt/oci-pkg");
-
-    let tool_bytes = b"#!/bin/sh\necho oci-native-tool\n".repeat(60);
-    let cfg_bytes = b"oci_native_config=1\n".repeat(80);
-    fs::create_dir_all(src_dir.join("bin")).unwrap();
-    fs::create_dir_all(src_dir.join("etc")).unwrap();
-    fs::write(src_dir.join("bin/tool"), &tool_bytes).unwrap();
-    fs::set_permissions(src_dir.join("bin/tool"), fs::Permissions::from_mode(0o755)).unwrap();
-    fs::write(src_dir.join("etc/cfg"), &cfg_bytes).unwrap();
-
-    build_source_dir(
-        &src_dir,
-        &BuildOptions {
-            store: "/nix/store".into(),
-            cas: builder_cas.clone(),
-            image: "oci-pkg.cfs".into(),
-            threads: 1,
-            mode: BuildMode::Direct,
-            native_redirects: true,
-        },
-    )
-    .unwrap();
-    assert_eq!(count_files_under(&builder_cas.join("objects")), 0);
-
-    let cfg_b = CfsConfig::load_for_cas(&builder_cas).unwrap();
-    let (priv_key, pub_b64) = ensure_builder_keypair(&builder_cas, &cfg_b).unwrap();
-    sign_ref_in_cas(
-        &builder_cas,
-        "oci-pkg.cfs",
-        &SignOptions {
-            ed25519_key: Some(priv_key),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-
-    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-    let oci_addr = probe.local_addr().unwrap();
-    drop(probe);
-    let mut oci_srv = Command::new(nix_cfs)
-        .args(["--cas"])
-        .arg(&builder_cas)
-        .args(["serve", "--listen", &oci_addr.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    for _ in 0..100 {
-        if std::net::TcpStream::connect(oci_addr).is_ok() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-
-    let res = pull(
-        &RemoteTarget::Oci {
-            base: format!("http://{oci_addr}/cfs"),
-        },
-        &PullOptions {
-            cas: worker_cas.clone(),
-            image: "oci-pkg".into(),
-            dest_image: None,
-            native_dir: Some(worker_data.clone()),
-            require_verity: false,
-            verify_existing: false,
-            insecure: false,
-            verify: VerifyConfig {
-                pub_key_b64: Some(pub_b64),
-                ..Default::default()
-            },
-            compress: true,
-        },
-    );
-    let _ = oci_srv.kill();
-    let _ = oci_srv.wait();
-    let report = res.expect("OCI pull --native from virtual CAS should succeed");
-
-    assert_eq!(report.objects_transferred, 2);
-    assert_eq!(count_files_under(&builder_cas.join("objects")), 0);
-    assert_eq!(count_files_under(&worker_cas.join("objects")), 0);
-    assert_eq!(
-        fs::read_to_string(worker_cas.join("images/refs/oci-pkg.cfs.basedir"))
-            .unwrap()
-            .trim(),
-        worker_data.canonicalize().unwrap().display().to_string()
-    );
-    assert_eq!(fs::read(worker_data.join("bin/tool")).unwrap(), tool_bytes);
-    assert_eq!(fs::read(worker_data.join("etc/cfg")).unwrap(), cfg_bytes);
-    assert_eq!(
-        fs::metadata(worker_data.join("bin/tool")).unwrap().permissions().mode() & 0o777,
-        0o555
-    );
-    assert_eq!(
-        fs::metadata(worker_data.join("etc/cfg")).unwrap().permissions().mode() & 0o777,
-        0o444
-    );
 }

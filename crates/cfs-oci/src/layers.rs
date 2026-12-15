@@ -6,13 +6,11 @@ use std::io::{self, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
-use composefs::erofs::reader::collect_objects;
-use composefs::fsverity::{
-    compute_verity, measure_verity_with_fallback, FsVerityHashValue, Sha256HashValue,
+use cfs_cas::erofs::collect_objects;
+use cfs_cas::store::{is_valid_sidecar_suffix, CasStore};
+use cfs_cas::verity::{
+    compute_verity, digest_to_object_pathname, measure_verity_with_fallback, parse_object_pathname,
 };
-use composefs_sync::proto::is_valid_sidecar_suffix;
-use composefs_sync::store::CasStore;
-use composefs_sync::verity::parse_object_pathname;
 use rustix::fs::{flock, open, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
@@ -188,7 +186,7 @@ impl Registry {
         let mut image = Vec::new();
         file.read_to_end(&mut image)?;
         let source = Source {
-            digest: compute_verity::<Sha256HashValue>(&image).to_hex(),
+            digest: hex::encode(compute_verity(&image)),
             path: source.strip_prefix(&self.cas)?.to_owned(),
         };
         let sidecars = collect_ref_sidecars(&self.cas, name, &source.digest)?;
@@ -571,9 +569,9 @@ fn manifest_layers(publication: &Path, digest: &str) -> Result<Option<Vec<Descri
 }
 
 fn object_paths(image: &[u8]) -> Result<BTreeSet<String>> {
-    Ok(collect_objects::<Sha256HashValue>(image)?
+    Ok(collect_objects(image)?
         .into_iter()
-        .map(|id| format!("objects/{}", id.to_object_pathname()))
+        .map(|id| format!("objects/{}", digest_to_object_pathname(&id)))
         .collect())
 }
 
@@ -583,23 +581,25 @@ fn shard(path: &str) -> u8 {
 
 impl Source {
     fn available(&self, registry: &Registry) -> Result<bool> {
-        let id = Sha256HashValue::from_hex(&self.digest)?;
+        let mut id = [0u8; 32];
+        hex::decode_to_slice(&self.digest, &mut id)
+            .with_context(|| format!("invalid snapshot digest {:?}", self.digest))?;
         let path = registry.cas.join(&self.path);
         // Content-addressed image objects cannot be replaced by a new ref
         // target. A regular ref file, however, can be republished in place.
-        if self.path == Path::new("objects").join(id.to_object_pathname()) {
+        if self.path == Path::new("objects").join(digest_to_object_pathname(&id)) {
             return Ok(regular_size(&path)?.is_some());
         }
-        let Some(file) = open_regular_if_present(&path)? else {
+        let Some(mut file) = open_regular_if_present(&path)? else {
             return Ok(false);
         };
-        Ok(measure_verity_with_fallback::<Sha256HashValue>(file)? == id)
+        Ok(measure_verity_with_fallback(&mut file)? == id)
     }
 
     fn open(&self, registry: &Registry) -> Result<File> {
         let mut file = open_regular(&registry.cas.join(&self.path))?;
         ensure!(
-            measure_verity_with_fallback::<Sha256HashValue>(&mut file)?.to_hex() == self.digest,
+            hex::encode(measure_verity_with_fallback(&mut file)?) == self.digest,
             "composefs snapshot {} changed",
             self.digest
         );

@@ -18,15 +18,48 @@ use rustix::io::Errno;
 use tempfile::NamedTempFile;
 
 use super::index::{ObjectIndex, SourcesIndex};
-use super::proto::{
-    self, is_valid_sidecar_suffix, RefPayload, Sidecar, MAX_CONTROL_FRAME, MAX_SIDECARS,
-    MAX_SIDECAR_SIZE,
-};
 use super::verity::{
     compute_verity, digest_to_object_pathname, enable_verity_fd_with_retry,
     ensure_sha256_meta_json, measure_verity_fd, measure_verity_with_fallback, EnableError,
     FsVerityHasher, MeasureError,
 };
+
+pub const MAX_CONTROL_FRAME: usize = 64 * 1024 * 1024;
+pub const MAX_SIDECAR_SIZE: usize = 4 * 1024 * 1024;
+pub const MAX_SIDECARS: usize = 16;
+
+/// Detached signature or metadata sidecar attached to an EROFS image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sidecar {
+    pub suffix: String,
+    pub data: Vec<u8>,
+}
+
+/// Decoded EROFS image and sidecars carried in `RESP_REF_DATA` or `REQ_STAGE_REF`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefPayload {
+    pub erofs_digest: [u8; 32],
+    pub erofs: Vec<u8>,
+    pub sidecars: Vec<Sidecar>,
+}
+
+/// Validate a sidecar filename suffix against the protocol allowlist
+/// (`.sig`, `.db.sig`, `.basedir`, and `.<16-hex>.db.sig`).
+pub fn is_valid_sidecar_suffix(suffix: &str) -> bool {
+    if matches!(suffix, ".sig" | ".db.sig" | ".basedir") {
+        return true;
+    }
+    let Some(key_id) = suffix
+        .strip_prefix('.')
+        .and_then(|s| s.strip_suffix(".db.sig"))
+    else {
+        return false;
+    };
+    key_id.len() == 16
+        && key_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -395,28 +428,10 @@ impl CasStore {
         Ok(None)
     }
 
-    /// Stream an object from the wire into a temporary file, verify its
-    /// fs-verity digest before exposing it, enable kernel fs-verity (when
-    /// supported), and publish into `objects/xx/<62-hex>` without overwriting
-    /// existing objects (`linkat` / `EEXIST`).
-    ///
-    /// Returns `true` if newly written, `false` if an identical object already existed.
-    pub fn write_verified_object(
-        &self,
-        expected: &[u8; 32],
-        size: u64,
-        encoding: u8,
-        reader: &mut impl Read,
-        require_verity: bool,
-        insecure: bool,
-    ) -> Result<bool> {
-        self.write_verified_object_with(expected, require_verity, insecure, |writer| {
-            proto::recv_object_payload(reader, encoding, size, writer)
-        })
-    }
-
     /// Stream an uncompressed payload from `reader` (e.g. an OCI tar entry) into `<cas>/objects`,
     /// verifying its `fsverity-sha256-12` digest matches `expected`.
+    ///
+    /// Returns `true` if newly written, `false` if an identical object already existed.
     pub fn write_verified_object_from_reader(
         &self,
         expected: &[u8; 32],
@@ -430,7 +445,11 @@ impl CasStore {
         })
     }
 
-    fn write_verified_object_with(
+    /// Stage, hash, verify, enable fs-verity (unless `insecure`), and atomically
+    /// publish a CAS object populated by `fill`.
+    ///
+    /// Returns `true` if newly written, `false` if an identical object already existed.
+    pub fn write_verified_object_with(
         &self,
         expected: &[u8; 32],
         require_verity: bool,
@@ -948,9 +967,9 @@ fn collect_sidecars_in_dir(
     Ok(())
 }
 
-pub(crate) struct HashingWriter {
-    pub(crate) file: File,
-    pub(crate) hasher: FsVerityHasher,
+pub struct HashingWriter {
+    pub file: File,
+    pub hasher: FsVerityHasher,
 }
 
 impl Write for HashingWriter {

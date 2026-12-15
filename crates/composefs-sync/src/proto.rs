@@ -9,10 +9,11 @@ pub const MAGIC: &[u8; 8] = b"CFSSYNC1";
 pub const FLAG_ZSTD: u32 = 1 << 0;
 pub const FLAG_READ_ONLY: u32 = 1 << 1;
 
+pub use cfs_cas::store::{
+    is_valid_sidecar_suffix, RefPayload, Sidecar, MAX_CONTROL_FRAME, MAX_SIDECARS, MAX_SIDECAR_SIZE,
+};
+
 pub const IO_CHUNK_SIZE: usize = 64 * 1024;
-pub const MAX_CONTROL_FRAME: usize = 64 * 1024 * 1024;
-pub const MAX_SIDECAR_SIZE: usize = 4 * 1024 * 1024;
-pub const MAX_SIDECARS: usize = 16;
 pub const MAX_CHUNK_LEN: usize = 1024 * 1024;
 pub const MAX_BATCH_DIGESTS: usize = 16_384;
 pub const MAX_MISSING_DIGESTS: usize = 524_288;
@@ -54,39 +55,6 @@ pub const ENC_ZSTD: u8 = 1;
 pub struct Negotiated {
     pub zstd: bool,
     pub read_only: bool,
-}
-
-/// Detached signature or metadata sidecar attached to an EROFS image.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Sidecar {
-    pub suffix: String,
-    pub data: Vec<u8>,
-}
-
-/// Decoded EROFS image and sidecars carried in `RESP_REF_DATA` or `REQ_STAGE_REF`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RefPayload {
-    pub erofs_digest: [u8; 32],
-    pub erofs: Vec<u8>,
-    pub sidecars: Vec<Sidecar>,
-}
-
-/// Validate a sidecar filename suffix against the protocol allowlist
-/// (`.sig`, `.db.sig`, `.basedir`, and `.<16-hex>.db.sig`).
-pub fn is_valid_sidecar_suffix(suffix: &str) -> bool {
-    if matches!(suffix, ".sig" | ".db.sig" | ".basedir") {
-        return true;
-    }
-    let Some(key_id) = suffix
-        .strip_prefix('.')
-        .and_then(|s| s.strip_suffix(".db.sig"))
-    else {
-        return false;
-    };
-    key_id.len() == 16
-        && key_id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Perform client-side `CFSSYNC1` handshake.

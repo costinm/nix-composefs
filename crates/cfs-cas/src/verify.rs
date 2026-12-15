@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use x509_cert::der::oid::ObjectIdentifier;
 use x509_cert::der::{Decode, Encode};
 
-use crate::config::resolve_pub_key_b64;
+use crate::config::{env_bool, env_list, env_path, resolve_pub_key_b64, CfsConfig};
 use crate::sign::decode_pem_block;
 use crate::store::{validate_ref_name, RefBundle};
 
@@ -54,6 +54,101 @@ impl VerifyConfig {
             || self.initos_bin.is_some()
             || self.verify_cmd.is_some()
     }
+}
+
+/// CLI/caller verification inputs before merging env vars, `<cas>/config`, and UEFI `db` defaults.
+#[derive(Debug, Clone, Default)]
+pub struct VerifyInput {
+    pub pub_keys: Vec<String>,
+    pub verify_db: bool,
+    pub efi_path: Option<PathBuf>,
+    pub certs: Vec<PathBuf>,
+    pub verify_initos: bool,
+    pub initos_bin: Option<PathBuf>,
+    pub verify_cmd: Option<String>,
+}
+
+impl VerifyInput {
+    pub fn has_explicit_verifier(&self) -> bool {
+        !self.pub_keys.is_empty()
+            || self.verify_db
+            || !self.certs.is_empty()
+            || self.verify_initos
+            || self.initos_bin.is_some()
+            || self.verify_cmd.is_some()
+    }
+}
+
+/// Resolve effective verification policy from CLI options, `CFS_*`/`INITOS_*` env vars,
+/// `<cas>/config`, and default UEFI `db` detection.
+pub fn resolve_verify_config(
+    cas: &Path,
+    input: &VerifyInput,
+    cfg: &CfsConfig,
+    cli_unsigned: bool,
+    enforce_default_verify: bool,
+) -> Result<VerifyConfig> {
+    if cli_unsigned {
+        return Ok(VerifyConfig::default());
+    }
+    let env_unsigned = env_bool(&["CFS_UNSIGNED"])?.unwrap_or(false);
+    if !input.has_explicit_verifier() && (env_unsigned || cfg.unsigned.unwrap_or(false)) {
+        return Ok(VerifyConfig::default());
+    }
+
+    let initos_bin = input
+        .initos_bin
+        .clone()
+        .or_else(|| input.verify_initos.then(|| PathBuf::from("initos")));
+
+    let mut pub_keys = input.pub_keys.clone();
+    if pub_keys.is_empty() {
+        pub_keys.extend(env_list(&["CFS_PUB_KEY"], ','));
+    }
+    if pub_keys.is_empty() {
+        pub_keys.extend(cfg.pub_keys.iter().cloned());
+    }
+    if pub_keys.is_empty() && initos_bin.is_none() {
+        pub_keys.extend(env_list(&["INITOS_PUB_KEY"], ','));
+    }
+
+    let mut certs = input.certs.clone();
+    if certs.is_empty() {
+        certs.extend(cfg.certs.iter().cloned());
+    }
+
+    let efi_path = input
+        .efi_path
+        .clone()
+        .or_else(|| env_path(&["CFS_EFI_PATH", "INITOS_EFI_PATH"]))
+        .or_else(|| cfg.efi_path.clone());
+
+    let verify_cmd = input.verify_cmd.clone();
+    let verify_db = input.verify_db || cfg.verify_db.unwrap_or(false);
+
+    let mut vcfg = VerifyConfig {
+        pub_key_b64: None,
+        pub_keys_b64: pub_keys,
+        verify_db,
+        efi_path: efi_path.clone(),
+        certs,
+        initos_bin,
+        verify_cmd,
+    };
+
+    if enforce_default_verify && !vcfg.is_enabled() {
+        if default_efi_db_exists(efi_path.as_deref()) {
+            vcfg.verify_db = true;
+        } else {
+            let cfg_path = CfsConfig::path_for_cas(cas);
+            bail!(
+                "no signing key configured for verification (UEFI db absent at {:?}; configure `pub_key`/`cert`/`verify_db` in {:?}, pass `--pub-key`/`--cert`/`--verify-db`, or pass `--unsigned` for dev/unverified pull)",
+                efi_path.as_deref().unwrap_or_else(|| Path::new("/sys/firmware/efi/efivars")),
+                cfg_path
+            );
+        }
+    }
+    Ok(vcfg)
 }
 
 /// Return true if a UEFI `db` variable file exists under `efi_path` (or `/sys/firmware/efi/efivars`).

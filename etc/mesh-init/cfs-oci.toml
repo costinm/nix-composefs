@@ -1,5 +1,5 @@
 [Service]
-ExecStart = "nix-cfs serve"
+ExecStart = "cfs-oci serve"
 User = "cfs"
 Group = "cfs"
 Restart = "no"

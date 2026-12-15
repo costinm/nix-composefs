@@ -12,19 +12,18 @@ use std::time::Duration;
 use anyhow::{bail, ensure, Context, Result};
 use clap::{ArgAction, Args, Parser, Subcommand};
 
+use cfs_cas::config::{
+    ensure_default_config, env_bool, env_path, env_string, normalize_ref_name, resolve_cas_dir,
+    CfsConfig, InitConfigOverrides, DEFAULT_CAS_DIR,
+};
+use cfs_cas::mount::{mount_image, umount_image, validate_mount_name, MountOptions};
+use cfs_cas::sign::{sign_ref_in_cas, SignOptions};
+use cfs_cas::store::{is_valid_sidecar_suffix, CasStore, RefBundle, Sidecar, MAX_SIDECAR_SIZE};
+use cfs_cas::verify::{
+    default_efi_db_exists, resolve_verify_config, verify_bundle, VerifyConfig, VerifyInput,
+};
+use cfs_cas::verity::compute_verity;
 use composefs_sync::activate::{prepare_listener_fd, serve_listeners, take_activated_listeners};
-use composefs_sync::config::{
-    ensure_default_config, env_bool, env_list, env_path, env_string, normalize_ref_name, parse_bool,
-    resolve_cas_dir, CfsConfig, InitConfigOverrides, DEFAULT_CAS_DIR,
-};
-use composefs_sync::mount::{
-    mount_image, umount_image, validate_mount_name, MountOptions,
-};
-use composefs_sync::proto::{is_valid_sidecar_suffix, Sidecar, MAX_SIDECAR_SIZE};
-use composefs_sync::sign::{sign_ref_in_cas, SignOptions};
-use composefs_sync::store::{CasStore, RefBundle};
-use composefs_sync::verify::{default_efi_db_exists, verify_bundle, VerifyConfig};
-use composefs_sync::verity::compute_verity;
 use composefs_sync::{
     pull, pull_multi, push, serve_stdio, PullOptions, PushOptions, RemoteTarget, ServeOptions,
 };
@@ -364,70 +363,16 @@ fn build_verify_config(
     cli_unsigned: bool,
     enforce_default_verify: bool,
 ) -> Result<VerifyConfig> {
-    if cli_unsigned {
-        return Ok(VerifyConfig::default());
-    }
-    let env_unsigned = env_bool(&["CFS_UNSIGNED"])?.unwrap_or(false);
-    if !args.has_explicit_cli_verifier() && (env_unsigned || cfg.unsigned.unwrap_or(false)) {
-        return Ok(VerifyConfig::default());
-    }
-
-    let initos_bin = args
-        .initos_bin
-        .clone()
-        .or_else(|| args.verify_initos.then(|| PathBuf::from("initos")));
-
-    let mut pub_keys = args.pub_keys.clone();
-    if pub_keys.is_empty() {
-        pub_keys.extend(env_list(&["CFS_PUB_KEY"], ','));
-    }
-    if pub_keys.is_empty() {
-        pub_keys.extend(cfg.pub_keys.iter().cloned());
-    }
-    if pub_keys.is_empty() && initos_bin.is_none() {
-        pub_keys.extend(env_list(&["INITOS_PUB_KEY"], ','));
-    }
-
-    let mut certs = args.certs.clone();
-    if certs.is_empty() {
-        certs.extend(cfg.certs.iter().cloned());
-    }
-
-    let efi_path = args
-        .efi_path
-        .clone()
-        .or_else(|| env_path(&["CFS_EFI_PATH", "INITOS_EFI_PATH"]))
-        .or_else(|| cfg.efi_path.clone());
-
-    let verify_cmd = args.verify_cmd.clone();
-
-    let mut verify_db = args.verify_db || cfg.verify_db.unwrap_or(false);
-
-    let mut vcfg = VerifyConfig {
-        pub_key_b64: None,
-        pub_keys_b64: pub_keys,
-        verify_db,
-        efi_path: efi_path.clone(),
-        certs,
-        initos_bin,
-        verify_cmd,
+    let input = VerifyInput {
+        pub_keys: args.pub_keys.clone(),
+        verify_db: args.verify_db,
+        efi_path: args.efi_path.clone(),
+        certs: args.certs.clone(),
+        verify_initos: args.verify_initos,
+        initos_bin: args.initos_bin.clone(),
+        verify_cmd: args.verify_cmd.clone(),
     };
-
-    if enforce_default_verify && !vcfg.is_enabled() {
-        if default_efi_db_exists(efi_path.as_deref()) {
-            verify_db = true;
-            vcfg.verify_db = true;
-        } else {
-            let cfg_path = CfsConfig::path_for_cas(cas);
-            bail!(
-                "no signing key configured for verification (UEFI db absent at {:?}; configure `pub_key`/`cert`/`verify_db` in {:?}, pass `--pub-key`/`--cert`/`--verify-db`, or pass `--unsigned` for dev/unverified pull)",
-                efi_path.as_deref().unwrap_or_else(|| Path::new("/sys/firmware/efi/efivars")),
-                cfg_path
-            );
-        }
-    }
-    let _ = verify_db;
-    Ok(vcfg)
+    resolve_verify_config(cas, &input, cfg, cli_unsigned, enforce_default_verify)
 }
 
 fn merged_ssh_opts(cli_opts: &[String], cfg: &CfsConfig) -> Vec<String> {
@@ -928,6 +873,3 @@ fn read_file_bundle(image_path: &Path) -> Result<RefBundle> {
         sidecars,
     })
 }
-
-// Keep `parse_bool` imported even if helper usage changes.
-const _: fn(&str) -> Result<bool> = parse_bool;

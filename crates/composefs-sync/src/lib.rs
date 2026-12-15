@@ -4,17 +4,13 @@
 //! socket activation without retaining long-lived memory or OpenSSL dependencies.
 
 pub mod activate;
-pub mod config;
-pub mod erofs;
-pub mod index;
-pub mod mount;
-pub mod native;
-pub mod oci_pull;
 pub mod proto;
-pub mod sign;
-pub mod store;
-pub mod verify;
-pub mod verity;
+
+pub use cfs_cas::{
+    config, erofs, index, mount, native, sign, store, verify, verity, PullOptions, SyncReport,
+};
+#[cfg(feature = "oci")]
+pub use cfs_oci_pull as oci_pull;
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
@@ -50,20 +46,6 @@ pub struct ServeOptions {
     pub max_connections: usize,
 }
 
-/// Client configuration for `composefs-sync pull`.
-#[derive(Debug, Clone)]
-pub struct PullOptions {
-    pub cas: PathBuf,
-    pub image: String,
-    pub dest_image: Option<String>,
-    pub native_dir: Option<PathBuf>,
-    pub require_verity: bool,
-    pub verify_existing: bool,
-    pub insecure: bool,
-    pub verify: VerifyConfig,
-    pub compress: bool,
-}
-
 /// Client configuration for `composefs-sync push`.
 #[derive(Debug, Clone)]
 pub struct PushOptions {
@@ -74,15 +56,20 @@ pub struct PushOptions {
     pub compress: bool,
 }
 
-/// Transfer summary returned by `pull` and `push`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SyncReport {
-    pub ref_name: String,
-    pub erofs_digest: String,
-    pub objects_required: usize,
-    pub objects_transferred: usize,
-    pub bytes_transferred: u64,
-    pub sidecars_transferred: usize,
+/// Stream one `CFSSYNC1` object payload into `store`, verify its `fsverity-sha256-12`
+/// digest, enable kernel `fs-verity` (when supported), and publish into `objects/xx/<62-hex>`.
+pub fn write_verified_object(
+    store: &CasStore,
+    expected: &[u8; 32],
+    size: u64,
+    encoding: u8,
+    reader: &mut impl Read,
+    require_verity: bool,
+    insecure: bool,
+) -> Result<bool> {
+    store.write_verified_object_with(expected, require_verity, insecure, |writer| {
+        proto::recv_object_payload(reader, encoding, size, writer)
+    })
 }
 
 /// Transport target for `pull` and `push`.
@@ -363,7 +350,10 @@ fn recv_ref_bundle(mut r: impl Read, mut w: impl Write, image: &str) -> Result<R
 /// Fetch ONLY the EROFS image + sidecars from `target` without pulling objects or mutating CAS.
 pub fn fetch_ref_bundle(target: &RemoteTarget, image: &str, compress: bool) -> Result<RefBundle> {
     if let RemoteTarget::Oci { base } = target {
-        return oci_pull::fetch_oci_bundle(base, image);
+        #[cfg(feature = "oci")]
+        return cfs_oci_pull::fetch_oci_bundle(base, image);
+        #[cfg(not(feature = "oci"))]
+        bail!("OCI remote {base:?} is not enabled in this `cfs-sync` build; use `cfs-oci pull` or rebuild `composefs-sync` with `--features oci`");
     }
     validate_ref_name(image)?;
     connect_and_run(target, false, false, |mut r, mut w| {
@@ -415,7 +405,10 @@ fn pull_with_expected(
     expected_digest: Option<[u8; 32]>,
 ) -> Result<SyncReport> {
     if let RemoteTarget::Oci { base } = target {
-        return oci_pull::pull_oci_with_expected(base, opts, expected_digest);
+        #[cfg(feature = "oci")]
+        return cfs_oci_pull::pull_oci_with_expected(base, opts, expected_digest);
+        #[cfg(not(feature = "oci"))]
+        bail!("OCI remote {base:?} is not enabled in this `cfs-sync` build; use `cfs-oci pull` or rebuild `composefs-sync` with `--features oci`");
     }
     ensure!(
         !(opts.insecure && opts.require_verity),
@@ -513,16 +506,16 @@ fn pull_with_expected(
                     &mut w,
                     &missing,
                     |digest, size, encoding, reader| {
-                        store
-                            .write_verified_object(
-                                digest,
-                                size,
-                                encoding,
-                                reader,
-                                opts.require_verity,
-                                opts.insecure,
-                            )
-                            .map(|_| ())
+                        write_verified_object(
+                            &store,
+                            digest,
+                            size,
+                            encoding,
+                            reader,
+                            opts.require_verity,
+                            opts.insecure,
+                        )
+                        .map(|_| ())
                     },
                 )?;
                 store.commit_ref_and_sidecars(
@@ -618,7 +611,7 @@ fn fetch_missing_object_batches<R: Read, W: Write>(
 /// Push a local composefs image ref, its sidecars, and missing CAS objects to `target`.
 pub fn push(target: &RemoteTarget, opts: &PushOptions) -> Result<SyncReport> {
     if let RemoteTarget::Oci { base } = target {
-        bail!("pushing directly to OCI base {base:?} is not supported; use `nix-cfs serve` or `regctl`/`skopeo`");
+        bail!("pushing directly to OCI base {base:?} is not supported; use `cfs-oci serve` or `regctl`/`skopeo`");
     }
     validate_ref_name(&opts.image)?;
     let dest_ref = opts.dest_image.as_deref().unwrap_or(&opts.image);
@@ -912,7 +905,8 @@ pub fn serve_stream(
                                 proto::write_error(&mut w, ERR_INVALID, &msg)?;
                                 bail!(msg);
                             }
-                            if let Err(e) = store.write_verified_object(
+                            if let Err(e) = write_verified_object(
+                                &store,
                                 &digest,
                                 size,
                                 encoding,

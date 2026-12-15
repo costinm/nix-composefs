@@ -1,7 +1,7 @@
 //! Read-only OCI Distribution API for composefs refs.
 
 mod layers;
-pub(super) mod prune;
+pub mod prune;
 mod stream;
 #[cfg(test)]
 mod tests;
@@ -21,9 +21,8 @@ use axum::extract::{Request, State};
 use axum::http::{header, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use composefs::fsverity::Algorithm;
-use composefs::repository::read_repo_algorithm;
-use composefs_sync::activate::{listener_is_unix, take_activated_listeners};
+use cfs_cas::activate::{listener_is_unix, take_activated_listeners};
+use cfs_cas::store::CasStore;
 use rustix::fs::{flock, FlockOperation};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -37,7 +36,7 @@ const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const BLOB: &str = "application/octet-stream";
 const DIGEST_HEADER: &str = "docker-content-digest";
 
-pub(super) struct IdleTracker {
+pub(crate) struct IdleTracker {
     active: AtomicUsize,
     last_idle: StdMutex<Instant>,
 }
@@ -51,7 +50,7 @@ impl Default for IdleTracker {
     }
 }
 
-pub(super) struct RequestGuard {
+pub(crate) struct RequestGuard {
     registry: Arc<Registry>,
 }
 
@@ -74,7 +73,7 @@ struct Registry {
 }
 
 impl Registry {
-    pub(super) fn begin_request(self: &Arc<Self>) -> RequestGuard {
+    pub(crate) fn begin_request(self: &Arc<Self>) -> RequestGuard {
         self.idle.active.fetch_add(1, Ordering::AcqRel);
         RequestGuard {
             registry: Arc::clone(self),
@@ -136,16 +135,7 @@ pub fn serve(
     listen: Option<SocketAddr>,
     idle_timeout: Option<u64>,
 ) -> Result<()> {
-    let cas = cas
-        .canonicalize()
-        .context("resolving composefs repository")?;
-    let repo = File::open(&cas)?;
-    if let Some(algorithm) = read_repo_algorithm(&repo)? {
-        ensure!(
-            algorithm == Algorithm::SHA256,
-            "unsupported repository algorithm {algorithm}"
-        );
-    }
+    let cas = CasStore::open_existing(&cas)?.root().to_path_buf();
 
     ensure!(
         !cache.join("blobs").try_exists()?,
