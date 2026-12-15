@@ -5,11 +5,13 @@ use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
 
+use std::time::Duration;
+
 use super::layers::{read_cache_json, Descriptor, PublishedManifest, Release};
-use super::{digest_hex, lock_cache, optional, valid_digest_hex, write_atomic};
+use super::{acquire_flock_with_timeout, digest_hex, optional, valid_digest_hex, write_atomic};
 
 pub fn run(cache: &Path, keep: usize) -> Result<usize> {
-    let _lock = lock_cache(cache)?;
+    let _lock = acquire_flock_with_timeout(cache, true, Duration::from_secs(30), "OCI cache")?;
     ensure!(
         cache.join("configs").is_dir() && cache.join("recipes").is_dir(),
         "not an OCI metadata cache: {}",

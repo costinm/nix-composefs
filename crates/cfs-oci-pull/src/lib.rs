@@ -1,6 +1,8 @@
 //! Pull composefs images and backing objects from OCI Distribution endpoints
 //! (`http://`, `https://`, `oci://`, `ocidir:///`) without OpenSSL.
 
+#![forbid(unsafe_code)]
+
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -80,12 +82,8 @@ pub fn pull_oci_multi(
     let mut expected: Option<[u8; 32]> = None;
     for (sec_base, sec_image) in secondary {
         let sec_bundle = fetch_oci_bundle(sec_base, sec_image)?;
-        let verify_name = opts
-            .dest_image
-            .as_deref()
-            .unwrap_or_else(|| sec_image.split(':').next().unwrap_or(sec_image));
         if opts.verify.is_enabled() {
-            verify_bundle(&opts.verify, verify_name, &sec_bundle, Some(&opts.cas))?;
+            verify_bundle(&opts.verify, &sec_bundle)?;
         }
         match expected {
             None => expected = Some(sec_bundle.digest),
@@ -167,7 +165,7 @@ pub fn pull_oci_with_expected(
     }
 
     if opts.verify.is_enabled() {
-        verify_bundle(&opts.verify, dest_ref, &bundle, Some(&opts.cas))?;
+        verify_bundle(&opts.verify, &bundle)?;
     }
 
     let store = CasStore::open_or_create(&opts.cas)?;
@@ -496,7 +494,7 @@ fn expand_manifest_or_index(src: &OciSource, repo: &str, val: Value) -> Result<V
     for entry in entries {
         descs.push(parse_descriptor(entry)?);
     }
-    // Prefer `images` / `objects` annotated entries first if InitOS index annotations exist.
+    // Prefer `images` / `objects` annotated entries first if role annotations exist.
     descs.sort_by_key(|d| match d.role.as_deref() {
         Some("images") => 0u8,
         Some("objects") => 1u8,
@@ -562,7 +560,7 @@ fn parse_descriptor(val: &Value) -> Result<Descriptor> {
         .unwrap_or("application/vnd.oci.image.layer.v1.tar")
         .to_owned();
     let size = val["size"].as_u64().unwrap_or(0);
-    let role = val["annotations"]["info.webinf.initos.role"]
+    let role = val["annotations"]["org.composefs.role"]
         .as_str()
         .map(str::to_owned);
     Ok(Descriptor {

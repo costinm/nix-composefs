@@ -26,11 +26,8 @@
       craneLib = (crane.mkLib pkgs).overrideToolchain (_: rustToolchain);
       src = craneLib.cleanCargoSource ./.;
 
-      # Build for musl like initos does: crane runs on the glibc (host)
-      # stdenv, but cargo is pointed at the musl target and the musl gcc from
-      # pkgsStatic is put on PATH (as musl-gcc) and set as both the cargo
-      # linker and CC for the target triple, so native C crates (e.g. zstd-sys)
-      # compile for musl too.
+      # Static musl cross-build: crane runs on the glibc (host) stdenv, while
+      # cargo targets musl and pkgsStatic gcc compiles native C deps (e.g. zstd-sys).
       muslLinker = "${pkgs.pkgsStatic.stdenv.cc}/bin/x86_64-unknown-linux-musl-gcc";
       muslArgs = {
         CARGO_BUILD_TARGET = muslTarget;
@@ -64,7 +61,7 @@
         '';
       } // muslArgs);
 
-      # Runtime tooling used by external transport and InitOS verification.
+      # Runtime tooling used by external transport and verification hooks.
       deps = pkgs.symlinkJoin {
         name = "nix-composefs-deps";
         paths = with pkgs; [

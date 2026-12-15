@@ -1,13 +1,15 @@
 use std::fs;
 use std::io::Write;
 use std::net::TcpListener;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey};
@@ -29,8 +31,8 @@ use composefs_sync::erofs::collect_objects;
 use composefs_sync::proto::{self, ENC_RAW, ENC_ZSTD};
 use composefs_sync::store::{CasStore, RefBundle};
 use composefs_sync::verity::{
-    compute_verity, digest_to_object_pathname, measure_verity_fd, FsVerityHasher, MeasureError,
-    BLOCK_SIZE,
+    compute_verity, digest_to_object_pathname, is_verity_unsupported_measure, measure_verity,
+    MeasureVerityError, Sha256HashValue, Sha256VerityHasher, BLOCK_SIZE,
 };
 use composefs_sync::RemoteTarget;
 
@@ -243,66 +245,121 @@ fn build_rsa_cert_and_esl() -> (RsaPrivateKey, String, Vec<u8>, Vec<u8>, Vec<u8>
     (priv_key, key_id, cert_der, pem.into_bytes(), efi_var)
 }
 
-fn wait_with_timeout(mut child: std::process::Child, timeout: Duration) -> std::process::ExitStatus {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            return status;
+struct XinetdServer {
+    addr: String,
+    stop: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+    children: Arc<Mutex<Vec<std::process::Child>>>,
+}
+
+impl XinetdServer {
+    fn spawn_tcp(cas: &Path, extra_args: &[&str]) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("tcp://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        Self::spawn_loop(addr, cas, extra_args, move || {
+            listener.accept().map(|(s, _)| {
+                s.set_nonblocking(false).unwrap();
+                let r: OwnedFd = s.try_clone().unwrap().into();
+                let w: OwnedFd = s.into();
+                (r, w)
+            })
+        })
+    }
+
+    fn spawn_unix(sock_path: &Path, cas: &Path, extra_args: &[&str]) -> Self {
+        let listener = UnixListener::bind(sock_path).unwrap();
+        let addr = format!("unix://{}", sock_path.display());
+        listener.set_nonblocking(true).unwrap();
+        Self::spawn_loop(addr, cas, extra_args, move || {
+            listener.accept().map(|(s, _)| {
+                s.set_nonblocking(false).unwrap();
+                let r: OwnedFd = s.try_clone().unwrap().into();
+                let w: OwnedFd = s.into();
+                (r, w)
+            })
+        })
+    }
+
+    fn spawn_loop<F>(
+        addr: String,
+        cas: &Path,
+        extra_args: &[&str],
+        mut accept_fn: F,
+    ) -> Self
+    where
+        F: FnMut() -> std::io::Result<(OwnedFd, OwnedFd)> + Send + 'static,
+    {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let cas = cas.to_path_buf();
+        let extra: Vec<String> = extra_args.iter().map(|s| (*s).to_owned()).collect();
+        let children = Arc::new(Mutex::new(Vec::new()));
+        let children_clone = Arc::clone(&children);
+
+        let accept_thread = std::thread::spawn(move || {
+            while !stop_clone.load(Ordering::Relaxed) {
+                match accept_fn() {
+                    Ok((fd_in, fd_out)) => {
+                        let child = Command::new(BIN)
+                            .args(["--cas"])
+                            .arg(&cas)
+                            .arg("serve")
+                            .args(&extra)
+                            .stdin(Stdio::from(fd_in))
+                            .stdout(Stdio::from(fd_out))
+                            .stderr(Stdio::piped())
+                            .spawn()
+                            .unwrap();
+                        children_clone.lock().unwrap().push(child);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            addr,
+            stop,
+            accept_thread: Some(accept_thread),
+            children,
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            panic!("process did not exit within {:?}", timeout);
+    }
+
+    fn shutdown_and_assert_ok(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(jh) = self.accept_thread.take() {
+            jh.join().unwrap();
         }
-        std::thread::sleep(Duration::from_millis(25));
+        let mut list = self.children.lock().unwrap();
+        assert!(!list.is_empty(), "expected at least one stdio serve child");
+        for child in list.drain(..) {
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "cfs-sync serve stdio child failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }
 
-fn spawn_activated_serve(
-    cas: &Path,
-    listener_fd: &OwnedFd,
-    use_listen_fds: bool,
-    extra_args: &[&str],
-) -> std::process::Child {
-    let mut cmd = Command::new(BIN);
-    cmd.arg("--cas")
-        .arg(cas)
-        .arg("serve")
-        .arg("--idle-timeout")
-        .arg("1")
-        .args(extra_args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-
-    cmd.env_remove("LISTEN_FD")
-        .env_remove("LISTEN_FDS")
-        .env_remove("LISTEN_PID")
-        .env_remove("LISTEN_FDNAMES");
-    if use_listen_fds {
-        cmd.env("LISTEN_FDS", "1");
-    } else {
-        cmd.env("LISTEN_FD", "3");
+impl Drop for XinetdServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(jh) = self.accept_thread.take() {
+            let _ = jh.join();
+        }
+        let mut list = self.children.lock().unwrap();
+        for mut child in list.drain(..) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
-
-    let raw = listener_fd.as_raw_fd();
-    // SAFETY: runs post-fork / pre-exec with async-signal-safe fcntl/dup2 calls only.
-    unsafe {
-        cmd.pre_exec(move || {
-            let src = BorrowedFd::borrow_raw(raw);
-            if raw == 3 {
-                rustix::io::fcntl_setfd(src, rustix::io::FdFlags::empty())
-                    .map_err(std::io::Error::from)?;
-            } else {
-                let mut dst = OwnedFd::from_raw_fd(3);
-                let res = rustix::io::dup2(src, &mut dst);
-                std::mem::forget(dst);
-                res.map_err(std::io::Error::from)?;
-            }
-            Ok(())
-        });
-    }
-
-    cmd.spawn().unwrap()
 }
 
 #[test]
@@ -316,11 +373,11 @@ fn verity_hasher_matches_vectors() {
     for size in [0usize, 1, BLOCK_SIZE - 1, BLOCK_SIZE, BLOCK_SIZE + 1, 600_000] {
         let data: Vec<u8> = (0..size).map(|i| (i.wrapping_mul(17) ^ (i >> 3)) as u8).collect();
         let one_shot = compute_verity(&data);
-        let mut inc = FsVerityHasher::new();
+        let mut inc = Sha256VerityHasher::new();
         for chunk in data.chunks(137) {
             inc.write_all(chunk).unwrap();
         }
-        assert_eq!(inc.digest(), one_shot, "mismatch at size {size}");
+        assert_eq!(<[u8; 32]>::from(inc.digest()), one_shot, "mismatch at size {size}");
     }
 }
 
@@ -348,13 +405,13 @@ fn ed25519_sig_verification_pull_and_push() {
 
     fs::write(src_cas.join("images/refs/signed.erofs.sig"), sig_bytes).unwrap();
 
-    let src_exec = format!("{BIN} serve --stdio --cas {}", src_cas.display());
+    let src_srv = XinetdServer::spawn_tcp(&src_cas, &[]);
 
     // Wrong key rejects before creating pull_cas.
     let wrong_pull = Command::new(BIN)
         .args(["--cas"])
         .arg(&pull_cas)
-        .args(["pull", "--exec", &src_exec, "--image", "signed.erofs", "--pub-key", &wrong_key_b64])
+        .args(["pull", &src_srv.addr, "--image", "signed.erofs", "--pub-key", &wrong_key_b64])
         .output()
         .unwrap();
     assert!(!wrong_pull.status.success());
@@ -364,7 +421,7 @@ fn ed25519_sig_verification_pull_and_push() {
     let ok_pull = Command::new(BIN)
         .args(["--cas"])
         .arg(&pull_cas)
-        .args(["pull", "--exec", &src_exec, "--image", "signed.erofs", "--pub-key", &pub_key_b64])
+        .args(["pull", &src_srv.addr, "--image", "signed.erofs", "--pub-key", &pub_key_b64])
         .output()
         .unwrap();
     assert!(
@@ -372,33 +429,29 @@ fn ed25519_sig_verification_pull_and_push() {
         "ed25519 pull failed: {}",
         String::from_utf8_lossy(&ok_pull.stderr)
     );
+    src_srv.shutdown_and_assert_ok();
     assert_eq!(
         fs::read(pull_cas.join("images/refs/signed.erofs.sig")).unwrap(),
         sig_bytes
     );
 
     // Push server enforcing --pub-key rejects wrong key and accepts valid signature.
-    let push_bad_exec = format!(
-        "{BIN} serve --stdio --allow-push --cas {} --pub-key {wrong_key_b64}",
-        push_cas.display()
-    );
+    let push_bad_srv = XinetdServer::spawn_tcp(&push_cas, &["--allow-push", "--pub-key", &wrong_key_b64]);
     let fail_push = Command::new(BIN)
         .args(["--cas"])
         .arg(&src_cas)
-        .args(["push", "--exec", &push_bad_exec, "--image", "signed.erofs"])
+        .args(["push", &push_bad_srv.addr, "--image", "signed.erofs"])
         .output()
         .unwrap();
     assert!(!fail_push.status.success());
     assert!(!push_cas.exists());
+    push_bad_srv.shutdown_and_assert_ok();
 
-    let push_ok_exec = format!(
-        "{BIN} serve --stdio --allow-push --cas {} --pub-key {pub_key_b64}",
-        push_cas.display()
-    );
+    let push_ok_srv = XinetdServer::spawn_tcp(&push_cas, &["--allow-push", "--pub-key", &pub_key_b64]);
     let ok_push = Command::new(BIN)
         .args(["--cas"])
         .arg(&src_cas)
-        .args(["push", "--exec", &push_ok_exec, "--image", "signed.erofs"])
+        .args(["push", &push_ok_srv.addr, "--image", "signed.erofs"])
         .output()
         .unwrap();
     assert!(
@@ -406,6 +459,7 @@ fn ed25519_sig_verification_pull_and_push() {
         "ed25519 push failed: {}",
         String::from_utf8_lossy(&ok_push.stderr)
     );
+    push_ok_srv.shutdown_and_assert_ok();
     assert!(push_cas.join("images/refs/signed.erofs").exists());
 }
 
@@ -443,21 +497,14 @@ fn rsa_uefi_db_and_cert_verification() {
     let sig_name = format!("slot.erofs.{key_id}.db.sig");
     fs::write(src_cas.join("images/refs").join(&sig_name), &db_sig).unwrap();
 
-    let src_exec = format!("{BIN} serve --stdio --cas {}", src_cas.display());
+    let src_srv = XinetdServer::spawn_tcp(&src_cas, &[]);
 
     // Wrong cert fails cleanly before writing CAS.
     let bad_cas = tmp.path().join("bad-cas");
     let bad_out = Command::new(BIN)
         .args(["--cas"])
         .arg(&bad_cas)
-        .args([
-            "pull",
-            "--exec",
-            &src_exec,
-            "--image",
-            "slot.erofs",
-            "--cert",
-        ])
+        .args(["pull", &src_srv.addr, "--image", "slot.erofs", "--cert"])
         .arg(&wrong_der_path)
         .output()
         .unwrap();
@@ -471,8 +518,7 @@ fn rsa_uefi_db_and_cert_verification() {
         .arg(&db_cas)
         .args([
             "pull",
-            "--exec",
-            &src_exec,
+            &src_srv.addr,
             "--image",
             "slot.erofs",
             "--verify-db",
@@ -496,7 +542,7 @@ fn rsa_uefi_db_and_cert_verification() {
     let pem_out = Command::new(BIN)
         .args(["--cas"])
         .arg(&pem_cas)
-        .args(["pull", "--exec", &src_exec, "--image", "slot.erofs", "--cert"])
+        .args(["pull", &src_srv.addr, "--image", "slot.erofs", "--cert"])
         .arg(&pem_path)
         .output()
         .unwrap();
@@ -506,69 +552,7 @@ fn rsa_uefi_db_and_cert_verification() {
         String::from_utf8_lossy(&pem_out.stderr)
     );
     assert!(pem_cas.join("images/refs/slot.erofs").exists());
-}
-
-#[test]
-fn initos_verify_integration_stages_erofs_and_sidecars() {
-    let tmp = tempfile::tempdir().unwrap();
-    let src_cas = tmp.path().join("src-cas");
-    let dst_cas = tmp.path().join("dst-cas");
-    let mock_initos = tmp.path().join("mock-initos.sh");
-
-    let payload = b"initos-binary-verify-test".repeat(300);
-    populate_cas(
-        &src_cas,
-        "devices/slot.erofs",
-        &[("payload", &payload)],
-        &[
-            (".sig", b"fake-ed25519-sig"),
-            (".0123456789abcdef.db.sig", b"fake-rsa-db-sig"),
-        ],
-    );
-
-    fs::write(
-        &mock_initos,
-        "#!/bin/sh\nset -e\n[ \"$1\" = verify ]\ntest -f \"$2\"\ntest -f \"$2.sig\"\ntest -f \"$2.0123456789abcdef.db.sig\"\ntest \"$INITOS_PUB_KEY\" = expected-key\n",
-    )
-    .unwrap();
-    fs::set_permissions(&mock_initos, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let src_exec = format!("{BIN} serve --stdio --cas {}", src_cas.display());
-
-    // Fail when INITOS_PUB_KEY doesn't match mock expectation -> dst_cas not created.
-    let bad_out = Command::new(BIN)
-        .args(["--cas"])
-        .arg(&dst_cas)
-        .args(["pull", "--exec", &src_exec, "--image", "devices/slot.erofs", "--initos-bin"])
-        .arg(&mock_initos)
-        .output()
-        .unwrap();
-    assert!(!bad_out.status.success());
-    assert!(!dst_cas.exists());
-
-    // Succeeds when mock initos passes (note: use --verify-initos + --initos-bin + env INITOS_PUB_KEY).
-    let ok_out = Command::new(BIN)
-        .env("INITOS_PUB_KEY", "expected-key")
-        .args(["--cas"])
-        .arg(&dst_cas)
-        .args([
-            "pull",
-            "--exec",
-            &src_exec,
-            "--image",
-            "devices/slot.erofs",
-            "--verify-initos",
-            "--initos-bin",
-        ])
-        .arg(&mock_initos)
-        .output()
-        .unwrap();
-    assert!(
-        ok_out.status.success(),
-        "initos verify pull failed: {}",
-        String::from_utf8_lossy(&ok_out.stderr)
-    );
-    assert!(dst_cas.join("images/refs/devices/slot.erofs").exists());
+    src_srv.shutdown_and_assert_ok();
 }
 
 #[test]
@@ -668,24 +652,20 @@ fn corrupt_stream_rejected_and_existing_readonly_object_never_overwritten() {
 }
 
 #[test]
-fn socket_activation_unix_and_tcp_with_idle_exit() {
+fn xinetd_stdio_unix_and_tcp_serve_pull_and_push() {
     let tmp = tempfile::tempdir().unwrap();
     let src_cas = tmp.path().join("src-cas");
     populate_cas(&src_cas, "activated.erofs", &[("file.bin", &vec![9u8; 8192])], &[]);
 
     let sock_path = tmp.path().join("sync.sock");
-    let unix_listener = UnixListener::bind(&sock_path).unwrap();
-    let unix_fd = OwnedFd::from(unix_listener);
-    let unix_server = spawn_activated_serve(&src_cas, &unix_fd, true, &["--read-only"]);
-    drop(unix_fd);
+    let unix_server = XinetdServer::spawn_unix(&sock_path, &src_cas, &["--read-only"]);
 
-    let unix_uri = format!("unix://{}", sock_path.display());
     for dst_name in ["dst-u1", "dst-u2"] {
         let dst = tmp.path().join(dst_name);
         let out = Command::new(BIN)
             .args(["--cas"])
             .arg(&dst)
-            .args(["pull", "--unsigned", &unix_uri, "--image", "activated.erofs"])
+            .args(["pull", "--unsigned", &unix_server.addr, "--image", "activated.erofs"])
             .output()
             .unwrap();
         assert!(
@@ -695,21 +675,15 @@ fn socket_activation_unix_and_tcp_with_idle_exit() {
         );
         assert!(dst.join("images/refs/activated.erofs").exists());
     }
-    let unix_status = wait_with_timeout(unix_server, Duration::from_secs(5));
-    assert!(unix_status.success(), "unix server exited with {unix_status}");
+    unix_server.shutdown_and_assert_ok();
 
-    let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = tcp_listener.local_addr().unwrap();
-    let tcp_fd = OwnedFd::from(tcp_listener);
     let tcp_cas = tmp.path().join("tcp-cas");
-    let tcp_server = spawn_activated_serve(&tcp_cas, &tcp_fd, false, &["--allow-push"]);
-    drop(tcp_fd);
+    let tcp_server = XinetdServer::spawn_tcp(&tcp_cas, &["--allow-push"]);
 
-    let tcp_uri = format!("tcp://{addr}");
     let push_out = Command::new(BIN)
         .args(["--cas"])
         .arg(&src_cas)
-        .args(["push", &tcp_uri, "--image", "activated.erofs"])
+        .args(["push", &tcp_server.addr, "--image", "activated.erofs"])
         .output()
         .unwrap();
     assert!(
@@ -722,7 +696,7 @@ fn socket_activation_unix_and_tcp_with_idle_exit() {
     let pull_out = Command::new(BIN)
         .args(["--cas"])
         .arg(&dst_tcp)
-        .args(["pull", "--unsigned", &tcp_uri, "--image", "activated.erofs"])
+        .args(["pull", "--unsigned", &tcp_server.addr, "--image", "activated.erofs"])
         .output()
         .unwrap();
     assert!(
@@ -731,9 +705,7 @@ fn socket_activation_unix_and_tcp_with_idle_exit() {
         String::from_utf8_lossy(&pull_out.stderr)
     );
     assert!(dst_tcp.join("images/refs/activated.erofs").exists());
-
-    let tcp_status = wait_with_timeout(tcp_server, Duration::from_secs(5));
-    assert!(tcp_status.success(), "tcp server exited with {tcp_status}");
+    tcp_server.shutdown_and_assert_ok();
 }
 
 #[test]
@@ -747,10 +719,7 @@ fn insecure_mode_skips_verity_and_conflicts_with_require_verity() {
     let (_, digests) = populate_cas(&src_cas, "fast.erofs", &[("fast.bin", &payload)], &[]);
     let obj_rel = digest_to_object_pathname(&digests[0]);
 
-    let serve_pull_cmd = format!(
-        "{BIN} serve --stdio --cas '{}'",
-        src_cas.display()
-    );
+    let pull_srv = XinetdServer::spawn_tcp(&src_cas, &[]);
     // Single-flag `--unsigned` skips both signature check and kernel fs-verity/fsync.
     let pull_out = Command::new(BIN)
         .args(["--cas"])
@@ -758,8 +727,7 @@ fn insecure_mode_skips_verity_and_conflicts_with_require_verity() {
         .args([
             "pull",
             "--unsigned",
-            "--exec",
-            &serve_pull_cmd,
+            &pull_srv.addr,
             "--image",
             "fast.erofs",
         ])
@@ -770,6 +738,7 @@ fn insecure_mode_skips_verity_and_conflicts_with_require_verity() {
         "unsigned fast pull failed: {}",
         String::from_utf8_lossy(&pull_out.stderr)
     );
+    pull_srv.shutdown_and_assert_ok();
     assert!(pull_cas.join("images/refs/fast.erofs").exists());
 
     let pulled_obj = pull_cas.join("objects").join(&obj_rel);
@@ -778,16 +747,18 @@ fn insecure_mode_skips_verity_and_conflicts_with_require_verity() {
         0o444
     );
     let pulled_file = fs::File::open(&pulled_obj).unwrap();
-    assert!(matches!(
-        measure_verity_fd(&pulled_file),
-        Err(MeasureError::NotEnabled | MeasureError::Unsupported)
-    ));
+    match measure_verity::<Sha256HashValue>(&pulled_file) {
+        Err(MeasureVerityError::VerityMissing) => {}
+        Err(ref e) if is_verity_unsupported_measure(e) => {}
+        other => panic!("unexpected verity state on pulled object: {other:?}"),
+    }
 
     let pulled_erofs = fs::File::open(pull_cas.join("images/refs/fast.erofs")).unwrap();
-    assert!(matches!(
-        measure_verity_fd(&pulled_erofs),
-        Err(MeasureError::NotEnabled | MeasureError::Unsupported)
-    ));
+    match measure_verity::<Sha256HashValue>(&pulled_erofs) {
+        Err(MeasureVerityError::VerityMissing) => {}
+        Err(ref e) if is_verity_unsupported_measure(e) => {}
+        other => panic!("unexpected verity state on pulled erofs: {other:?}"),
+    }
 
     // Corrupt objects must still fail userspace digest verification under --insecure.
     let mut bad = payload.clone();
@@ -820,17 +791,13 @@ fn insecure_mode_skips_verity_and_conflicts_with_require_verity() {
     );
 
     // Push into a server running --insecure also skips kernel fs-verity.
-    let serve_push_cmd = format!(
-        "{BIN} serve --stdio --allow-push --insecure --cas '{}'",
-        push_cas.display()
-    );
+    let push_srv = XinetdServer::spawn_tcp(&push_cas, &["--allow-push", "--insecure"]);
     let push_out = Command::new(BIN)
         .args(["--cas"])
         .arg(&src_cas)
         .args([
             "push",
-            "--exec",
-            &serve_push_cmd,
+            &push_srv.addr,
             "--image",
             "fast.erofs",
         ])
@@ -841,23 +808,25 @@ fn insecure_mode_skips_verity_and_conflicts_with_require_verity() {
         "insecure push failed: {}",
         String::from_utf8_lossy(&push_out.stderr)
     );
+    push_srv.shutdown_and_assert_ok();
     let pushed_obj = push_cas.join("objects").join(&obj_rel);
     assert_eq!(
         fs::metadata(&pushed_obj).unwrap().permissions().mode() & 0o777,
         0o444
     );
     let pushed_file = fs::File::open(&pushed_obj).unwrap();
-    assert!(matches!(
-        measure_verity_fd(&pushed_file),
-        Err(MeasureError::NotEnabled | MeasureError::Unsupported)
-    ));
+    match measure_verity::<Sha256HashValue>(&pushed_file) {
+        Err(MeasureVerityError::VerityMissing) => {}
+        Err(ref e) if is_verity_unsupported_measure(e) => {}
+        other => panic!("unexpected verity state on pushed object: {other:?}"),
+    }
 
     // CLI conflict checks: --unsigned (and hidden --insecure alias) cannot combine with --require-verity.
     for sub in ["serve", "pull"] {
         for flag in ["--unsigned", "--insecure"] {
             let mut args = vec![sub, flag, "--require-verity"];
             if sub == "pull" {
-                args.extend(["--image", "fast.erofs", "--exec", "true"]);
+                args.extend(["tcp://127.0.0.1:1/fast.erofs"]);
             }
             let conflict = Command::new(BIN).args(&args).output().unwrap();
             assert!(
@@ -875,7 +844,6 @@ fn parses_remote_targets() {
             Some("ssh://builder@host.example:2222"),
             None,
             None,
-            None,
             vec![]
         )
         .unwrap(),
@@ -890,7 +858,6 @@ fn parses_remote_targets() {
     assert_eq!(
         RemoteTarget::parse(
             Some("ssh://[::1]:2200"),
-            None,
             Some("/nix/var/cfs".into()),
             None,
             vec![]
@@ -909,7 +876,6 @@ fn parses_remote_targets() {
             Some("unix:///run/cfs.sock"),
             None,
             None,
-            None,
             vec![]
         )
         .unwrap(),
@@ -920,14 +886,13 @@ fn parses_remote_targets() {
             Some("tcp://127.0.0.1:7777"),
             None,
             None,
-            None,
             vec![]
         )
         .unwrap(),
         RemoteTarget::Tcp("127.0.0.1:7777".into())
     );
     assert_eq!(
-        RemoteTarget::parse(Some("oci://ghcr.io/costinm"), None, None, None, vec![]).unwrap(),
+        RemoteTarget::parse(Some("oci://ghcr.io/costinm"), None, None, vec![]).unwrap(),
         RemoteTarget::Oci {
             base: "oci://ghcr.io/costinm".into()
         }
@@ -935,7 +900,6 @@ fn parses_remote_targets() {
     assert_eq!(
         RemoteTarget::parse(
             Some("http://127.0.0.1:5000/composefs"),
-            None,
             None,
             None,
             vec![]
@@ -954,25 +918,23 @@ fn serve_is_read_only_by_default() {
     let dst_cas = tmp.path().join("dst");
     populate_cas(&src_cas, "ro.cfs", &[("data.bin", b"read-only-check-data")], &[]);
 
-    let ro_exec = format!("{BIN} serve --stdio --cas {}", src_cas.display());
+    let ro_srv = XinetdServer::spawn_tcp(&src_cas, &[]);
     let ro_push = Command::new(BIN)
         .args(["--cas"])
         .arg(&src_cas)
-        .args(["push", "--exec", &ro_exec, "--image", "ro.cfs"])
+        .args(["push", &ro_srv.addr, "--image", "ro.cfs"])
         .output()
         .unwrap();
     assert!(!ro_push.status.success(), "default serve should reject push");
     let err_msg = String::from_utf8_lossy(&ro_push.stderr);
     assert!(err_msg.contains("read-only"), "unexpected stderr: {err_msg}");
+    ro_srv.shutdown_and_assert_ok();
 
-    let rw_exec = format!(
-        "{BIN} serve --stdio --allow-push --cas {}",
-        dst_cas.display()
-    );
+    let rw_srv = XinetdServer::spawn_tcp(&dst_cas, &["--allow-push"]);
     let rw_push = Command::new(BIN)
         .args(["--cas"])
         .arg(&src_cas)
-        .args(["push", "--exec", &rw_exec, "--image", "ro.cfs"])
+        .args(["push", &rw_srv.addr, "--image", "ro.cfs"])
         .output()
         .unwrap();
     assert!(
@@ -980,6 +942,7 @@ fn serve_is_read_only_by_default() {
         "--allow-push should succeed: {}",
         String::from_utf8_lossy(&rw_push.stderr)
     );
+    rw_srv.shutdown_and_assert_ok();
     assert!(dst_cas.join("images/refs/ro.cfs").exists());
 }
 
@@ -992,7 +955,7 @@ fn pull_requires_signature_by_default() {
     fs::create_dir_all(&missing_efi).unwrap();
 
     populate_cas(&src_cas, "unsigned.cfs", &[("f.bin", b"unsigned-payload")], &[]);
-    let src_exec = format!("{BIN} serve --stdio --cas {}", src_cas.display());
+    let src_srv = XinetdServer::spawn_tcp(&src_cas, &[]);
 
     // Without UEFI db or configured pubkey/cert, pull rejects by default and leaves dst_cas absent.
     let fail = Command::new(BIN)
@@ -1000,12 +963,12 @@ fn pull_requires_signature_by_default() {
         .arg(&dst_cas)
         .args([
             "pull",
-            "--exec",
-            &src_exec,
+            &src_srv.addr,
+            "--image",
+            "unsigned",
             "--efi-path",
         ])
         .arg(&missing_efi)
-        .arg("unsigned")
         .output()
         .unwrap();
     assert!(!fail.status.success(), "unsigned pull must fail without --unsigned");
@@ -1015,7 +978,7 @@ fn pull_requires_signature_by_default() {
     let ok = Command::new(BIN)
         .args(["--cas"])
         .arg(&dst_cas)
-        .args(["pull", "--unsigned", "--exec", &src_exec, "unsigned"])
+        .args(["pull", "--unsigned", &src_srv.addr, "--image", "unsigned"])
         .output()
         .unwrap();
     assert!(
@@ -1023,6 +986,7 @@ fn pull_requires_signature_by_default() {
         "--unsigned pull failed: {}",
         String::from_utf8_lossy(&ok.stderr)
     );
+    src_srv.shutdown_and_assert_ok();
     assert!(dst_cas.join("images/refs/unsigned.cfs").exists());
     assert!(dst_cas.join("config").exists());
 }
@@ -1155,16 +1119,11 @@ fn config_defaults_and_multi_builder_digest_match() {
     );
     fs::write(worker_match.join("config"), &cfg_text).unwrap();
 
-    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr1 = l1.local_addr().unwrap();
-    let s1 = spawn_activated_serve(&b1_cas, &OwnedFd::from(l1), true, &[]);
+    let l1 = XinetdServer::spawn_tcp(&b1_cas, &[]);
+    let l2 = XinetdServer::spawn_tcp(&b2_cas, &[]);
 
-    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr2 = l2.local_addr().unwrap();
-    let s2 = spawn_activated_serve(&b2_cas, &OwnedFd::from(l2), true, &[]);
-
-    let t1 = format!("tcp://{addr1}/app");
-    let t2 = format!("tcp://{addr2}/app");
+    let t1 = format!("{}/app", l1.addr);
+    let t2 = format!("{}/app", l2.addr);
     let ok = Command::new(BIN)
         .args(["--cas"])
         .arg(&worker_match)
@@ -1177,8 +1136,8 @@ fn config_defaults_and_multi_builder_digest_match() {
         String::from_utf8_lossy(&ok.stderr)
     );
     assert!(worker_match.join("images/refs/app.cfs").exists());
-    let _ = wait_with_timeout(s1, Duration::from_secs(5));
-    let _ = wait_with_timeout(s2, Duration::from_secs(5));
+    l1.shutdown_and_assert_ok();
+    l2.shutdown_and_assert_ok();
 
     // Mutate builder2 so both builders have valid signatures over DIFFERENT EROFS digests.
     let (digest2_bad, _) = populate_cas(&b2_cas, "app.cfs", &[("bin/app", b"tampered-build-data-payload")], &[]);
@@ -1189,12 +1148,8 @@ fn config_defaults_and_multi_builder_digest_match() {
     )
     .unwrap();
 
-    let l1b = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr1b = l1b.local_addr().unwrap();
-    let s1b = spawn_activated_serve(&b1_cas, &OwnedFd::from(l1b), true, &[]);
-    let l2b = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr2b = l2b.local_addr().unwrap();
-    let s2b = spawn_activated_serve(&b2_cas, &OwnedFd::from(l2b), true, &[]);
+    let l1b = XinetdServer::spawn_tcp(&b1_cas, &[]);
+    let l2b = XinetdServer::spawn_tcp(&b2_cas, &[]);
 
     fs::create_dir_all(&worker_mismatch).unwrap();
     fs::write(worker_mismatch.join("config"), &cfg_text).unwrap();
@@ -1203,8 +1158,8 @@ fn config_defaults_and_multi_builder_digest_match() {
         .arg(&worker_mismatch)
         .args([
             "pull",
-            &format!("tcp://{addr1b}/app"),
-            &format!("tcp://{addr2b}/app"),
+            &format!("{}/app", l1b.addr),
+            &format!("{}/app", l2b.addr),
         ])
         .output()
         .unwrap();
@@ -1215,8 +1170,8 @@ fn config_defaults_and_multi_builder_digest_match() {
         "unexpected stderr: {bad_err}"
     );
     assert!(!worker_mismatch.join("images/refs/app.cfs").exists());
-    let _ = wait_with_timeout(s1b, Duration::from_secs(5));
-    let _ = wait_with_timeout(s2b, Duration::from_secs(5));
+    l1b.shutdown_and_assert_ok();
+    l2b.shutdown_and_assert_ok();
 }
 
 #[cfg(not(feature = "oci"))]

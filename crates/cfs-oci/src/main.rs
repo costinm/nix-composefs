@@ -1,5 +1,7 @@
 //! Read-only OCI Distribution HTTP server and pull/import CLI (`cfs-oci`) for composefs CAS.
 
+#![forbid(unsafe_code)]
+
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -9,8 +11,8 @@ use anyhow::{bail, ensure, Context, Result};
 use clap::{ArgAction, Args, Parser, Subcommand};
 
 use cfs_cas::config::{
-    ensure_default_config, env_bool, env_string, normalize_ref_name, resolve_cas_dir, CfsConfig,
-    InitConfigOverrides,
+    ensure_default_config, env_bool, env_string, is_bare_oci_base, normalize_ref_name,
+    resolve_cas_dir, CfsConfig, InitConfigOverrides,
 };
 use cfs_cas::verify::{resolve_verify_config, VerifyInput};
 use cfs_cas::PullOptions;
@@ -44,15 +46,14 @@ enum Commands {
 
 #[derive(Args)]
 struct ServeArgs {
-    /// Explicit TCP listen address; when omitted, claims `mesh-init`/`systemd` socket activation
-    /// (`LISTEN_FD`/`LISTEN_FDS`), falling back to `127.0.0.1:5000`.
+    /// Explicit TCP listen address; when omitted, serves HTTP/1.1 on stdin/stdout
+    /// (`mesh-init` / `xinetd` `Accept = true` mode).
     #[arg(long)]
     listen: Option<SocketAddr>,
 
-    /// Exit cleanly after this many idle seconds with zero active requests (`0` = never exit;
-    /// defaults to `30` when socket-activated, `0` otherwise).
+    /// Serve HTTP/1.1 on stdin/stdout (default when `--listen` is omitted).
     #[arg(long)]
-    idle_timeout: Option<u64>,
+    stdio: bool,
 
     /// Directory for retained OCI layers and tag history (default: `<cas>/cache/oci`).
     #[arg(long)]
@@ -69,25 +70,13 @@ struct VerifyArgs {
     #[arg(long)]
     verify_db: bool,
 
-    /// EFI variables directory used with `--verify-db` or `--verify-initos`.
+    /// EFI variables directory used with `--verify-db`.
     #[arg(long, value_name = "DIR")]
     efi_path: Option<PathBuf>,
 
     /// X.509 certificate file (DER or PEM) to verify `.<key-id>.db.sig` or `.db.sig` (repeatable).
     #[arg(long = "cert", value_name = "PATH", action = ArgAction::Append)]
     certs: Vec<PathBuf>,
-
-    /// Run `initos verify` on the staged EROFS image and sidecars before accepting objects.
-    #[arg(long)]
-    verify_initos: bool,
-
-    /// Path to the `initos` binary (implies `--verify-initos`).
-    #[arg(long, value_name = "PATH")]
-    initos_bin: Option<PathBuf>,
-
-    /// External verification command invoked on staged EROFS + sidecars.
-    #[arg(long)]
-    verify_cmd: Option<String>,
 }
 
 impl From<&VerifyArgs> for VerifyInput {
@@ -97,9 +86,6 @@ impl From<&VerifyArgs> for VerifyInput {
             verify_db: args.verify_db,
             efi_path: args.efi_path.clone(),
             certs: args.certs.clone(),
-            verify_initos: args.verify_initos,
-            initos_bin: args.initos_bin.clone(),
-            verify_cmd: args.verify_cmd.clone(),
         }
     }
 }
@@ -169,7 +155,8 @@ fn run() -> Result<()> {
     match cli.command {
         Commands::Serve(args) => {
             let cache = args.cache_dir.unwrap_or_else(|| cas.join("cache/oci"));
-            cfs_oci::serve(cas, cache, args.listen, args.idle_timeout)
+            let _ = args.stdio;
+            cfs_oci::serve(cas, cache, args.listen)
         }
         Commands::Pull(args) => run_pull(cas, args),
         Commands::PruneCache(args) => {
@@ -188,19 +175,6 @@ fn normalize_oci_image(spec: &str) -> String {
         }
     }
     normalize_ref_name(spec)
-}
-
-fn is_bare_oci_base(spec: &str) -> bool {
-    if spec.starts_with('/') || spec.starts_with("./") || spec.starts_with("../") {
-        return false;
-    }
-    let Some((head, tail)) = spec.split_once('/') else {
-        return false;
-    };
-    !head.is_empty()
-        && !tail.is_empty()
-        && !head.contains('@')
-        && (head.contains('.') || head.contains(':'))
 }
 
 fn is_oci_remote(spec: &str) -> bool {

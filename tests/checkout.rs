@@ -417,9 +417,10 @@ fn import_directory_tree_creates_mountable_composefs_and_verity_objects() {
             } else if mode == 0o444 {
                 has_ro_data = true;
             }
-            if let Ok(Some(_)) = composefs::fsverity::measure_verity_opt::<
-                nix_composefs::Sha256HashValue,
-            >(std::fs::File::open(&path).unwrap())
+            if let Ok(Some(_)) =
+                fs_verity::measure_verity_opt::<nix_composefs::Sha256HashValue>(
+                    std::fs::File::open(&path).unwrap(),
+                )
             {
                 any_verity = true;
             }

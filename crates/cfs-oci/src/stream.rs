@@ -65,9 +65,7 @@ pub(super) async fn respond(
 
     let (sender, receiver) = mpsc::channel(4);
     let digest = digest.to_owned();
-    let stream_guard = registry.begin_request();
     tokio::task::spawn_blocking(move || {
-        let _stream_guard = stream_guard;
         let _permit = permit;
         let indexed_range = partial && layer.indexed;
         let mut writer = StreamWriter {

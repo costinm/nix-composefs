@@ -4,12 +4,14 @@
 //! I/O utilities for reading data streams, and SHA256 digest parsing.
 
 use crate::digest::Digest;
+#[cfg(feature = "scanner")]
+use std::os::fd::{AsFd, AsRawFd};
 use std::{
     io::{Error, ErrorKind, Read, Result},
-    os::fd::{AsFd, AsRawFd},
 };
 
 use rustix::io::{Errno, Result as ErrnoResult};
+#[cfg(feature = "scanner")]
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// Adapts a [`Digest`] hasher to implement [`std::io::Write`].
@@ -41,6 +43,7 @@ impl<D: Digest> DigestWrite<D> {
 /// APIs that don't directly accept file descriptors.
 ///
 /// This call never fails.
+#[cfg(feature = "scanner")]
 pub(crate) fn proc_self_fd(fd: impl AsFd) -> String {
     format!("/proc/self/fd/{}", fd.as_fd().as_raw_fd())
 }
@@ -51,6 +54,7 @@ pub(crate) fn proc_self_fd(fd: impl AsFd) -> String {
 /// the kernel requires that no writable file descriptors exist for
 /// the inode.  The re-open goes through `/proc/self/fd` so it works
 /// on anonymous O_TMPFILE inodes that have no directory entry yet.
+#[cfg(feature = "scanner")]
 pub(crate) fn reopen_tmpfile_ro(file: std::fs::File) -> std::io::Result<rustix::fd::OwnedFd> {
     let path = proc_self_fd(&file);
     let ro = rustix::fs::open(
@@ -68,6 +72,7 @@ pub(crate) fn reopen_tmpfile_ro(file: std::fs::File) -> std::io::Result<rustix::
 /// invisible in the filesystem until explicitly linked via `linkat`. To make
 /// it permanent, reopen it read-only via [`reopen_tmpfile_ro`] and then use
 /// `linkat` through `/proc/self/fd`.
+#[cfg(feature = "scanner")]
 pub(crate) fn create_tmpfile_in(
     dirfd: impl rustix::fd::AsFd,
 ) -> rustix::io::Result<rustix::fd::OwnedFd> {
@@ -123,6 +128,7 @@ pub fn read_exactish(reader: &mut impl Read, buf: &mut [u8]) -> Result<bool> {
 /// multiple reads to do so (and also retrying if required to deal with EINTR).
 ///
 /// This is the async version of read_exactish().
+#[cfg(feature = "scanner")]
 pub async fn read_exactish_async(
     reader: &mut (impl AsyncRead + Unpin),
     buf: &mut [u8],
@@ -230,6 +236,7 @@ mod test {
         );
     }
 
+    #[cfg(feature = "scanner")]
     #[test]
     fn test_read_exactish_async() {
         read_exactish_common(|r| {
@@ -241,6 +248,7 @@ mod test {
         });
     }
 
+    #[cfg(feature = "scanner")]
     #[tokio::test]
     async fn test_read_exactish_broken_reader_async() {
         struct BrokenAsyncReader;

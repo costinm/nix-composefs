@@ -19,9 +19,10 @@ use tempfile::NamedTempFile;
 
 use super::index::{ObjectIndex, SourcesIndex};
 use super::verity::{
-    compute_verity, digest_to_object_pathname, enable_verity_fd_with_retry,
-    ensure_sha256_meta_json, measure_verity_fd, measure_verity_with_fallback, EnableError,
-    FsVerityHasher, MeasureError,
+    compute_verity, digest_to_object_pathname, enable_verity_with_retry,
+    enable_verity_with_temp_write, is_verity_unsupported_enable, is_verity_unsupported_measure,
+    measure_verity, measure_verity_opt, measure_verity_with_fallback, Algorithm, EnableVerityError,
+    MeasureVerityError, Sha256HashValue, Sha256VerityHasher,
 };
 
 pub const MAX_CONTROL_FRAME: usize = 64 * 1024 * 1024;
@@ -121,7 +122,7 @@ pub fn validate_ref_name(name: &str) -> Result<Vec<String>> {
     Ok(parts)
 }
 
-fn replace_symlinkat(target: &Path, dirfd: impl AsFd, name: &Path) -> Result<()> {
+pub fn replace_symlinkat(target: &Path, dirfd: impl AsFd, name: &Path) -> Result<()> {
     match symlinkat(target, &dirfd, name) {
         Ok(()) => return Ok(()),
         Err(Errno::EXIST) => {}
@@ -151,23 +152,14 @@ fn replace_symlinkat(target: &Path, dirfd: impl AsFd, name: &Path) -> Result<()>
 }
 
 fn check_repo_metadata(root_fd: &OwnedFd) -> Result<()> {
-    match openat(
-        root_fd,
-        "meta.json",
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => {
-            let mut bytes = Vec::new();
-            File::from(fd)
-                .take(1024 * 1024)
-                .read_to_end(&mut bytes)
-                .context("reading composefs meta.json")?;
-            ensure_sha256_meta_json(&bytes)
-        }
-        Err(Errno::NOENT) => Ok(()),
-        Err(e) => Err(e).context("opening composefs meta.json"),
+    if let Some(alg) = composefs::repository::read_repo_algorithm(root_fd)? {
+        ensure!(
+            alg == Algorithm::SHA256,
+            "repository algorithm {alg} does not match expected {}",
+            Algorithm::SHA256
+        );
     }
+    Ok(())
 }
 
 impl CasStore {
@@ -530,11 +522,11 @@ impl CasStore {
 
         let mut writer = HashingWriter {
             file: File::from(tmp_fd),
-            hasher: FsVerityHasher::new(),
+            hasher: Sha256VerityHasher::new(),
         };
         fill(&mut writer).with_context(|| format!("receiving CAS object {rel}"))?;
 
-        let actual = writer.hasher.digest();
+        let actual: [u8; 32] = writer.hasher.digest().into();
         ensure!(
             actual == *expected,
             "fs-verity digest mismatch for {rel}: expected {}, got {}",
@@ -555,8 +547,6 @@ impl CasStore {
                 .sync_all()
                 .with_context(|| format!("syncing temporary CAS object {rel}"))?;
         }
-        fchmod(&writer.file, Mode::from_raw_mode(0o444))
-            .with_context(|| format!("chmod 0444 on temporary CAS object {rel}"))?;
 
         let ro_fd = match &tmp_target {
             TempTarget::Anon => {
@@ -576,10 +566,11 @@ impl CasStore {
         drop(writer);
 
         if !insecure {
-            match enable_verity_fd_with_retry(&ro_fd) {
-                Ok(()) | Err(EnableError::AlreadyEnabled) => {
-                    let measured = measure_verity_fd(&ro_fd)
-                        .with_context(|| format!("measuring fs-verity after enable on {rel}"))?;
+            match enable_verity_with_retry::<Sha256HashValue>(&ro_fd) {
+                Ok(()) | Err(EnableVerityError::AlreadyEnabled) => {
+                    let measured: [u8; 32] = measure_verity::<Sha256HashValue>(&ro_fd)
+                        .with_context(|| format!("measuring fs-verity after enable on {rel}"))?
+                        .into();
                     ensure!(
                         measured == *expected,
                         "kernel fs-verity mismatch on {rel}: expected {}, got {}",
@@ -587,19 +578,23 @@ impl CasStore {
                         hex::encode(measured)
                     );
                 }
-                Err(EnableError::Unsupported) => {
+                Err(ref e) if is_verity_unsupported_enable(e) => {
                     if require_verity {
                         bail!(
                             "filesystem does not support fs-verity for {rel} (--require-verity set)"
                         );
                     }
                 }
-                Err(EnableError::Io(e)) => {
+                Err(e) => {
                     return Err(anyhow::Error::new(e))
                         .with_context(|| format!("enabling fs-verity on {rel}"));
                 }
             }
         }
+
+        // FS_IOC_ENABLE_VERITY requires inode write permission on some setups, so strip write bits after sealing.
+        fchmod(&ro_fd, Mode::from_raw_mode(0o444))
+            .with_context(|| format!("chmod 0444 on temporary CAS object {rel}"))?;
 
         let link_res = match &tmp_target {
             TempTarget::Anon => {
@@ -723,8 +718,6 @@ impl CasStore {
             file.sync_all()
                 .with_context(|| format!("syncing temporary EROFS image images/{hex}"))?;
         }
-        fchmod(&file, Mode::from_raw_mode(0o444))
-            .with_context(|| format!("chmod 0444 on EROFS image images/{hex}"))?;
 
         let ro_fd = openat(
             &images_fd,
@@ -736,10 +729,11 @@ impl CasStore {
         drop(file);
 
         if !insecure {
-            match enable_verity_fd_with_retry(&ro_fd) {
-                Ok(()) | Err(EnableError::AlreadyEnabled) => {
-                    let measured = measure_verity_fd(&ro_fd)
-                        .with_context(|| format!("measuring fs-verity on images/{hex}"))?;
+            match enable_verity_with_retry::<Sha256HashValue>(&ro_fd) {
+                Ok(()) | Err(EnableVerityError::AlreadyEnabled) => {
+                    let measured: [u8; 32] = measure_verity::<Sha256HashValue>(&ro_fd)
+                        .with_context(|| format!("measuring fs-verity on images/{hex}"))?
+                        .into();
                     ensure!(
                         measured == bundle.digest,
                         "kernel fs-verity mismatch on images/{hex}: expected {}, got {}",
@@ -747,19 +741,21 @@ impl CasStore {
                         hex::encode(measured)
                     );
                 }
-                Err(EnableError::Unsupported) => {
+                Err(ref e) if is_verity_unsupported_enable(e) => {
                     if require_verity {
                         bail!(
                             "filesystem does not support fs-verity for images/{hex} (--require-verity set)"
                         );
                     }
                 }
-                Err(EnableError::Io(e)) => {
+                Err(e) => {
                     return Err(anyhow::Error::new(e))
                         .with_context(|| format!("enabling fs-verity on images/{hex}"));
                 }
             }
         }
+        fchmod(&ro_fd, Mode::from_raw_mode(0o444))
+            .with_context(|| format!("chmod 0444 on EROFS image images/{hex}"))?;
         drop(ro_fd);
 
         renameat(&images_fd, &tmp_name, &images_fd, &hex)
@@ -969,7 +965,7 @@ fn collect_sidecars_in_dir(
 
 pub struct HashingWriter {
     pub file: File,
-    pub hasher: FsVerityHasher,
+    pub hasher: Sha256VerityHasher,
 }
 
 impl Write for HashingWriter {
@@ -1000,8 +996,20 @@ fn verify_existing_object(
         return Ok(());
     }
     let expected_hex = hex::encode(expected);
-    match measure_verity_fd(fd) {
+    let ro_mode = (st_mode & 0o7777) & !0o222;
+    let seal_ro = || -> Result<()> {
+        if (st_mode & 0o222) != 0 {
+            if let Err(e) = fchmod(fd, Mode::from_raw_mode(ro_mode)) {
+                if !matches!(e, Errno::PERM | Errno::ACCESS | Errno::ROFS) {
+                    return Err(e).with_context(|| format!("chmod existing {rel}"));
+                }
+            }
+        }
+        Ok(())
+    };
+    match measure_verity::<Sha256HashValue>(fd) {
         Ok(measured) => {
+            let measured: [u8; 32] = measured.into();
             ensure!(
                 measured == *expected,
                 "kernel fs-verity mismatch on existing {rel}: expected {}, got {}",
@@ -1010,19 +1018,12 @@ fn verify_existing_object(
             );
             Ok(())
         }
-        Err(MeasureError::NotEnabled) => {
-            if (st_mode & 0o222) != 0 {
-                let ro_mode = (st_mode & 0o7777) & !0o222;
-                if let Err(e) = fchmod(fd, Mode::from_raw_mode(ro_mode)) {
-                    if !matches!(e, Errno::PERM | Errno::ACCESS | Errno::ROFS) {
-                        return Err(e).with_context(|| format!("chmod existing {rel}"));
-                    }
-                }
-            }
-            match enable_verity_fd_with_retry(fd) {
-                Ok(()) | Err(EnableError::AlreadyEnabled) => {
-                    let measured = measure_verity_fd(fd)
-                        .with_context(|| format!("measuring verity after enable on {rel}"))?;
+        Err(MeasureVerityError::VerityMissing) => {
+            match enable_verity_with_temp_write::<Sha256HashValue>(fd, Some(ro_mode)) {
+                Ok(()) | Err(EnableVerityError::AlreadyEnabled) => {
+                    let measured: [u8; 32] = measure_verity::<Sha256HashValue>(fd)
+                        .with_context(|| format!("measuring verity after enable on {rel}"))?
+                        .into();
                     ensure!(
                         measured == *expected,
                         "kernel fs-verity mismatch on existing {rel}: expected {}, got {}",
@@ -1031,7 +1032,7 @@ fn verify_existing_object(
                     );
                     Ok(())
                 }
-                Err(EnableError::Unsupported) => {
+                Err(ref e) if is_verity_unsupported_enable(e) => {
                     if require_verity {
                         bail!(
                             "filesystem does not support fs-verity for {rel} (--require-verity set)"
@@ -1040,9 +1041,10 @@ fn verify_existing_object(
                     if verify_existing {
                         verify_userspace_fd(fd, rel, expected)?;
                     }
+                    seal_ro()?;
                     Ok(())
                 }
-                Err(EnableError::Io(e)) => {
+                Err(e) => {
                     if require_verity {
                         return Err(anyhow::Error::new(e))
                             .with_context(|| format!("enabling fs-verity on {rel}"));
@@ -1050,11 +1052,12 @@ fn verify_existing_object(
                     if verify_existing {
                         verify_userspace_fd(fd, rel, expected)?;
                     }
+                    seal_ro()?;
                     Ok(())
                 }
             }
         }
-        Err(MeasureError::Unsupported) => {
+        Err(ref e) if is_verity_unsupported_measure(e) => {
             if require_verity {
                 bail!("filesystem does not support fs-verity for {rel} (--require-verity set)");
             }
@@ -1063,7 +1066,7 @@ fn verify_existing_object(
             }
             Ok(())
         }
-        Err(MeasureError::Io(e)) => {
+        Err(e) => {
             Err(anyhow::Error::new(e)).with_context(|| format!("measuring fs-verity on {rel}"))
         }
     }
@@ -1116,10 +1119,10 @@ fn open_source_regular_verified(path: &Path, expected_digest: &[u8; 32]) -> Resu
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
         return Ok(None);
     }
-    match measure_verity_fd(&fd) {
-        Ok(actual) if actual != *expected_digest => return Ok(None),
-        Ok(_) | Err(MeasureError::NotEnabled) | Err(MeasureError::Unsupported) => {}
-        Err(MeasureError::Io(e)) => {
+    match measure_verity_opt::<Sha256HashValue>(&fd) {
+        Ok(Some(actual)) if actual != Sha256HashValue::from(*expected_digest) => return Ok(None),
+        Ok(_) => {}
+        Err(e) => {
             return Err(anyhow::Error::new(e))
                 .with_context(|| format!("measuring fs-verity on indexed source {:?}", path));
         }

@@ -1,0 +1,15 @@
+[package]
+name = "mnt-rt"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Minimal Linux >= 6.15 new-mount-API primitives for EROFS and composefs overlays"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+rustix = { version = "1.0.0", default-features = false, features = ["fs", "mount", "std"] }
+
+[lints.rust]
+missing_debug_implementations = "deny"
+missing_docs = "deny"
+unsafe_code = "deny"

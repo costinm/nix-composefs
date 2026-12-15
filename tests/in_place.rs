@@ -6,7 +6,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use composefs::fsverity::{measure_verity_opt, FsVerityHashValue, Sha256HashValue};
+use fs_verity::{measure_verity_opt, FsVerityHashValue, Sha256HashValue};
 use nix_composefs::build::{build, build_source_dir, BuildMode, BuildOptions};
 use nix_composefs::checkout::{checkout, CheckoutOptions};
 use nix_composefs::gc::{gc, GcOptions};

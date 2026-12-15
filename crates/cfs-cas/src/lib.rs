@@ -1,13 +1,15 @@
 //! OpenSSL-free composefs CAS repository, fs-verity, `fval` object indexing,
 //! EROFS inspection, native-redirect materialization, signing, verification,
-//! kernel mounting, and socket-activation FD helpers.
+//! and optional kernel mounting.
+
+#![forbid(unsafe_code)]
 
 use std::path::PathBuf;
 
-pub mod activate;
 pub mod config;
 pub mod erofs;
 pub mod index;
+#[cfg(feature = "mount")]
 pub mod mount;
 pub mod native;
 pub mod sign;

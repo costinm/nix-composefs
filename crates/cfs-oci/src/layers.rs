@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 use cfs_cas::erofs::collect_objects;
@@ -138,6 +139,7 @@ impl Registry {
         if name.ends_with(".sig") || name.ends_with(".basedir") {
             return Ok(None);
         }
+        let _locks = super::acquire_publish_locks(&self.cache, publication, Duration::from_secs(30))?;
         let history_path = publication.join("releases.json");
         let history: Vec<Release> = read_cache_json(&history_path)?.unwrap_or_default();
         let baseline = match &selector {

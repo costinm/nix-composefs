@@ -1,22 +1,24 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::os::fd::OwnedFd;
+use std::io::{BufReader, BufWriter, ErrorKind};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use base64::Engine;
 use composefs::erofs::reader::collect_objects as upstream_collect_objects;
 use composefs::fsverity::{compute_verity as upstream_compute_verity, FsVerityHashValue, Sha256HashValue};
-use composefs_sync::activate::{prepare_listener_fd, serve_listeners};
 use composefs_sync::config::CfsConfig;
 use composefs_sync::erofs::{collect_external_files, collect_objects as sync_collect_objects};
 use composefs_sync::sign::{ensure_builder_keypair, sign_ref_in_cas, SignOptions};
 use composefs_sync::verify::VerifyConfig;
 use composefs_sync::verity::{compute_verity as sync_compute_verity, digest_to_object_pathname};
-use composefs_sync::{pull, push, PullOptions, PushOptions, RemoteTarget, ServeOptions};
+use composefs_sync::{pull, push, serve_stream, PullOptions, PushOptions, RemoteTarget, ServeOptions};
 use ed25519_dalek::{Signer, SigningKey};
 use nix_composefs::build::{build_source_dir, BuildMode, BuildOptions};
 use nix_composefs::checkout::{checkout, CheckoutOptions};
@@ -32,6 +34,68 @@ use x509_cert::serial_number::SerialNumber;
 use x509_cert::spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
 use x509_cert::time::{Time, Validity};
 use x509_cert::{certificate::Version, Certificate, TbsCertificate};
+
+struct TestUnixServer {
+    stop: Arc<AtomicBool>,
+    acceptor: Option<JoinHandle<()>>,
+}
+
+impl TestUnixServer {
+    fn spawn(sock: &Path, opts: ServeOptions) -> Self {
+        let listener = UnixListener::bind(sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let acceptor = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_flag.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let r_stream = stream.try_clone().unwrap();
+                        let srv_opts = opts.clone();
+                        workers.push(thread::spawn(move || {
+                            let _ = serve_stream(
+                                BufReader::new(r_stream),
+                                BufWriter::new(stream),
+                                &srv_opts,
+                            );
+                        }));
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        Self {
+            stop,
+            acceptor: Some(acceptor),
+        }
+    }
+
+    fn stop(mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.acceptor.take() {
+            handle.join().unwrap();
+        }
+    }
+}
+
+impl Drop for TestUnixServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.acceptor.take() {
+            let _ = handle.join();
+        }
+    }
+}
 
 fn build_fixture(source: &Path, cas: &Path, image: &str) {
     build_source_dir(
@@ -142,26 +206,19 @@ fn real_v1_erofs_pull_push_verify_and_checkout_roundtrip() {
     fs::write(format!("{}.0123456789abcdef.db.sig", src_ref.display()), db_sig_v1).unwrap();
     fs::write(format!("{}.basedir", src_ref.display()), basedir_v1).unwrap();
 
-    // Serve src_cas on a Unix socket with idle timeout so background server exits cleanly.
+    // Serve src_cas on a Unix socket until stopped.
     let src_sock = tmp.path().join("src.sock");
-    let src_listener = prepare_listener_fd(OwnedFd::from(UnixListener::bind(&src_sock).unwrap())).unwrap();
-    let src_cas_srv = src_cas.clone();
-    let src_handle = std::thread::spawn(move || {
-        serve_listeners(
-            vec![src_listener],
-            ServeOptions {
-                cas: src_cas_srv,
-                read_only: true,
-                require_verity: false,
-                verify_existing: true,
-                insecure: false,
-                verify: VerifyConfig::default(),
-                idle_timeout: Some(Duration::from_millis(300)),
-                max_connections: 4,
-            },
-        )
-        .unwrap();
-    });
+    let src_srv = TestUnixServer::spawn(
+        &src_sock,
+        ServeOptions {
+            cas: src_cas.clone(),
+            read_only: true,
+            require_verity: false,
+            verify_existing: true,
+            insecure: false,
+            verify: VerifyConfig::default(),
+        },
+    );
 
     let target = RemoteTarget::Unix(src_sock);
     let report1 = pull(
@@ -235,32 +292,24 @@ fn real_v1_erofs_pull_push_verify_and_checkout_roundtrip() {
     .unwrap();
     assert_eq!(report2.objects_transferred, 1);
     assert_eq!(fs::metadata(&keep_obj).unwrap().ino(), keep_ino);
-    src_handle.join().unwrap();
+    src_srv.stop();
 
     // Push from dst_cas to a verified push_cas server.
     let push_sock = tmp.path().join("push.sock");
-    let push_listener =
-        prepare_listener_fd(OwnedFd::from(UnixListener::bind(&push_sock).unwrap())).unwrap();
-    let push_cas_srv = push_cas.clone();
-    let push_handle = std::thread::spawn(move || {
-        serve_listeners(
-            vec![push_listener],
-            ServeOptions {
-                cas: push_cas_srv,
-                read_only: false,
-                require_verity: false,
-                verify_existing: false,
-                insecure: false,
-                verify: VerifyConfig {
-                    pub_key_b64: Some(pub_key_b64),
-                    ..Default::default()
-                },
-                idle_timeout: Some(Duration::from_millis(300)),
-                max_connections: 4,
+    let push_srv = TestUnixServer::spawn(
+        &push_sock,
+        ServeOptions {
+            cas: push_cas.clone(),
+            read_only: false,
+            require_verity: false,
+            verify_existing: false,
+            insecure: false,
+            verify: VerifyConfig {
+                pub_key_b64: Some(pub_key_b64),
+                ..Default::default()
             },
-        )
-        .unwrap();
-    });
+        },
+    );
 
     let push_target = RemoteTarget::Unix(push_sock);
     let push_report = push(
@@ -280,7 +329,7 @@ fn real_v1_erofs_pull_push_verify_and_checkout_roundtrip() {
         fs::read(push_cas.join("images/refs/pushed/fw.erofs.0123456789abcdef.db.sig")).unwrap(),
         db_sig_v1
     );
-    push_handle.join().unwrap();
+    push_srv.stop();
 }
 
 #[test]
@@ -367,25 +416,17 @@ fn end_to_end_builder_signer_worker() {
 
     // Pull `direct-app` over a socket served directly from `direct_tree` via `sources.fval`.
     let direct_sock = root.join("direct.sock");
-    let direct_listener =
-        prepare_listener_fd(OwnedFd::from(UnixListener::bind(&direct_sock).unwrap())).unwrap();
-    let direct_cas_srv = direct_cas.clone();
-    let direct_srv = std::thread::spawn(move || {
-        serve_listeners(
-            vec![direct_listener],
-            ServeOptions {
-                cas: direct_cas_srv,
-                read_only: true,
-                require_verity: false,
-                verify_existing: false,
-                insecure: true,
-                verify: VerifyConfig::default(),
-                idle_timeout: Some(Duration::from_millis(250)),
-                max_connections: 4,
-            },
-        )
-        .unwrap();
-    });
+    let direct_srv = TestUnixServer::spawn(
+        &direct_sock,
+        ServeOptions {
+            cas: direct_cas.clone(),
+            read_only: true,
+            require_verity: false,
+            verify_existing: false,
+            insecure: true,
+            verify: VerifyConfig::default(),
+        },
+    );
     let direct_pull_cas = root.join("direct-pull-cas");
     pull(
         &RemoteTarget::Unix(direct_sock),
@@ -405,7 +446,7 @@ fn end_to_end_builder_signer_worker() {
         },
     )
     .unwrap();
-    direct_srv.join().unwrap();
+    direct_srv.stop();
     assert_eq!(
         fs::read(
             direct_pull_cas
@@ -418,25 +459,17 @@ fn end_to_end_builder_signer_worker() {
 
     // 2. Signer pulls `app` verifying `builder.pub` from config, then signs with RSA db key.
     let b_sock = root.join("builder.sock");
-    let b_listener =
-        prepare_listener_fd(OwnedFd::from(UnixListener::bind(&b_sock).unwrap())).unwrap();
-    let b_cas_srv = builder_cas.clone();
-    let b_srv = std::thread::spawn(move || {
-        serve_listeners(
-            vec![b_listener],
-            ServeOptions {
-                cas: b_cas_srv,
-                read_only: true,
-                require_verity: false,
-                verify_existing: false,
-                insecure: true,
-                verify: VerifyConfig::default(),
-                idle_timeout: Some(Duration::from_millis(250)),
-                max_connections: 4,
-            },
-        )
-        .unwrap();
-    });
+    let b_srv = TestUnixServer::spawn(
+        &b_sock,
+        ServeOptions {
+            cas: builder_cas.clone(),
+            read_only: true,
+            require_verity: false,
+            verify_existing: false,
+            insecure: true,
+            verify: VerifyConfig::default(),
+        },
+    );
 
     fs::create_dir_all(&signer_cas).unwrap();
     fs::write(
@@ -449,7 +482,7 @@ fn end_to_end_builder_signer_worker() {
     )
     .unwrap();
     let s_cfg = CfsConfig::load_for_cas(&signer_cas).unwrap();
-    let s_target = RemoteTarget::parse(s_cfg.remote.as_deref(), None, None, None, vec![]).unwrap();
+    let s_target = RemoteTarget::parse(s_cfg.remote.as_deref(), None, None, vec![]).unwrap();
     pull(
         &s_target,
         &PullOptions {
@@ -468,7 +501,7 @@ fn end_to_end_builder_signer_worker() {
         },
     )
     .unwrap();
-    b_srv.join().unwrap();
+    b_srv.stop();
 
     // Generate UEFI db RSA cert + ESL in pure Rust and sign `app` with `sign_ref_in_cas`.
     let priv_key = RsaPrivateKey::new(&mut OsRng, 2048).unwrap();
@@ -557,25 +590,17 @@ fn end_to_end_builder_signer_worker() {
 
     // 3a. Worker pulls from `signer` over `cfs-sync` Unix socket using `config` defaults.
     let s_sock = root.join("signer.sock");
-    let s_listener =
-        prepare_listener_fd(OwnedFd::from(UnixListener::bind(&s_sock).unwrap())).unwrap();
-    let s_cas_srv = signer_cas.clone();
-    let s_srv = std::thread::spawn(move || {
-        serve_listeners(
-            vec![s_listener],
-            ServeOptions {
-                cas: s_cas_srv,
-                read_only: true,
-                require_verity: false,
-                verify_existing: false,
-                insecure: true,
-                verify: VerifyConfig::default(),
-                idle_timeout: Some(Duration::from_millis(250)),
-                max_connections: 4,
-            },
-        )
-        .unwrap();
-    });
+    let s_srv = TestUnixServer::spawn(
+        &s_sock,
+        ServeOptions {
+            cas: signer_cas,
+            read_only: true,
+            require_verity: false,
+            verify_existing: false,
+            insecure: true,
+            verify: VerifyConfig::default(),
+        },
+    );
 
     fs::create_dir_all(&worker_cas).unwrap();
     fs::write(
@@ -588,7 +613,7 @@ fn end_to_end_builder_signer_worker() {
     )
     .unwrap();
     let w_cfg = CfsConfig::load_for_cas(&worker_cas).unwrap();
-    let w_target = RemoteTarget::parse(w_cfg.remote.as_deref(), None, None, None, vec![]).unwrap();
+    let w_target = RemoteTarget::parse(w_cfg.remote.as_deref(), None, None, vec![]).unwrap();
     pull(
         &w_target,
         &PullOptions {
@@ -608,7 +633,7 @@ fn end_to_end_builder_signer_worker() {
         },
     )
     .unwrap();
-    s_srv.join().unwrap();
+    s_srv.stop();
     assert!(worker_cas.join("images/refs/app.cfs").exists());
 
     // 4. Positional checkout `nix-cfs checkout app <DEST>` restores exact files.
@@ -684,25 +709,17 @@ fn direct_no_copy_stat_cache_invalidation_and_multipath_fallback() {
 
     // Serve `img-b` and verify CasStore falls back to `tree_a/dup.bin`.
     let sock = root.join("fallback.sock");
-    let listener =
-        prepare_listener_fd(OwnedFd::from(UnixListener::bind(&sock).unwrap())).unwrap();
-    let cas_srv = cas.clone();
-    let srv = std::thread::spawn(move || {
-        serve_listeners(
-            vec![listener],
-            ServeOptions {
-                cas: cas_srv,
-                read_only: true,
-                require_verity: false,
-                verify_existing: false,
-                insecure: true,
-                verify: VerifyConfig::default(),
-                idle_timeout: Some(Duration::from_millis(250)),
-                max_connections: 4,
-            },
-        )
-        .unwrap();
-    });
+    let srv = TestUnixServer::spawn(
+        &sock,
+        ServeOptions {
+            cas: cas.clone(),
+            read_only: true,
+            require_verity: false,
+            verify_existing: false,
+            insecure: true,
+            verify: VerifyConfig::default(),
+        },
+    );
     let pull_cas = root.join("pull-cas");
     pull(
         &RemoteTarget::Unix(sock),
@@ -719,7 +736,7 @@ fn direct_no_copy_stat_cache_invalidation_and_multipath_fallback() {
         },
     )
     .unwrap();
-    srv.join().unwrap();
+    srv.stop();
     assert_eq!(
         fs::read(
             pull_cas
@@ -747,25 +764,17 @@ fn direct_no_copy_stat_cache_invalidation_and_multipath_fallback() {
     assert_eq!(report3.direct_cache_hits, 1);
 
     let sock2 = root.join("updated.sock");
-    let listener2 =
-        prepare_listener_fd(OwnedFd::from(UnixListener::bind(&sock2).unwrap())).unwrap();
-    let cas_srv2 = cas.clone();
-    let srv2 = std::thread::spawn(move || {
-        serve_listeners(
-            vec![listener2],
-            ServeOptions {
-                cas: cas_srv2,
-                read_only: true,
-                require_verity: false,
-                verify_existing: false,
-                insecure: true,
-                verify: VerifyConfig::default(),
-                idle_timeout: Some(Duration::from_millis(250)),
-                max_connections: 4,
-            },
-        )
-        .unwrap();
-    });
+    let srv2 = TestUnixServer::spawn(
+        &sock2,
+        ServeOptions {
+            cas,
+            read_only: true,
+            require_verity: false,
+            verify_existing: false,
+            insecure: true,
+            verify: VerifyConfig::default(),
+        },
+    );
     let pull_cas2 = root.join("pull-cas-2");
     pull(
         &RemoteTarget::Unix(sock2),
@@ -782,7 +791,7 @@ fn direct_no_copy_stat_cache_invalidation_and_multipath_fallback() {
         },
     )
     .unwrap();
-    srv2.join().unwrap();
+    srv2.stop();
     assert_eq!(
         fs::read(
             pull_cas2
@@ -884,24 +893,17 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
 
     // Serve and pull --native into worker_data.
     let b_sock = root.join("builder-native.sock");
-    let b_listener = prepare_listener_fd(OwnedFd::from(UnixListener::bind(&b_sock).unwrap())).unwrap();
-    let b_cas_srv = builder_cas.clone();
-    let b_srv = std::thread::spawn(move || {
-        serve_listeners(
-            vec![b_listener],
-            ServeOptions {
-                cas: b_cas_srv,
-                read_only: true,
-                require_verity: false,
-                verify_existing: true,
-                insecure: false,
-                verify: VerifyConfig::default(),
-                idle_timeout: Some(Duration::from_millis(300)),
-                max_connections: 4,
-            },
-        )
-        .unwrap();
-    });
+    let b_srv = TestUnixServer::spawn(
+        &b_sock,
+        ServeOptions {
+            cas: builder_cas.clone(),
+            read_only: true,
+            require_verity: false,
+            verify_existing: true,
+            insecure: false,
+            verify: VerifyConfig::default(),
+        },
+    );
 
     let pull1 = pull(
         &RemoteTarget::Unix(b_sock.clone()),
@@ -998,7 +1000,7 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
         },
     )
     .unwrap();
-    b_srv.join().unwrap();
+    b_srv.stop();
     assert_eq!(pull2.objects_required, 2);
     assert_eq!(
         pull2.objects_transferred, 1,
@@ -1010,24 +1012,17 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
 
     // Worker re-serves v2 to peer2 with zero CAS object files on either side.
     let w_sock = root.join("worker-native.sock");
-    let w_listener = prepare_listener_fd(OwnedFd::from(UnixListener::bind(&w_sock).unwrap())).unwrap();
-    let w_cas_srv = worker_cas.clone();
-    let w_srv = std::thread::spawn(move || {
-        serve_listeners(
-            vec![w_listener],
-            ServeOptions {
-                cas: w_cas_srv,
-                read_only: true,
-                require_verity: false,
-                verify_existing: true,
-                insecure: false,
-                verify: VerifyConfig::default(),
-                idle_timeout: Some(Duration::from_millis(250)),
-                max_connections: 4,
-            },
-        )
-        .unwrap();
-    });
+    let w_srv = TestUnixServer::spawn(
+        &w_sock,
+        ServeOptions {
+            cas: worker_cas.clone(),
+            read_only: true,
+            require_verity: false,
+            verify_existing: true,
+            insecure: false,
+            verify: VerifyConfig::default(),
+        },
+    );
 
     let pull3 = pull(
         &RemoteTarget::Unix(w_sock),
@@ -1047,7 +1042,7 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
         },
     )
     .unwrap();
-    w_srv.join().unwrap();
+    w_srv.stop();
     assert_eq!(pull3.objects_transferred, 2);
     assert_eq!(count_files_under(&peer2_cas.join("objects")), 0);
     assert_eq!(fs::read(peer2_data.join("etc/big.conf")).unwrap(), conf_v2);
@@ -1068,24 +1063,17 @@ fn native_pull_rejects_standard_cas_redirect_image() {
     build_fixture(&src_dir, &src_cas, "std.cfs");
 
     let sock = root.join("std.sock");
-    let listener = prepare_listener_fd(OwnedFd::from(UnixListener::bind(&sock).unwrap())).unwrap();
-    let cas_srv = src_cas.clone();
-    let srv = std::thread::spawn(move || {
-        serve_listeners(
-            vec![listener],
-            ServeOptions {
-                cas: cas_srv,
-                read_only: true,
-                require_verity: false,
-                verify_existing: false,
-                insecure: true,
-                verify: VerifyConfig::default(),
-                idle_timeout: Some(Duration::from_millis(250)),
-                max_connections: 4,
-            },
-        )
-        .unwrap();
-    });
+    let srv = TestUnixServer::spawn(
+        &sock,
+        ServeOptions {
+            cas: src_cas,
+            read_only: true,
+            require_verity: false,
+            verify_existing: false,
+            insecure: true,
+            verify: VerifyConfig::default(),
+        },
+    );
 
     let err = pull(
         &RemoteTarget::Unix(sock),
@@ -1102,7 +1090,7 @@ fn native_pull_rejects_standard_cas_redirect_image() {
         },
     )
     .unwrap_err();
-    srv.join().unwrap();
+    srv.stop();
     let msg = format!("{err:#}");
     assert!(msg.contains("--native"), "expected '--native' hint, got: {msg}");
 }

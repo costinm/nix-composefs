@@ -11,7 +11,7 @@ ProtectHome = "true"
 MemoryMax = "256M"
 
 [Socket]
-Accept = false
+Accept = true
 
 [[Socket.Listen]]
 Type = "stream"

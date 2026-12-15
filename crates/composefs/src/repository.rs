@@ -2,7 +2,7 @@
 
 use std::{fs::File, io::BufReader, os::fd::AsFd};
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use rustix::{
     fs::{Mode, OFlags, openat},
     io::Errno,
@@ -15,24 +15,32 @@ pub const REPO_METADATA_FILENAME: &str = "meta.json";
 
 #[derive(serde::Deserialize)]
 struct RepoAlgorithmMeta {
+    #[serde(default)]
+    version: Option<u64>,
     algorithm: Algorithm,
 }
 
 /// Read the fs-verity algorithm from a repository's `meta.json`.
 ///
 /// Returns `Ok(None)` when `meta.json` is absent. Unknown fields (such as
-/// `version`, `features`, and `erofs_formats`) are ignored for compatibility
+/// `features` and `erofs_formats`) are ignored for compatibility
 /// with upstream `composefs-rs` repositories.
 pub fn read_repo_algorithm(repo_fd: &impl AsFd) -> Result<Option<Algorithm>> {
     match openat(
         repo_fd,
         REPO_METADATA_FILENAME,
-        OFlags::RDONLY | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
         Ok(fd) => {
             let meta: RepoAlgorithmMeta = serde_json::from_reader(BufReader::new(File::from(fd)))
                 .context("parsing meta.json")?;
+            if let Some(version) = meta.version {
+                ensure!(
+                    version <= 1,
+                    "unsupported composefs repository metadata version {version}"
+                );
+            }
             Ok(Some(meta.algorithm))
         }
         Err(Errno::NOENT) => Ok(None),

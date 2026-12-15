@@ -17,10 +17,10 @@ oci = ["dep:cfs-oci-pull"]
 [dependencies]
 anyhow = { version = "1", default-features = false }
 clap = { version = "4", features = ["derive"] }
-cfs-cas = { path = "../cfs-cas" }
+cfs-cas = { path = "../cfs-cas", features = ["mount"] }
 cfs-oci-pull = { path = "../cfs-oci-pull", optional = true }
 hex = "0.4"
-rustix = { version = "1", default-features = false, features = ["event", "fs", "net", "process", "std"] }
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]

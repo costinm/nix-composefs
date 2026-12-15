@@ -1,23 +1,14 @@
 //! Verified read-only composefs mount and unmount helpers (`cfs-sync mount` / `umount`).
 //!
 //! Reads and cryptographically verifies the target EROFS image once via an open
-//! file descriptor, then mounts directly using the Linux kernel new mount API
-//! (`fsopen`/`fsconfig`/`fsmount`/`move_mount`), with automatic fallback for
-//! pre-6.15 detached-mount kernels and `< 6.12` kernels (`exec mount.composefs`).
+//! file descriptor, then mounts directly via `mnt-rt` (Linux >= 6.15 new mount
+//! API: `fsopen`/`fsconfig`/`fsmount`/`move_mount`).
 
-use std::fs;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
-use std::os::unix::process::CommandExt;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{ensure, Context, Result};
-use rustix::fs::{open, Mode, OFlags, CWD};
-use rustix::io::Errno;
-use rustix::mount::{
-    fsconfig_create, fsconfig_set_fd, fsconfig_set_flag, fsconfig_set_string, fsmount, fsopen,
-    move_mount, unmount, FsMountFlags, FsOpenFlags, MountAttrFlags, MoveMountFlags, UnmountFlags,
-};
+use rustix::fs::{open, Mode, OFlags};
 
 use crate::store::{CasStore, RefBundle};
 use crate::verify::{verify_bundle, VerifyConfig};
@@ -173,7 +164,7 @@ pub fn prepare_verified_mount(opts: &MountOptions) -> Result<VerifiedMountPlan> 
         })?;
 
     if opts.verify.is_enabled() {
-        verify_bundle(&opts.verify, &resolved_ref, &bundle, Some(store.root()))?;
+        verify_bundle(&opts.verify, &bundle)?;
     }
 
     let basedir = resolve_basedir(store.root(), &bundle)?;
@@ -208,231 +199,32 @@ pub fn resolve_umount_target(target: &str, restricted: bool) -> Result<PathBuf> 
     }
 }
 
-struct FsHandle {
-    fd: OwnedFd,
-}
-
-impl FsHandle {
-    fn open(fstype: &str) -> std::result::Result<Self, Errno> {
-        let fd = fsopen(fstype, FsOpenFlags::FSOPEN_CLOEXEC)?;
-        Ok(Self { fd })
-    }
-
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.fd.as_fd()
-    }
-
-    fn read_diagnostics(&self) -> String {
-        let mut out = Vec::new();
-        let mut buf = [0u8; 1024];
-        loop {
-            match rustix::io::read(&self.fd, &mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let msg = String::from_utf8_lossy(&buf[..n]);
-                    let trimmed = msg.trim();
-                    if !trimmed.is_empty() {
-                        out.push(trimmed.to_owned());
-                    }
-                }
-            }
-        }
-        out.join("; ")
-    }
-
-    fn error(&self, ctx: &str, err: Errno) -> anyhow::Error {
-        let diag = self.read_diagnostics();
-        if diag.is_empty() {
-            anyhow::Error::new(err).context(ctx.to_owned())
-        } else {
-            anyhow::Error::new(err).context(format!("{ctx}: {diag}"))
-        }
-    }
-
-    fn set_flag(&self, key: &str) -> Result<()> {
-        fsconfig_set_flag(self.as_fd(), key)
-            .map_err(|e| self.error(&format!("setting mount flag {key:?}"), e))
-    }
-
-    fn set_string(&self, key: &str, val: &str) -> Result<()> {
-        fsconfig_set_string(self.as_fd(), key, val)
-            .map_err(|e| self.error(&format!("setting mount option {key:?}={val:?}"), e))
-    }
-}
-
-struct TmpMount {
-    dir: tempfile::TempDir,
-    fd: OwnedFd,
-}
-
-impl TmpMount {
-    fn mount(mnt_fd: OwnedFd) -> Result<Self> {
-        let dir = tempfile::TempDir::new().context("creating temporary erofs mount directory")?;
-        move_mount(
-            mnt_fd.as_fd(),
-            "",
-            CWD,
-            dir.path(),
-            MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
-        )
-        .context("attaching temporary erofs mount for pre-6.15 overlayfs")?;
-        let fd = open(
-            dir.path(),
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .context("opening temporary erofs mount directory")?;
-        Ok(Self { dir, fd })
-    }
-}
-
-impl Drop for TmpMount {
-    fn drop(&mut self) {
-        let _ = unmount(self.dir.path(), UnmountFlags::DETACH);
-    }
-}
-
-fn configure_overlay_common(ovl: &FsHandle, stem: &str, require_verity: bool) -> Result<()> {
-    ovl.set_string("source", &format!("composefs:{stem}"))?;
-    ovl.set_string("metacopy", "on")?;
-    ovl.set_string("redirect_dir", "on")?;
-    if require_verity {
-        ovl.set_string("verity", "require")?;
-    }
-    Ok(())
-}
-
-fn mount_overlay(
-    erofs_mnt: OwnedFd,
-    basedir_fd: BorrowedFd<'_>,
-    stem: &str,
-    require_verity: bool,
-) -> Result<OwnedFd> {
-    let ovl = FsHandle::open("overlay").map_err(|e| anyhow::Error::new(e).context("fsopen(overlay)"))?;
-    configure_overlay_common(&ovl, stem, require_verity)?;
-
-    let attach_detached = fsconfig_set_fd(ovl.as_fd(), "lowerdir+", erofs_mnt.as_fd())
-        .and_then(|()| fsconfig_set_fd(ovl.as_fd(), "datadir+", basedir_fd));
-
-    match attach_detached {
-        Ok(()) => {
-            fsconfig_create(ovl.as_fd()).map_err(|e| ovl.error("creating overlay mount", e))?;
-            let mnt = fsmount(
-                ovl.as_fd(),
-                FsMountFlags::FSMOUNT_CLOEXEC,
-                MountAttrFlags::MOUNT_ATTR_RDONLY,
-            )
-            .map_err(|e| ovl.error("fsmount(overlay)", e))?;
-            Ok(mnt)
-        }
-        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP | Errno::XDEV) => {
-            drop(ovl);
-            let tmp_erofs = TmpMount::mount(erofs_mnt)?;
-            let ovl = FsHandle::open("overlay")
-                .map_err(|e| anyhow::Error::new(e).context("fsopen(overlay)"))?;
-            configure_overlay_common(&ovl, stem, require_verity)?;
-            let lowerdir = format!(
-                "/proc/self/fd/{}::/proc/self/fd/{}",
-                tmp_erofs.fd.as_raw_fd(),
-                basedir_fd.as_raw_fd()
-            );
-            ovl.set_string("lowerdir", &lowerdir)?;
-            fsconfig_create(ovl.as_fd()).map_err(|e| ovl.error("creating overlay mount", e))?;
-            let mnt = fsmount(
-                ovl.as_fd(),
-                FsMountFlags::FSMOUNT_CLOEXEC,
-                MountAttrFlags::MOUNT_ATTR_RDONLY,
-            )
-            .map_err(|e| ovl.error("fsmount(overlay)", e))?;
-            drop(tmp_erofs);
-            Ok(mnt)
-        }
-        Err(e) => Err(ovl.error("attaching overlay lowerdir+/datadir+", e)),
-    }
-}
-
-fn ensure_and_move_mount(mnt_fd: OwnedFd, mountpoint: &Path) -> Result<PathBuf> {
-    fs::create_dir_all(mountpoint)
-        .with_context(|| format!("creating mountpoint {:?}", mountpoint))?;
-    let canon = mountpoint
-        .canonicalize()
-        .with_context(|| format!("canonicalizing mountpoint {:?}", mountpoint))?;
-    move_mount(
-        mnt_fd.as_fd(),
-        "",
-        CWD,
-        &canon,
-        MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
-    )
-    .with_context(|| format!("attaching composefs mount at {:?}", canon))?;
-    Ok(canon)
-}
-
-fn exec_mount_composefs(plan: &VerifiedMountPlan) -> Result<MountReport> {
-    let basedir_str = plan
-        .basedir
-        .to_str()
-        .with_context(|| format!("basedir is not valid UTF-8: {:?}", plan.basedir))?;
-    ensure!(
-        !basedir_str.contains([',', '\n', '\r', '\0']),
-        "basedir contains unsafe mount option character: {:?}",
-        plan.basedir
-    );
-    fs::create_dir_all(&plan.mountpoint)
-        .with_context(|| format!("creating mountpoint {:?}", plan.mountpoint))?;
-    let opts_str = if plan.require_verity {
-        format!("basedir={basedir_str},verity=require")
-    } else {
-        format!("basedir={basedir_str}")
-    };
-    let err = Command::new("mount.composefs")
-        .arg("-o")
-        .arg(&opts_str)
-        .arg(&plan.image_path)
-        .arg(&plan.mountpoint)
-        .exec();
-    Err(anyhow::Error::new(err).context(format!(
-        "kernel lacked direct file-backed erofs mount and executing `mount.composefs -o {opts_str}` failed"
-    )))
-}
-
 /// Verify and mount a composefs image read-only.
 pub fn mount_image(opts: &MountOptions) -> Result<MountReport> {
     let plan = prepare_verified_mount(opts)?;
+    let img_fd = plan
+        .image_fd
+        .try_clone()
+        .context("duplicating verified image file descriptor")?;
 
-    let erofs = match FsHandle::open("erofs") {
-        Ok(h) => h,
-        Err(Errno::NOSYS) => return exec_mount_composefs(&plan),
-        Err(e) => return Err(anyhow::Error::new(e).context("fsopen(erofs)")),
+    let verity_req = if plan.require_verity {
+        mnt_rt::VerityRequirement::Required
+    } else {
+        mnt_rt::VerityRequirement::Disabled
     };
-    erofs.set_flag("ro")?;
-    let proc_img = format!("/proc/self/fd/{}", plan.image_fd.as_raw_fd());
-    erofs.set_string("source", &proc_img)?;
+    let rt_opts = mnt_rt::MountOptions::default();
 
-    match fsconfig_create(erofs.as_fd()) {
-        Ok(()) => {}
-        Err(Errno::NOTBLK | Errno::INVAL) => {
-            drop(erofs);
-            return exec_mount_composefs(&plan);
-        }
-        Err(e) => return Err(erofs.error("creating erofs mount", e)),
-    }
-
-    let erofs_mnt = fsmount(
-        erofs.as_fd(),
-        FsMountFlags::FSMOUNT_CLOEXEC,
-        MountAttrFlags::empty(),
-    )
-    .map_err(|e| erofs.error("fsmount(erofs)", e))?;
-    drop(erofs);
-
-    let ovl_mnt = mount_overlay(
-        erofs_mnt,
-        plan.basedir_fd.as_fd(),
+    let canon_mp = mnt_rt::mount_composefs_at(
+        img_fd,
         &plan.stem,
-        plan.require_verity,
-    )?;
-    let canon_mp = ensure_and_move_mount(ovl_mnt, &plan.mountpoint)?;
+        &[plan.basedir_fd.as_fd()],
+        verity_req,
+        &rt_opts,
+        &plan.mountpoint,
+    )
+    .map_err(|e| {
+        anyhow::Error::new(e).context(format!("mounting composefs image at {:?}", plan.mountpoint))
+    })?;
 
     Ok(MountReport {
         ref_name: plan.resolved_ref,
@@ -445,23 +237,19 @@ pub fn mount_image(opts: &MountOptions) -> Result<MountReport> {
 /// Unmount a composefs mountpoint by ref name (`/mnt/<name>`) or validated path.
 pub fn umount_image(target: &str, restricted: bool, lazy: bool) -> Result<PathBuf> {
     let mp = resolve_umount_target(target, restricted)?;
-    let flags = if lazy {
-        UnmountFlags::DETACH
-    } else {
-        UnmountFlags::empty()
-    };
-    unmount(&mp, flags).with_context(|| format!("unmounting {:?}", mp))?;
+    mnt_rt::unmount_path(&mp, lazy).with_context(|| format!("unmounting {:?}", mp))?;
     Ok(mp)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::Sidecar;
     use crate::sign::{sign_ref_in_cas, SignOptions};
+    use crate::store::Sidecar;
     use crate::verity::compute_verity;
     use ed25519_dalek::SigningKey;
     use rand::rngs::OsRng;
+    use std::fs;
 
     #[test]
     fn validate_mount_name_accepts_and_rejects() {

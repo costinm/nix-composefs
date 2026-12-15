@@ -1,13 +1,11 @@
 //! Standalone serverless CLI for sync, signing, and verification of composefs
 //! EROFS images and CAS objects (zero OpenSSL).
 
+#![forbid(unsafe_code)]
+
 use std::fs;
-use std::net::{SocketAddr, TcpListener};
-use std::os::fd::OwnedFd;
-use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::{ArgAction, Args, Parser, Subcommand};
@@ -23,7 +21,6 @@ use cfs_cas::verify::{
     default_efi_db_exists, resolve_verify_config, verify_bundle, VerifyConfig, VerifyInput,
 };
 use cfs_cas::verity::compute_verity;
-use composefs_sync::activate::{prepare_listener_fd, serve_listeners, take_activated_listeners};
 use composefs_sync::{
     pull, pull_multi, push, serve_stdio, PullOptions, PushOptions, RemoteTarget, ServeOptions,
 };
@@ -45,7 +42,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Serve composefs CAS refs and objects over stdio, Unix/TCP sockets, or socket activation.
+    /// Serve composefs CAS refs and objects over stdin/stdout (SSH or xinetd/`mesh-init` `Accept = true`).
     Serve(ServeArgs),
     /// Pull composefs image ref(s), sidecars, and missing CAS objects from a remote peer or OCI registry.
     Pull(PullArgs),
@@ -72,35 +69,18 @@ struct VerifyArgs {
     #[arg(long)]
     verify_db: bool,
 
-    /// EFI variables directory used with `--verify-db` or `--verify-initos`.
+    /// EFI variables directory used with `--verify-db`.
     #[arg(long, value_name = "DIR")]
     efi_path: Option<PathBuf>,
 
     /// X.509 certificate file (DER or PEM) to verify `.<key-id>.db.sig` or `.db.sig` (repeatable).
     #[arg(long = "cert", value_name = "PATH", action = ArgAction::Append)]
     certs: Vec<PathBuf>,
-
-    /// Run `initos verify` on the staged EROFS image and sidecars before accepting objects.
-    #[arg(long)]
-    verify_initos: bool,
-
-    /// Path to the `initos` binary (implies `--verify-initos`).
-    #[arg(long, value_name = "PATH")]
-    initos_bin: Option<PathBuf>,
-
-    /// External verification command invoked on staged EROFS + sidecars.
-    #[arg(long)]
-    verify_cmd: Option<String>,
 }
 
 impl VerifyArgs {
     fn has_explicit_cli_verifier(&self) -> bool {
-        !self.pub_keys.is_empty()
-            || self.verify_db
-            || !self.certs.is_empty()
-            || self.verify_initos
-            || self.initos_bin.is_some()
-            || self.verify_cmd.is_some()
+        !self.pub_keys.is_empty() || self.verify_db || !self.certs.is_empty()
     }
 }
 
@@ -129,25 +109,9 @@ struct ServeArgs {
     #[command(flatten)]
     verify: VerifyArgs,
 
-    /// Speak CFSSYNC1 directly on stdin/stdout (forced, ignoring socket activation).
-    #[arg(long, conflicts_with_all = ["listen_unix", "listen_tcp"])]
+    /// Speak CFSSYNC1 directly on stdin/stdout (default; accepted for SSH compatibility).
+    #[arg(long)]
     stdio: bool,
-
-    /// Bind and serve on a Unix-domain stream socket.
-    #[arg(long, value_name = "PATH", conflicts_with_all = ["stdio", "listen_tcp"])]
-    listen_unix: Option<PathBuf>,
-
-    /// Bind and serve on a TCP socket address.
-    #[arg(long, value_name = "ADDR", conflicts_with_all = ["stdio", "listen_unix"])]
-    listen_tcp: Option<SocketAddr>,
-
-    /// Exit cleanly after this many idle seconds with zero active connections (0 = never exit).
-    #[arg(long, default_value_t = 30)]
-    idle_timeout: u64,
-
-    /// Maximum concurrent client sessions in listener mode.
-    #[arg(long, default_value_t = 16)]
-    max_connections: usize,
 }
 
 #[derive(Args)]
@@ -182,10 +146,6 @@ struct PullArgs {
     #[arg(long)]
     remote_cmd: Option<String>,
 
-    /// Run an explicit local transport command (`/bin/sh -c <CMD>`) instead of SSH/socket.
-    #[arg(long)]
-    exec: Option<String>,
-
     /// Extra option passed to `ssh` (repeatable).
     #[arg(long = "ssh-opt", action = ArgAction::Append)]
     ssh_opts: Vec<String>,
@@ -213,7 +173,7 @@ struct PullArgs {
 #[derive(Args)]
 struct PushArgs {
     /// Target `REMOTE/REF`, bare `REF` (using config `remote`), or `REMOTE` when `--image` is given.
-    #[arg(value_name = "TARGET", required_unless_present_any = ["exec", "image"])]
+    #[arg(value_name = "TARGET", required_unless_present = "image")]
     target: Option<String>,
 
     /// Legacy explicit local image ref name (`cfs-sync push REMOTE --image REF`).
@@ -235,10 +195,6 @@ struct PushArgs {
     /// Override the remote command executed over SSH.
     #[arg(long)]
     remote_cmd: Option<String>,
-
-    /// Run an explicit local transport command (`/bin/sh -c <CMD>`) instead of SSH/socket.
-    #[arg(long)]
-    exec: Option<String>,
 
     /// Extra option passed to `ssh` (repeatable).
     #[arg(long = "ssh-opt", action = ArgAction::Append)]
@@ -368,9 +324,6 @@ fn build_verify_config(
         verify_db: args.verify_db,
         efi_path: args.efi_path.clone(),
         certs: args.certs.clone(),
-        verify_initos: args.verify_initos,
-        initos_bin: args.initos_bin.clone(),
-        verify_cmd: args.verify_cmd.clone(),
     };
     resolve_verify_config(cas, &input, cfg, cli_unsigned, enforce_default_verify)
 }
@@ -387,6 +340,7 @@ fn run_serve(cas: PathBuf, args: ServeArgs) -> Result<()> {
     let insecure = args.unsigned || cfg.unsigned.unwrap_or(false) || cfg.insecure.unwrap_or(false);
     let verify = build_verify_config(&cas, &args.verify, &cfg, false, false)?;
     let read_only = !args.allow_push;
+    let _ = args.stdio;
 
     let opts = ServeOptions {
         cas,
@@ -395,30 +349,8 @@ fn run_serve(cas: PathBuf, args: ServeArgs) -> Result<()> {
         verify_existing: args.verify_existing,
         insecure,
         verify,
-        idle_timeout: (args.idle_timeout > 0).then(|| Duration::from_secs(args.idle_timeout)),
-        max_connections: args.max_connections,
     };
 
-    if args.stdio {
-        return serve_stdio(opts);
-    }
-    if let Some(path) = args.listen_unix {
-        let listener = UnixListener::bind(&path)
-            .with_context(|| format!("binding unix socket {:?}", path))?;
-        let fd = prepare_listener_fd(OwnedFd::from(listener))?;
-        return serve_listeners(vec![fd], opts);
-    }
-    if let Some(addr) = args.listen_tcp {
-        let listener =
-            TcpListener::bind(addr).with_context(|| format!("binding tcp address {addr}"))?;
-        let fd = prepare_listener_fd(OwnedFd::from(listener))?;
-        return serve_listeners(vec![fd], opts);
-    }
-
-    let listeners = take_activated_listeners()?;
-    if !listeners.is_empty() {
-        return serve_listeners(listeners, opts);
-    }
     serve_stdio(opts)
 }
 
@@ -437,14 +369,12 @@ fn split_target_spec(
     spec: &str,
     explicit_remote: Option<&str>,
     default_remote: Option<&str>,
-    exec_cmd: Option<&str>,
     remote_cas: Option<PathBuf>,
     remote_cmd: Option<String>,
     ssh_opts: Vec<String>,
 ) -> Result<(RemoteTarget, String)> {
-    if exec_cmd.is_some() || explicit_remote.is_some() {
-        let target =
-            RemoteTarget::parse(explicit_remote, exec_cmd, remote_cas, remote_cmd, ssh_opts)?;
+    if let Some(remote) = explicit_remote {
+        let target = RemoteTarget::parse(Some(remote), remote_cas, remote_cmd, ssh_opts)?;
         let is_oci = matches!(target, RemoteTarget::Oci { .. });
         return Ok((target, normalize_pull_image(spec, is_oci)));
     }
@@ -463,7 +393,7 @@ fn split_target_spec(
             !ref_part.is_empty() && !base.ends_with(":/"),
             "OCI target {spec:?} must include an image name (`<base>/<image>[:tag]`)"
         );
-        let target = RemoteTarget::parse(Some(base), None, remote_cas, remote_cmd, ssh_opts)?;
+        let target = RemoteTarget::parse(Some(base), remote_cas, remote_cmd, ssh_opts)?;
         return Ok((target, normalize_pull_image(ref_part, true)));
     }
 
@@ -472,7 +402,7 @@ fn split_target_spec(
             format!("ssh:// target without `--image` must be `ssh://[user@]host[:port]/<ref>`: {spec:?}")
         })?;
         let remote = format!("ssh://{authority}");
-        let target = RemoteTarget::parse(Some(&remote), None, remote_cas, remote_cmd, ssh_opts)?;
+        let target = RemoteTarget::parse(Some(&remote), remote_cas, remote_cmd, ssh_opts)?;
         return Ok((target, normalize_pull_image(ref_part, false)));
     }
 
@@ -481,7 +411,7 @@ fn split_target_spec(
             format!("tcp:// target without `--image` must be `tcp://host:port/<ref>`: {spec:?}")
         })?;
         let remote = format!("tcp://{authority}");
-        let target = RemoteTarget::parse(Some(&remote), None, remote_cas, remote_cmd, ssh_opts)?;
+        let target = RemoteTarget::parse(Some(&remote), remote_cas, remote_cmd, ssh_opts)?;
         return Ok((target, normalize_pull_image(ref_part, false)));
     }
 
@@ -489,10 +419,10 @@ fn split_target_spec(
         ensure!(!head.is_empty() && !tail.is_empty(), "invalid target {spec:?}");
         if (head.contains('.') || head.contains(':')) && !head.contains('@') && tail.contains('/') {
             let (base, ref_part) = spec.rsplit_once('/').expect("checked `/`");
-            let target = RemoteTarget::parse(Some(base), None, remote_cas, remote_cmd, ssh_opts)?;
+            let target = RemoteTarget::parse(Some(base), remote_cas, remote_cmd, ssh_opts)?;
             return Ok((target, normalize_pull_image(ref_part, true)));
         }
-        let target = RemoteTarget::parse(Some(head), None, remote_cas, remote_cmd, ssh_opts)?;
+        let target = RemoteTarget::parse(Some(head), remote_cas, remote_cmd, ssh_opts)?;
         return Ok((target, normalize_pull_image(tail, false)));
     }
 
@@ -501,7 +431,7 @@ fn split_target_spec(
             "no pull remote specified for {spec:?}; pass `HOST/{spec}`, `--remote <REMOTE>`, or set `remote = ...` in config"
         )
     })?;
-    let target = RemoteTarget::parse(Some(remote), None, remote_cas, remote_cmd, ssh_opts)?;
+    let target = RemoteTarget::parse(Some(remote), remote_cas, remote_cmd, ssh_opts)?;
     let is_oci = matches!(target, RemoteTarget::Oci { .. });
     Ok((target, normalize_pull_image(spec, is_oci)))
 }
@@ -528,7 +458,6 @@ fn run_pull(cas: PathBuf, args: PullArgs) -> Result<()> {
             .or(default_remote.as_deref());
         let target = RemoteTarget::parse(
             remote,
-            args.exec.as_deref(),
             remote_cas,
             args.remote_cmd.clone(),
             ssh_opts,
@@ -546,7 +475,6 @@ fn run_pull(cas: PathBuf, args: PullArgs) -> Result<()> {
                 spec,
                 explicit_remote,
                 default_remote.as_deref(),
-                args.exec.as_deref(),
                 remote_cas.clone(),
                 args.remote_cmd.clone(),
                 ssh_opts.clone(),
@@ -609,7 +537,6 @@ fn run_push(cas: PathBuf, args: PushArgs) -> Result<()> {
         let remote = args.target.as_deref().or(default_remote.as_deref());
         let t = RemoteTarget::parse(
             remote,
-            args.exec.as_deref(),
             remote_cas,
             args.remote_cmd,
             ssh_opts,
@@ -624,7 +551,6 @@ fn run_push(cas: PathBuf, args: PushArgs) -> Result<()> {
             spec,
             explicit_remote,
             default_remote.as_deref(),
-            args.exec.as_deref(),
             remote_cas,
             args.remote_cmd,
             ssh_opts,
@@ -736,7 +662,7 @@ fn run_verify(cas: PathBuf, args: VerifyCmdArgs) -> Result<()> {
         bail!("composefs ref or image {:?} not found", args.target);
     };
 
-    verify_bundle(&vcfg, &label, &bundle, cas.is_dir().then_some(cas.as_path()))?;
+    verify_bundle(&vcfg, &bundle)?;
     println!(
         "verify: ok ref={:?} digest={} sidecars={}",
         label,
@@ -768,8 +694,6 @@ fn run_mount(cli_cas: Option<PathBuf>, args: MountArgs) -> Result<()> {
             verify_db: cfg.verify_db.unwrap_or(false),
             efi_path: cfg.efi_path,
             certs: cfg.certs,
-            initos_bin: None,
-            verify_cmd: None,
         };
         if !verify.is_enabled() {
             if default_efi_db_exists(verify.efi_path.as_deref()) {

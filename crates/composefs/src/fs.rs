@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     ffi::{CStr, OsStr},
     fs::File,
-    io::BufRead,
+    io::{ErrorKind, Read as _, Write as _},
     mem::MaybeUninit,
     os::unix::ffi::OsStrExt,
     path::PathBuf,
@@ -33,7 +33,7 @@ use zerocopy::IntoBytes;
 
 use crate::{
     INLINE_CONTENT_MAX_V0,
-    fsverity::{FsVerityHashValue, FsVerityHasher},
+    fsverity::{FsVerityDigest, FsVerityHashValue, FsVerityHasher},
     generic_tree,
     shared_internals::IO_BUF_CAPACITY,
     tree::{FileSystem, RegularFile},
@@ -71,19 +71,15 @@ pub struct FlatDigestStore {
     /// Open directory fd for the store root.
     root: Arc<OwnedFd>,
     semaphore: Arc<Semaphore>,
-    /// If true, fall back to userspace hashing when kernel fs-verity is
-    /// unavailable (e.g. tmpfs, overlayfs).
-    insecure: bool,
 }
 
 impl FlatDigestStore {
     /// Open or create a flat digest store at `path`.
     ///
     /// `concurrency` controls how many concurrent object writes are permitted.
-    /// `insecure` enables userspace-hashing fallback when fs-verity is unavailable
-    /// (e.g. on tmpfs or overlayfs). Set to `true` for CLI use where the filesystem
-    /// may not support verity; set to `false` for strict security requirements.
-    pub fn open(path: &std::path::Path, concurrency: usize, insecure: bool) -> Result<Self> {
+    /// Objects are hashed in userspace and linked atomically without kernel
+    /// fs-verity ioctls.
+    pub fn open(path: &std::path::Path, concurrency: usize) -> Result<Self> {
         use rustix::fs::{Mode, mkdirat};
 
         match mkdirat(CWD, path, Mode::from_raw_mode(0o755)) {
@@ -105,71 +101,48 @@ impl FlatDigestStore {
         Ok(Self {
             root: Arc::new(root),
             semaphore: Arc::new(Semaphore::new(concurrency)),
-            insecure,
         })
     }
 }
 
-impl<ObjectID: FsVerityHashValue> ObjectStore<ObjectID> for FlatDigestStore {
+impl<ObjectID: FsVerityDigest> ObjectStore<ObjectID> for FlatDigestStore {
     fn ensure_object_from_fd(&self, fd: OwnedFd, size: u64) -> Result<ObjectID> {
-        use crate::fsverity::{EnableVerityError, enable_verity_maybe_copy, measure_verity};
-        use std::io::BufRead as _;
-
         // 1. Create an anonymous O_TMPFILE in the store root.
         //    No name collision possible; invisible until linked.
         let tmpfile_fd = create_tmpfile_in(self.root.as_fd())
             .context("Creating O_TMPFILE in flat digest store")?;
 
-        // 2. Stream from source fd into tmpfile (no in-memory buffering).
-        let mut src = std::io::BufReader::with_capacity(IO_BUF_CAPACITY, File::from(fd));
+        // 2. Stream from source fd into tmpfile while computing the fs-verity
+        //    Merkle digest in userspace in a single pass.
+        let mut src = File::from(fd);
         let mut dst = File::from(tmpfile_fd.try_clone().context("Cloning tmpfile fd")?);
-        let copied = std::io::copy(&mut src, &mut dst).context("Copying object data to tmpfile")?;
+        let mut hasher = FsVerityHasher::<ObjectID>::new();
+        let mut buf = [0u8; IO_BUF_CAPACITY];
+        let mut copied = 0u64;
+        loop {
+            let n = match src.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e).context("Reading object data"),
+            };
+            dst.write_all(&buf[..n])
+                .context("Copying object data to tmpfile")?;
+            hasher.write_all(&buf[..n]).expect("infallible write");
+            copied += n as u64;
+        }
         ensure!(
             copied == size,
             "object size mismatch: expected {size}, copied {copied}"
         );
+        let id: ObjectID = hasher.digest();
         drop(dst);
 
-        // 3. Reopen as read-only (kernel requires no writable fds to enable verity).
+        // 3. Reopen as read-only before linking.
         let ro_fd =
             reopen_tmpfile_ro(File::from(tmpfile_fd)).context("Reopening tmpfile as read-only")?;
 
-        // 4. Enable kernel fs-verity (kernel reads and hashes the file for us).
-        let (ro_fd, verity_enabled) =
-            match enable_verity_maybe_copy::<ObjectID>(self.root.as_fd(), ro_fd.as_fd()) {
-                Ok(None) => (ro_fd, true),
-                Ok(Some(new_fd)) => (new_fd, true),
-                Err(EnableVerityError::AlreadyEnabled) => (ro_fd, true),
-                Err(EnableVerityError::FilesystemNotSupported) if self.insecure => (ro_fd, false),
-                Err(e) => {
-                    return Err(anyhow::anyhow!(e)).context("Enabling verity on object tmpfile");
-                }
-            };
-
-        // 5. Get the digest — from the kernel (fast) or userspace fallback.
-        let id: ObjectID = if verity_enabled {
-            measure_verity(&ro_fd).context("Measuring verity digest after enable")?
-        } else {
-            // Insecure fallback: re-read the tmpfile to compute the digest.
-            let mut reader = std::io::BufReader::with_capacity(
-                IO_BUF_CAPACITY,
-                File::from(ro_fd.try_clone().context("Cloning ro_fd for digest")?),
-            );
-            let mut hasher = FsVerityHasher::<ObjectID>::new();
-            loop {
-                let buf = reader.fill_buf().context("Reading tmpfile for digest")?;
-                if buf.is_empty() {
-                    break;
-                }
-                let chunk = &buf[..buf.len().min(FsVerityHasher::<ObjectID>::BLOCK_SIZE)];
-                hasher.add_block(chunk);
-                let n = chunk.len();
-                reader.consume(n);
-            }
-            hasher.digest()
-        };
-
-        // 6. Derive flat path: XX/rest-of-hex (C-compatible layout).
+        // 4. Derive flat path: XX/rest-of-hex (C-compatible layout).
         let obj_path = id.to_object_pathname();
         let slash = obj_path
             .find('/')
@@ -177,7 +150,7 @@ impl<ObjectID: FsVerityHashValue> ObjectStore<ObjectID> for FlatDigestStore {
         let dir_name = &obj_path[..slash];
         let file_name = &obj_path[slash + 1..];
 
-        // 7. Create XX/ subdirectory if needed.
+        // 5. Create XX/ subdirectory if needed.
         match mkdirat(self.root.as_fd(), dir_name, Mode::from_raw_mode(0o755)) {
             Ok(()) | Err(rustix::io::Errno::EXIST) => {}
             Err(e) => {
@@ -186,7 +159,7 @@ impl<ObjectID: FsVerityHashValue> ObjectStore<ObjectID> for FlatDigestStore {
             }
         }
 
-        // 8. Open the XX/ subdirectory for use as linkat target.
+        // 6. Open the XX/ subdirectory for use as linkat target.
         let subdir = openat(
             self.root.as_fd(),
             dir_name,
@@ -195,7 +168,7 @@ impl<ObjectID: FsVerityHashValue> ObjectStore<ObjectID> for FlatDigestStore {
         )
         .with_context(|| format!("Opening digest store subdirectory {dir_name:?}"))?;
 
-        // 9. Atomically link the tmpfile into its final content-addressed path.
+        // 7. Atomically link the tmpfile into its final content-addressed path.
         //    EEXIST means another writer already stored the same object — fine.
         match linkat(
             CWD,
@@ -282,7 +255,7 @@ fn set_file_contents(
 /// which correctly reads xattrs from symlinks themselves.
 ///
 /// See <https://gist.github.com/allisonkarlitskaya/7a80f2ebb3314d80f45c653a1ba0e398>
-fn read_xattrs(fd: &OwnedFd) -> Result<BTreeMap<Box<OsStr>, Box<[u8]>>> {
+pub fn read_xattrs(fd: &OwnedFd) -> Result<BTreeMap<Box<OsStr>, Box<[u8]>>> {
     let filename = proc_self_fd(fd);
 
     let mut xattrs = BTreeMap::new();
@@ -580,29 +553,6 @@ fn resolve_pending_file<ObjectID: FsVerityHashValue>(
     }
 }
 
-/// Compute fsverity digest by streaming from a file descriptor.
-///
-/// Reads data in block-sized chunks, feeding each to the incremental
-/// hasher. Never holds more than one block in memory.
-fn compute_verity_from_fd<ObjectID: FsVerityHashValue>(source: OwnedFd) -> Result<ObjectID> {
-    let mut reader = std::io::BufReader::with_capacity(IO_BUF_CAPACITY, File::from(source));
-    let mut hasher = FsVerityHasher::<ObjectID>::new();
-
-    loop {
-        let buf = reader
-            .fill_buf()
-            .context("Reading from fd for verity computation")?;
-        if buf.is_empty() {
-            break;
-        }
-        let chunk_size = buf.len().min(FsVerityHasher::<ObjectID>::BLOCK_SIZE);
-        hasher.add_block(&buf[..chunk_size]);
-        reader.consume(chunk_size);
-    }
-
-    Ok(hasher.digest())
-}
-
 pub use crate::generic_tree::{CONTAINER_XATTR_ALLOWLIST, is_allowed_container_xattr};
 
 // ---------------------------------------------------------------------------
@@ -672,7 +622,7 @@ impl<ObjectID: FsVerityHashValue> Default for ReadFilesystemOpts<ObjectID> {
 /// Supply an [`ObjectStore`] (e.g. [`FlatDigestStore`]) in [`ReadFilesystemOpts`]
 /// to store external objects while scanning, or leave `store` as `None` to
 /// compute fs-verity digests without writing to disk.
-pub async fn read_filesystem_with_opts<ObjectID: FsVerityHashValue>(
+pub async fn read_filesystem_with_opts<ObjectID: FsVerityDigest>(
     dirfd: OwnedFd,
     path: PathBuf,
     opts: ReadFilesystemOpts<ObjectID>,
@@ -688,7 +638,7 @@ pub async fn read_filesystem_with_opts<ObjectID: FsVerityHashValue>(
     .await
 }
 
-async fn read_filesystem_impl<ObjectID: FsVerityHashValue>(
+async fn read_filesystem_impl<ObjectID: FsVerityDigest>(
     dirfd: OwnedFd,
     path: PathBuf,
     store: Option<Arc<dyn ObjectStore<ObjectID>>>,
@@ -764,7 +714,8 @@ async fn read_filesystem_impl<ObjectID: FsVerityHashValue>(
                             let id = if let Some(store) = store {
                                 store.ensure_object_from_fd(fd, size)?
                             } else {
-                                compute_verity_from_fd::<ObjectID>(fd)?
+                                crate::fsverity::compute_verity_from_fd::<ObjectID>(&fd, Some(size))
+                                    .context("Computing verity digest")?
                             };
                             Ok(TaskResult::Verity(key, id))
                         });
@@ -833,7 +784,7 @@ mod tests {
 
         let td = tempfile::tempdir()?;
         let store_path = td.path().join("store");
-        let store = FlatDigestStore::open(&store_path, 1, true)?;
+        let store = FlatDigestStore::open(&store_path, 1)?;
 
         // Store a small piece of content.
         let content = b"hello, flat digest store!";

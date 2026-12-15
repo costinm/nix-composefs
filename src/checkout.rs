@@ -9,29 +9,28 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{BufReader, ErrorKind, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{bail, ensure, Context, Result};
+use cfs_cas::store::replace_symlinkat;
 use composefs::digest::{Digest, Sha256};
 use composefs::erofs::reader::erofs_to_filesystem;
-use composefs::fsverity::{
-    enable_verity_with_retry, measure_verity, measure_verity_with_fallback, Algorithm,
-    EnableVerityError, FsVerityHashValue, MeasureVerityError, Sha256HashValue,
-};
 use composefs::generic_tree::{Directory, Inode, Leaf, LeafContent};
 use composefs::repository::read_repo_algorithm;
 use composefs::tree::{FileSystem, RegularFile};
+use fs_verity::{
+    enable_verity_with_temp_write, measure_verity, measure_verity_with_fallback, Algorithm,
+    EnableVerityError, FsVerityHashValue, MeasureVerityError, Sha256HashValue,
+};
 use rustix::fs::{
     fchmod, fstat, linkat, mkdirat, open, openat, renameat, unlinkat, AtFlags, Mode, OFlags,
 };
 use rustix::io::Errno;
-use rustix::process::geteuid;
 
-use crate::build::replace_symlinkat;
 use crate::store::StorePath;
 
 const IO_BUF_SIZE: usize = 64 * 1024;
@@ -470,7 +469,7 @@ fn materialize_external_file(
         }
     }
 
-    ensure_object_verity(&obj_fd, &st, target_mode, &obj_rel, id, require_verity, report)?;
+    ensure_object_verity(&obj_fd, target_mode, &obj_rel, id, require_verity, report)?;
 
     match unlinkat(dir_fd, name, AtFlags::empty()) {
         Ok(()) | Err(Errno::NOENT) => {}
@@ -491,7 +490,6 @@ fn materialize_external_file(
 
 fn ensure_object_verity(
     obj_fd: &OwnedFd,
-    st: &rustix::fs::Stat,
     target_mode: u32,
     obj_rel: &str,
     expected_id: &Sha256HashValue,
@@ -511,27 +509,8 @@ fn ensure_object_verity(
             Ok(())
         }
         Err(MeasureVerityError::VerityMissing) => {
-            let enable_res = match enable_verity_with_retry::<Sha256HashValue>(obj_fd) {
-                Err(EnableVerityError::Io(ref io_err))
-                    if io_err.kind() == ErrorKind::PermissionDenied
-                        && (st.st_uid as u32) == geteuid().as_raw()
-                        && (target_mode & 0o200) == 0 =>
-                {
-                    if fchmod(obj_fd, Mode::from_raw_mode(target_mode | 0o200)).is_ok() {
-                        let retry = enable_verity_with_retry::<Sha256HashValue>(obj_fd);
-                        let restore_res = fchmod(obj_fd, Mode::from_raw_mode(target_mode));
-                        if retry.is_ok() || matches!(retry, Err(EnableVerityError::AlreadyEnabled)) {
-                            restore_res.with_context(|| {
-                                format!("restoring mode on CAS object {}", obj_rel)
-                            })?;
-                        }
-                        retry
-                    } else {
-                        enable_verity_with_retry::<Sha256HashValue>(obj_fd)
-                    }
-                }
-                other => other,
-            };
+            let enable_res =
+                enable_verity_with_temp_write::<Sha256HashValue>(obj_fd, Some(target_mode));
             match enable_res {
                 Ok(()) | Err(EnableVerityError::AlreadyEnabled) => {
                     let measured = measure_verity::<Sha256HashValue>(obj_fd)

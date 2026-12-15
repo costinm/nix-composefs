@@ -175,16 +175,16 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64",
+ "cfs-sig",
+ "composefs",
  "ed25519-dalek",
+ "fs-verity",
  "fval",
  "hex",
+ "mnt-rt",
  "rand",
- "rsa",
  "rustix",
- "serde_json",
- "sha2",
  "tempfile",
- "x509-cert",
 ]
 
 [[package]]
@@ -229,6 +229,22 @@ dependencies = [
  "tar",
  "tempfile",
  "zstd",
+]
+
+[[package]]
+name = "cfs-sig"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "ed25519-dalek",
+ "hex",
+ "rand",
+ "rsa",
+ "rustix",
+ "sha2",
+ "tempfile",
+ "x509-cert",
 ]
 
 [[package]]
@@ -282,12 +298,11 @@ name = "composefs"
 version = "0.9.2"
 dependencies = [
  "anyhow",
- "composefs-ioctls",
+ "fs-verity",
  "hex",
  "rustix",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "thiserror",
  "tokio",
@@ -486,6 +501,21 @@ name = "flagset"
 version = "0.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7ac824320a75a52197e8f2d787f6a38b6718bb6897a35142d749af3c0e8f4fe"
+
+[[package]]
+name = "fs-verity"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "composefs-ioctls",
+ "hex",
+ "rustix",
+ "serde",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "zerocopy",
+]
 
 [[package]]
 name = "futures-core"
@@ -740,6 +770,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mnt-rt"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+]
+
+[[package]]
 name = "nix-composefs"
 version = "0.1.0"
 dependencies = [
@@ -750,6 +787,7 @@ dependencies = [
  "composefs",
  "composefs-sync",
  "ed25519-dalek",
+ "fs-verity",
  "hex",
  "rand",
  "rsa",

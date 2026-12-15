@@ -18,8 +18,6 @@ fn router(cas: &Path, cache: &Path) -> Router {
         generation: Default::default(),
         manifest_work: Arc::new(Semaphore::new(4)),
         streams: Arc::new(Semaphore::new(4)),
-        idle: IdleTracker::default(),
-        _cache_lock: File::open(cache).unwrap(),
     }))
 }
 

@@ -5,16 +5,22 @@ edition = "2021"
 description = "OpenSSL-free CFS/EROFS CAS store, fs-verity, fval index, signing, verification, and kernel mounting"
 license = "MIT"
 
+[features]
+default = []
+mount = ["dep:mnt-rt"]
+
 [dependencies]
 anyhow = { version = "1", default-features = false }
 base64 = { version = "0.22", features = ["std"] }
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "rand_core", "pkcs8"] }
+cfs-sig = { path = "../cfs-sig", features = ["sign"] }
+composefs = { path = "../composefs", default-features = false, features = ["repository"] }
+fs-verity = { path = "../fs-verity", features = ["merkle", "ioctl"] }
 fval = { git = "https://github.com/costinm/fval", default-features = false, features = ["alloc"] }
 hex = "0.4"
-rand = "0.8"
-rsa = { version = "0.9.6", default-features = false }
-rustix = { version = "1", default-features = false, features = ["fs", "mount", "net", "process", "std"] }
-serde_json = "1"
-sha2 = { version = "0.10", features = ["std", "oid"] }
+mnt-rt = { path = "../mnt-rt", optional = true }
+rustix = { version = "1", default-features = false, features = ["fs", "process", "std"] }
 tempfile = "3"
-x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+ed25519-dalek = { version = "2", features = ["std", "rand_core"] }
+rand = "0.8"

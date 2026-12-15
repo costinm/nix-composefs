@@ -4,6 +4,8 @@
 //! composefs-rs's flat fs-verity digest store (copy/reflink, in-place, or direct
 //! `--no-copy` source indexing), and emits a V1 EROFS composefs image.
 
+#![forbid(unsafe_code)]
+
 pub mod build;
 pub mod checkout;
 pub mod gc;

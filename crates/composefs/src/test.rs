@@ -38,8 +38,3 @@ static TMPDIR: LazyLock<OsString> = LazyLock::new(|| {
 pub fn tempdir() -> TempDir {
     TempDir::with_prefix_in("composefs-test-", TMPDIR.as_os_str()).unwrap()
 }
-
-#[cfg(test)]
-pub(crate) fn tempfile() -> std::fs::File {
-    tempfile::tempfile_in(TMPDIR.as_os_str()).unwrap()
-}

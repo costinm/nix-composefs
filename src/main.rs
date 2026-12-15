@@ -1,6 +1,8 @@
 //! Build, inspect, and check out composefs V1 EROFS images for Nix closures
 //! and directory trees (`nix-cfs`).
 
+#![forbid(unsafe_code)]
+
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 

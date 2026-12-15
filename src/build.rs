@@ -12,41 +12,39 @@
 //!      image into `objects/xx/<digest>`, linked at `images/<digest>`
 //!      and `images/refs/<image>`. No `meta.json` is required or created.
 
-use std::collections::{BTreeMap, HashSet};
-use std::ffi::{CStr, OsStr, OsString};
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::mem::MaybeUninit;
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{bail, ensure, Context, Result};
+use cfs_cas::index::{IndexedSource, ObjectIndex, SourceRecord, SourcesIndex};
+use cfs_cas::store::{replace_symlinkat, validate_ref_name};
 use composefs::erofs::writer::{mkfs_erofs_with_redirect, RedirectMode, ValidatedFileSystem};
 use composefs::fs::{
-    read_filesystem_with_opts, FlatDigestStore, HardlinkBehavior, ObjectStore, ReadFilesystemOpts,
-};
-use composefs::fsverity::{
-    compute_verity, measure_verity_opt, Algorithm, FsVerityHashValue, FsVerityHasher,
-    Sha256HashValue,
+    read_filesystem_with_opts, read_xattrs, FlatDigestStore, HardlinkBehavior, ObjectStore,
+    ReadFilesystemOpts,
 };
 use composefs::generic_tree::{Directory, Inode, Leaf, LeafContent, LeafId, Stat};
 use composefs::repository::read_repo_algorithm;
 use composefs::tree::{FileSystem, RegularFile};
+use fs_verity::{
+    compute_verity, compute_verity_from_fd, measure_verity_opt, Algorithm, FsVerityHashValue,
+    Sha256HashValue,
+};
 use rustix::fs::{
-    fchmod, flock, fstat, getxattr, ioctl_ficlone, linkat, listxattr, mkdirat, open, openat,
-    readlinkat, renameat, statat, symlinkat, unlinkat, AtFlags, FileType, FlockOperation, Mode,
-    OFlags,
+    fchmod, flock, fstat, ioctl_ficlone, linkat, mkdirat, open, openat, renameat, statat, unlinkat,
+    AtFlags, FileType, FlockOperation, Mode, OFlags,
 };
 use rustix::io::Errno;
 use rustix::process::geteuid;
 use tokio::sync::Semaphore;
-
-use cfs_cas::index::{IndexedSource, ObjectIndex, SourceRecord, SourcesIndex};
 
 use crate::inplace::{scan_completion_in_place, scan_source_dir_in_place, InPlaceStats};
 use crate::store::StorePath;
@@ -114,33 +112,6 @@ pub struct BuildReport {
     pub elapsed_ms: u64,
 }
 
-fn compute_verity_from_fd(fd: &OwnedFd, size: u64) -> Result<Sha256HashValue> {
-    if let Some(id) = measure_verity_opt::<Sha256HashValue>(fd)? {
-        return Ok(id);
-    }
-    let mut reader = BufReader::with_capacity(
-        64 * 1024,
-        File::from(fd.try_clone().context("cloning fd for fs-verity hash")?),
-    );
-    let mut hasher = FsVerityHasher::<Sha256HashValue>::new();
-    let mut total = 0u64;
-    loop {
-        let buf = reader.fill_buf().context("reading object for digest")?;
-        if buf.is_empty() {
-            break;
-        }
-        let chunk_len = buf.len().min(FsVerityHasher::<Sha256HashValue>::BLOCK_SIZE);
-        hasher.add_block(&buf[..chunk_len]);
-        total += chunk_len as u64;
-        reader.consume(chunk_len);
-    }
-    ensure!(
-        total == size,
-        "object size mismatch: expected {size}, read {total}"
-    );
-    Ok(hasher.digest())
-}
-
 struct DirectIndexStore {
     existing: SourcesIndex,
     records: Mutex<Vec<SourceRecord>>,
@@ -202,7 +173,8 @@ impl ObjectStore<Sha256HashValue> for DirectIndexStore {
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
             (Sha256HashValue::from(cached), cached)
         } else {
-            let id = compute_verity_from_fd(&fd, size)?;
+            let id = compute_verity_from_fd::<Sha256HashValue>(&fd, Some(size))
+                .context("computing fs-verity digest")?;
             let mut raw = [0u8; 32];
             hex::decode_to_slice(id.to_hex(), &mut raw)
                 .expect("Sha256HashValue::to_hex always yields 32 bytes");
@@ -299,7 +271,11 @@ impl ReflinkObjectStore {
 
 impl ObjectStore<Sha256HashValue> for ReflinkObjectStore {
     fn ensure_object_from_fd(&self, fd: OwnedFd, size: u64) -> Result<Sha256HashValue> {
-        let id = compute_verity_from_fd(&fd, size)?;
+        let id = match measure_verity_opt::<Sha256HashValue>(&fd)? {
+            Some(id) => id,
+            None => compute_verity_from_fd::<Sha256HashValue>(&fd, Some(size))
+                .context("computing fs-verity digest")?,
+        };
 
         let obj_path = id.to_object_pathname();
         if statat(self.root.as_fd(), &obj_path, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
@@ -660,11 +636,10 @@ fn prepare_cas_and_runtime(
         }
     }
 
-    // Builders compute fs-verity digests in userspace when kernel fs-verity is
-    // unavailable (insecure = true). Receivers validate digests and enable
-    // kernel fs-verity on import/checkout.
+    // Builders compute fs-verity digests in userspace. Receivers validate
+    // digests and enable kernel fs-verity on import/checkout.
     let cas = Arc::new(
-        FlatDigestStore::open(&objects_dir, threads.max(1), true)
+        FlatDigestStore::open(&objects_dir, threads.max(1))
             .with_context(|| format!("opening digest store {:?}", objects_dir))?,
     );
 
@@ -840,24 +815,6 @@ fn collect_tree_stats(
             },
         }
     }
-}
-
-fn validate_ref_name(name: &str) -> Result<Vec<String>> {
-    ensure!(!name.is_empty(), "image ref name cannot be empty");
-    let mut parts = Vec::new();
-    for component in Path::new(name).components() {
-        match component {
-            Component::Normal(p) => {
-                let s = p
-                    .to_str()
-                    .with_context(|| format!("image ref name is not valid UTF-8: {name:?}"))?;
-                parts.push(s.to_owned());
-            }
-            _ => bail!("invalid image ref name: {name:?}"),
-        }
-    }
-    ensure!(!parts.is_empty(), "invalid image ref name: {name:?}");
-    Ok(parts)
 }
 
 fn write_image_direct(
@@ -1040,35 +997,6 @@ fn link_ref_to_image_id(
     Ok(())
 }
 
-pub(crate) fn replace_symlinkat(target: &Path, dirfd: impl AsFd, name: &Path) -> Result<()> {
-    match symlinkat(target, &dirfd, name) {
-        Ok(()) => return Ok(()),
-        Err(Errno::EXIST) => {}
-        Err(e) => return Err(e.into()),
-    }
-
-    if let Ok(current) = readlinkat(&dirfd, name, []) {
-        if current.into_bytes() == target.as_os_str().as_bytes() {
-            return Ok(());
-        }
-    }
-
-    let tmp_name = format!(
-        ".symlink-{}-{}",
-        std::process::id(),
-        name.file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or_default()
-    );
-    let _ = unlinkat(&dirfd, &tmp_name, AtFlags::empty());
-    symlinkat(target, &dirfd, &tmp_name)?;
-    if let Err(e) = renameat(&dirfd, &tmp_name, &dirfd, name) {
-        let _ = unlinkat(&dirfd, &tmp_name, AtFlags::empty());
-        return Err(e.into());
-    }
-    Ok(())
-}
-
 /// Scan every completion entry and merge the trees under a single root.
 fn scan_completion(
     completion: &[StorePath],
@@ -1204,27 +1132,6 @@ fn scan_regular_store_entry(
         stat,
         content: LeafContent::Regular(content),
     })
-}
-
-/// Read xattrs from a descriptor without following an independently supplied
-/// path. This is the small leaf-root counterpart to composefs-rs' directory
-/// scanner, which uses the same `/proc/self/fd` pattern.
-pub(crate) fn read_xattrs(fd: &OwnedFd) -> Result<BTreeMap<Box<OsStr>, Box<[u8]>>> {
-    let proc_fd = PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
-    let mut xattrs = BTreeMap::new();
-    let mut names = [MaybeUninit::new(0); 65536];
-    let (names, _) = listxattr(&proc_fd, &mut names)?;
-
-    for name in names.split_inclusive(|c| *c == 0) {
-        let name = CStr::from_bytes_with_nul(name)?;
-        let mut value = [MaybeUninit::new(0); 65536];
-        let (value, _) = getxattr(&proc_fd, name, &mut value)?;
-        xattrs.insert(
-            Box::from(OsStr::from_bytes(name.to_bytes())),
-            Box::from(value),
-        );
-    }
-    Ok(xattrs)
 }
 
 /// Offset every leaf id in a subtree by `offset` (used when merging

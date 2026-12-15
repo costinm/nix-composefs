@@ -1,14 +1,16 @@
 use std::fs;
+use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener};
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use base64::Engine;
-use cfs_cas::activate::prepare_listener_fd;
 use cfs_cas::config::{ensure_default_config, CfsConfig};
 use cfs_cas::sign::{ensure_builder_keypair, sign_ref_in_cas, SignOptions};
 use nix_composefs::build::{build_source_dir, BuildMode, BuildOptions};
@@ -45,50 +47,110 @@ fn count_files_under(dir: &Path) -> usize {
     total
 }
 
-fn spawn_oci_server(cas: &Path, idle_timeout: u64) -> (Child, SocketAddr) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let listener_fd = prepare_listener_fd(OwnedFd::from(listener)).unwrap();
-    let raw = listener_fd.as_raw_fd();
+struct XinetdOciServer {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    acceptor: Option<JoinHandle<()>>,
+    children: Arc<Mutex<Vec<Child>>>,
+}
 
-    let mut cmd = Command::new(CFS_OCI);
-    cmd.args(["--cas"])
-        .arg(cas)
-        .args(["serve", "--idle-timeout", &idle_timeout.to_string()])
-        .env("LISTEN_FDS", "1")
-        .env_remove("LISTEN_FD")
-        .env_remove("LISTEN_PID")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    // SAFETY: runs post-fork / pre-exec with async-signal-safe fcntl/dup2 calls only.
-    unsafe {
-        cmd.pre_exec(move || {
-            let src = BorrowedFd::borrow_raw(raw);
-            if raw == 3 {
-                rustix::io::fcntl_setfd(src, rustix::io::FdFlags::empty())
-                    .map_err(std::io::Error::from)?;
-            } else {
-                let mut dst = OwnedFd::from_raw_fd(3);
-                let res = rustix::io::dup2(src, &mut dst);
-                std::mem::forget(dst);
-                res.map_err(std::io::Error::from)?;
+impl XinetdOciServer {
+    fn spawn(cas: &Path) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let cas = cas.to_path_buf();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let children: Arc<Mutex<Vec<Child>>> = Arc::new(Mutex::new(Vec::new()));
+        let children_ref = Arc::clone(&children);
+
+        let acceptor = thread::spawn(move || {
+            while !stop_flag.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let out_stream = stream.try_clone().unwrap();
+                        let fd_in = OwnedFd::from(stream);
+                        let fd_out = OwnedFd::from(out_stream);
+                        let child = Command::new(CFS_OCI)
+                            .args(["--cas"])
+                            .arg(&cas)
+                            .arg("serve")
+                            .stdin(Stdio::from(fd_in))
+                            .stdout(Stdio::from(fd_out))
+                            .stderr(Stdio::piped())
+                            .spawn()
+                            .unwrap();
+                        children_ref.lock().unwrap().push(child);
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
             }
-            Ok(())
         });
+
+        Self {
+            addr,
+            stop,
+            acceptor: Some(acceptor),
+            children,
+        }
     }
-    let srv = cmd.spawn().unwrap();
-    drop(listener_fd);
-    (srv, addr)
+
+    fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    fn shutdown_and_assert_ok(mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.acceptor.take() {
+            handle.join().unwrap();
+        }
+        let children = std::mem::take(&mut *self.children.lock().unwrap());
+        assert!(
+            !children.is_empty(),
+            "expected xinetd acceptor to spawn at least one cfs-oci serve child"
+        );
+        for child in children {
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "cfs-oci serve child exited with {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+impl Drop for XinetdOciServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.acceptor.take() {
+            let _ = handle.join();
+        }
+        if let Ok(mut children) = self.children.lock() {
+            for mut child in children.drain(..) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
 }
 
 #[test]
-fn cfs_oci_serve_socket_activation_and_idle_exit() {
+fn cfs_oci_serve_xinetd_stdio_and_concurrent_pulls() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let src_cas = root.join("src-cas");
     let dst_cas = root.join("dst-cas");
+    let dst_cas_2 = root.join("dst-cas-2");
     let checkout_dir = root.join("out");
+    let checkout_dir_2 = root.join("out-2");
 
     let tree = root.join("app-tree");
     fs::create_dir_all(&tree).unwrap();
@@ -120,48 +182,63 @@ fn cfs_oci_serve_socket_activation_and_idle_exit() {
     )
     .unwrap();
 
-    let (mut srv, addr) = spawn_oci_server(&src_cas, 1);
+    let srv = XinetdOciServer::spawn(&src_cas);
+    let addr = srv.addr();
+    let pub_key_path = src_cas.join("builder.pub");
+    let remote_url = format!("http://{addr}/cfs/app");
 
-    let pull_out = Command::new(CFS_OCI)
+    // Two concurrent pulls hitting a cold OCI cache simultaneously verify xinetd
+    // stdio serving and short-lived cache publication locks.
+    let pull1 = Command::new(CFS_OCI)
         .args(["--cas"])
         .arg(&dst_cas)
         .args(["pull", "--pub-key"])
-        .arg(src_cas.join("builder.pub"))
-        .arg(format!("http://{addr}/cfs/app"))
-        .output()
+        .arg(&pub_key_path)
+        .arg(&remote_url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    let pull2 = Command::new(CFS_OCI)
+        .args(["--cas"])
+        .arg(&dst_cas_2)
+        .args(["pull", "--pub-key"])
+        .arg(&pub_key_path)
+        .arg(&remote_url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let pull1_out = pull1.wait_with_output().unwrap();
+    let pull2_out = pull2.wait_with_output().unwrap();
     assert!(
-        pull_out.status.success(),
-        "cfs-oci pull failed: {}",
-        String::from_utf8_lossy(&pull_out.stderr)
+        pull1_out.status.success(),
+        "concurrent cfs-oci pull #1 failed: {}",
+        String::from_utf8_lossy(&pull1_out.stderr)
+    );
+    assert!(
+        pull2_out.status.success(),
+        "concurrent cfs-oci pull #2 failed: {}",
+        String::from_utf8_lossy(&pull2_out.stderr)
     );
 
-    checkout(&CheckoutOptions {
-        cas: dst_cas,
-        image: "app".into(),
-        dest: checkout_dir.clone(),
-        subpath: None,
-        require_verity: false,
-        register_nix_db: false,
-        print_nix_db: false,
-        nix_store_prefix: "/nix/store".into(),
-    })
-    .unwrap();
-    assert_eq!(fs::read(checkout_dir.join("data.bin")).unwrap(), payload);
+    srv.shutdown_and_assert_ok();
 
-    // Server should exit cleanly on its own after the 1s idle timeout.
-    let deadline = Instant::now() + Duration::from_secs(6);
-    let status = loop {
-        if let Some(st) = srv.try_wait().unwrap() {
-            break st;
-        }
-        if Instant::now() >= deadline {
-            let _ = srv.kill();
-            panic!("cfs-oci serve did not idle-exit within timeout");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    assert!(status.success(), "cfs-oci serve exited with {status}");
+    for (cas_dir, out_dir) in [(dst_cas, checkout_dir), (dst_cas_2, checkout_dir_2)] {
+        checkout(&CheckoutOptions {
+            cas: cas_dir,
+            image: "app".into(),
+            dest: out_dir.clone(),
+            subpath: None,
+            require_verity: false,
+            register_nix_db: false,
+            print_nix_db: false,
+            nix_store_prefix: "/nix/store".into(),
+        })
+        .unwrap();
+        assert_eq!(fs::read(out_dir.join("data.bin")).unwrap(), payload);
+    }
 }
 
 #[test]
@@ -207,7 +284,8 @@ fn oci_serve_and_native_pull_virtual_objects() {
     )
     .unwrap();
 
-    let (mut oci_srv, oci_addr) = spawn_oci_server(&builder_cas, 0);
+    let oci_srv = XinetdOciServer::spawn(&builder_cas);
+    let oci_addr = oci_srv.addr();
 
     let pull_out = Command::new(CFS_OCI)
         .args(["--cas"])
@@ -218,13 +296,11 @@ fn oci_serve_and_native_pull_virtual_objects() {
         .arg(format!("http://{oci_addr}/cfs/oci-pkg"))
         .output()
         .unwrap();
-    let _ = oci_srv.kill();
-    let srv_out = oci_srv.wait_with_output().unwrap();
+    oci_srv.shutdown_and_assert_ok();
     assert!(
         pull_out.status.success(),
-        "OCI pull --native from virtual CAS should succeed:\nclient stderr: {}\nserver stderr: {}",
+        "OCI pull --native from virtual CAS should succeed:\nclient stderr: {}",
         String::from_utf8_lossy(&pull_out.stderr),
-        String::from_utf8_lossy(&srv_out.stderr)
     );
 
     assert_eq!(count_files_under(&builder_cas.join("objects")), 0);
@@ -368,7 +444,8 @@ fn builder_signer_worker_oci_pull_and_checkout() {
     )
     .unwrap();
 
-    let (mut oci_srv, oci_addr) = spawn_oci_server(&signer_cas, 0);
+    let oci_srv = XinetdOciServer::spawn(&signer_cas);
+    let oci_addr = oci_srv.addr();
 
     fs::create_dir_all(&oci_worker_cas).unwrap();
     fs::write(
@@ -386,13 +463,11 @@ fn builder_signer_worker_oci_pull_and_checkout() {
         .args(["pull", "app"])
         .output()
         .unwrap();
-    let _ = oci_srv.kill();
-    let srv_out = oci_srv.wait_with_output().unwrap();
+    oci_srv.shutdown_and_assert_ok();
     assert!(
         pull_out.status.success(),
-        "worker cfs-oci pull failed:\nclient stderr: {}\nserver stderr: {}",
+        "worker cfs-oci pull failed:\nclient stderr: {}",
         String::from_utf8_lossy(&pull_out.stderr),
-        String::from_utf8_lossy(&srv_out.stderr)
     );
     assert!(oci_worker_cas.join("images/refs/app.cfs").exists());
 

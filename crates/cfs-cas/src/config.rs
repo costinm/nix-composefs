@@ -64,6 +64,20 @@ pub fn ref_stem(name: &str) -> &str {
         .unwrap_or(name)
 }
 
+/// Return `true` when `spec` looks like `<host.domain[:port]>/<path>` or `<host:port>/<path>`.
+pub fn is_bare_oci_base(spec: &str) -> bool {
+    if spec.starts_with('/') || spec.starts_with("./") || spec.starts_with("../") {
+        return false;
+    }
+    let Some((head, tail)) = spec.split_once('/') else {
+        return false;
+    };
+    !head.is_empty()
+        && !tail.is_empty()
+        && !head.contains('@')
+        && (head.contains('.') || head.contains(':'))
+}
+
 pub fn env_string(names: &[&str]) -> Option<String> {
     for name in names {
         if let Ok(val) = std::env::var(name) {
@@ -143,7 +157,7 @@ pub fn resolve_pub_key_b64(spec: &str) -> Result<String> {
         }
         let text = String::from_utf8(bytes)
             .with_context(|| format!("Ed25519 public key {:?} is not UTF-8", path))?;
-        if let Some(der) = decode_pem_pub(&text)? {
+        if let Some(der) = cfs_sig::decode_pem_block(&text, "PUBLIC KEY")? {
             if der.len() < 32 {
                 bail!("Ed25519 SPKI PEM {:?} too short: {} bytes", path, der.len());
             }
@@ -156,21 +170,6 @@ pub fn resolve_pub_key_b64(spec: &str) -> Result<String> {
         return Ok(b64.to_owned());
     }
     Ok(trimmed.to_owned())
-}
-
-fn decode_pem_pub(text: &str) -> Result<Option<Vec<u8>>> {
-    const BEGIN: &str = "-----BEGIN PUBLIC KEY-----";
-    const END: &str = "-----END PUBLIC KEY-----";
-    let Some(start) = text.find(BEGIN) else {
-        return Ok(None);
-    };
-    let rest = &text[start + BEGIN.len()..];
-    let end = rest.find(END).context("missing PEM END PUBLIC KEY marker")?;
-    let b64: String = rest[..end].chars().filter(|c| !c.is_whitespace()).collect();
-    let der = base64::engine::general_purpose::STANDARD
-        .decode(b64.as_bytes())
-        .context("decoding PEM public key base64")?;
-    Ok(Some(der))
 }
 
 impl CfsConfig {

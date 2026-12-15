@@ -1,19 +1,18 @@
 //! # composefs: Kernel EROFS metadata images and fs-verity object stores
 //!
-//! This crate builds and reads Linux kernel [EROFS] filesystem images and
-//! pairs them with optional overlayfs / [fs-verity] external object storage.
+//! Pure userspace library for building and reading Linux kernel [EROFS]
+//! filesystem metadata images with optional [fs-verity] object indexing
+//! (without kernel ioctls or mount syscalls; use `fs-verity` `ioctl` or `mnt-rt`
+//! where kernel operations are needed).
 //!
 //! ## Key technologies
 //!
 //! - **[EROFS]** — an in-kernel read-only filesystem capable of storing full
 //!   trees (directories, inline/block regular files, symlinks, devices, xattrs)
 //!   or metadata-only overlay indices
-//! - **[overlayfs]** — optional kernel mount interface stacking EROFS metadata
-//!   on top of a content-addressed backing store
-//! - **[fs-verity]** (optional) — per-file integrity verification on the
-//!   backing store, validated by overlayfs at access time
+//! - **[fs-verity]** (optional) — pure-Rust userspace `fsverity-sha256-12` /
+//!   `sha512-12` Merkle hashing and digest representation
 //!
-//! [overlayfs]: https://www.kernel.org/doc/Documentation/filesystems/overlayfs.txt
 //! [EROFS]: https://erofs.docs.kernel.org
 //! [fs-verity]: https://www.kernel.org/doc/html/next/filesystems/fsverity.html
 
@@ -23,12 +22,13 @@
 // with justification. Test code is exempt.
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
-pub mod digest;
+pub use fs_verity as fsverity;
+pub use fs_verity::digest;
+
 pub mod erofs;
+#[cfg(feature = "scanner")]
 pub mod fs;
-pub mod fsverity;
-pub mod mount;
-pub mod mountcompat;
+#[cfg(feature = "repository")]
 pub mod repository;
 pub mod tree;
 pub mod util;
@@ -39,10 +39,10 @@ pub mod test;
 
 /// Default composefs inline threshold: regular files up to this many bytes are
 /// stored inline in the EROFS image by default when scanning with
-/// [`fs::ReadFilesystemOpts::default`], while larger files go to external
+/// `fs::ReadFilesystemOpts::default`, while larger files go to external
 /// object storage with overlay metacopy xattrs.
 ///
-/// Both [`fs::ReadFilesystemOpts::inline_max`] and
+/// Both `fs::ReadFilesystemOpts::inline_max` and
 /// [`erofs::writer::ErofsOptions`] support arbitrary embedded file sizes
 /// (`FlatPlain` / `FlatInline`) beyond this default.
 pub const INLINE_CONTENT_MAX_V0: usize = 64;

@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::io::{BufReader, Read};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -19,13 +19,14 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, ensure, Context, Result};
-use composefs::fsverity::{
-    enable_verity_with_retry, measure_verity, measure_verity_opt, EnableVerityError,
-    FsVerityHashValue, FsVerityHasher, Sha256HashValue,
-};
+use composefs::fs::read_xattrs;
 use composefs::generic_tree::{Directory, FileSystem, Inode, Leaf, LeafContent, LeafId, Stat};
 use composefs::tree::{FileSystem as ComposefsFileSystem, RegularFile};
 use composefs::INLINE_CONTENT_MAX_V0;
+use fs_verity::{
+    compute_verity_from_fd, enable_verity_with_retry, enable_verity_with_temp_write,
+    measure_verity, measure_verity_opt, EnableVerityError, FsVerityHashValue, Sha256HashValue,
+};
 use rustix::fs::{
     fchmod, fstat, futimens, linkat, mkdirat, open, openat, readlinkat, renameat, statat, unlinkat,
     AtFlags, Dir, FileType, Mode, OFlags, Timespec, Timestamps,
@@ -33,7 +34,6 @@ use rustix::fs::{
 use rustix::io::Errno;
 use rustix::process::geteuid;
 
-use crate::build::read_xattrs;
 use crate::store::StorePath;
 
 const IO_BUF_SIZE: usize = 64 * 1024;
@@ -109,7 +109,6 @@ struct ScanState {
 struct WorkerShared {
     objects_fd: OwnedFd,
     objects_dev: u64,
-    euid: u32,
     shard_locks: Vec<Mutex<()>>,
     processed_inodes: Mutex<HashMap<(u64, u64), ProcessedInode>>,
     deduped_source_inodes: Mutex<HashSet<(u64, u64)>>,
@@ -354,7 +353,6 @@ fn new_worker_shared(
     Ok(WorkerShared {
         objects_fd: objects_fd.try_clone().context("cloning objects fd")?,
         objects_dev,
-        euid: geteuid().as_raw(),
         shard_locks,
         processed_inodes: Mutex::new(HashMap::new()),
         deduped_source_inodes: Mutex::new(HashSet::new()),
@@ -639,7 +637,6 @@ fn process_job(shared: &WorkerShared, job: ExternalJob) -> Result<()> {
                 key,
                 &job.fd,
                 &job.st,
-                orig_mode,
             )?;
         }
         shared.record_slot(job.slot, info.digest);
@@ -654,7 +651,7 @@ fn process_job(shared: &WorkerShared, job: ExternalJob) -> Result<()> {
             (d, true)
         }
         None => {
-            let d = hash_verity_from_fd(&job.fd, size)
+            let d = compute_verity_from_fd::<Sha256HashValue>(&job.fd, Some(size))
                 .with_context(|| format!("hashing {:?} for fs-verity", job.name))?;
             (d, false)
         }
@@ -690,9 +687,7 @@ fn process_job(shared: &WorkerShared, job: ExternalJob) -> Result<()> {
                     if !already_verity {
                         let res = enable_verity_in_place_best_effort(
                             &job.fd,
-                            shared.euid,
                             &job.st,
-                            orig_mode,
                             readonly_mode,
                             &digest,
                         )?;
@@ -720,7 +715,7 @@ fn process_job(shared: &WorkerShared, job: ExternalJob) -> Result<()> {
                     )
                     .with_context(|| format!("opening CAS object {}", obj_rel))?;
 
-                    verify_cas_object(&cas_fd, &cas_st, &obj_rel, size, &digest, shared.euid)?;
+                    verify_cas_object(&cas_fd, &cas_st, &obj_rel, size, &digest)?;
 
                     let cas_mode = (cas_st.st_mode as u32) & 0o7777;
                     let compatible = cas_mode == readonly_mode
@@ -741,9 +736,7 @@ fn process_job(shared: &WorkerShared, job: ExternalJob) -> Result<()> {
                         if !already_verity {
                             if enable_verity_in_place_best_effort(
                                 &job.fd,
-                                shared.euid,
                                 &job.st,
-                                orig_mode,
                                 readonly_mode,
                                 &digest,
                             )? {
@@ -780,9 +773,7 @@ fn process_job(shared: &WorkerShared, job: ExternalJob) -> Result<()> {
                     let (outcome, enabled_now) = try_enable_verity_in_place(
                         &job.fd,
                         &shared.objects_fd,
-                        shared.euid,
                         &job.st,
-                        orig_mode,
                         readonly_mode,
                         &digest,
                     )?;
@@ -871,7 +862,6 @@ fn replace_existing_duplicate(
     key: (u64, u64),
     fd: &OwnedFd,
     st: &rustix::fs::Stat,
-    orig_mode: u32,
 ) -> Result<()> {
     let obj_rel = digest.to_object_pathname();
     let dir_name = &obj_rel[..2];
@@ -905,7 +895,7 @@ fn replace_existing_duplicate(
         }
     } else {
         if measure_verity_opt::<Sha256HashValue>(fd)?.is_none() {
-            if enable_verity_in_place_best_effort(fd, shared.euid, st, orig_mode, readonly_mode, digest)? {
+            if enable_verity_in_place_best_effort(fd, st, readonly_mode, digest)? {
                 shared.stats.lock().unwrap().verity_enabled += 1;
             }
         } else {
@@ -953,35 +943,12 @@ fn apply_secondary_hardlinks(
     Ok(())
 }
 
-fn hash_verity_from_fd(fd: &OwnedFd, expected_size: u64) -> Result<Sha256HashValue> {
-    let cloned = fd.try_clone().context("cloning fd for fs-verity hashing")?;
-    let mut reader = BufReader::with_capacity(IO_BUF_SIZE, File::from(cloned));
-    let mut hasher = FsVerityHasher::<Sha256HashValue>::new();
-    let mut total = 0u64;
-    loop {
-        let buf = reader.fill_buf().context("reading file for fs-verity hash")?;
-        if buf.is_empty() {
-            break;
-        }
-        let chunk_len = buf.len().min(FsVerityHasher::<Sha256HashValue>::BLOCK_SIZE);
-        hasher.add_block(&buf[..chunk_len]);
-        total += chunk_len as u64;
-        reader.consume(chunk_len);
-    }
-    ensure!(
-        total == expected_size,
-        "file size changed while hashing: expected {expected_size}, read {total}"
-    );
-    Ok(hasher.digest())
-}
-
 fn verify_cas_object(
     cas_fd: &OwnedFd,
     cas_st: &rustix::fs::Stat,
     obj_rel: &str,
     expected_size: u64,
     expected_digest: &Sha256HashValue,
-    euid: u32,
 ) -> Result<()> {
     match measure_verity_opt::<Sha256HashValue>(cas_fd)? {
         Some(measured) => {
@@ -995,9 +962,8 @@ fn verify_cas_object(
             Ok(())
         }
         None => {
-            let orig_mode = (cas_st.st_mode as u32) & 0o7777;
-            let readonly_mode = orig_mode & !0o222;
-            match enable_verity_raw_with_temp_write(cas_fd, euid, cas_st, orig_mode, readonly_mode) {
+            let readonly_mode = ((cas_st.st_mode as u32) & 0o7777) & !0o222;
+            match enable_verity_with_temp_write::<Sha256HashValue>(cas_fd, Some(readonly_mode)) {
                 Ok(()) | Err(EnableVerityError::AlreadyEnabled) => {
                     let measured = measure_verity::<Sha256HashValue>(cas_fd).with_context(|| {
                         format!("measuring fs-verity on CAS object {}", obj_rel)
@@ -1013,7 +979,9 @@ fn verify_cas_object(
                 }
                 Err(EnableVerityError::FilesystemNotSupported)
                 | Err(EnableVerityError::FileOpenedForWrite) => {
-                    let actual = hash_verity_from_fd(cas_fd, expected_size)?;
+                    strip_write_bits_if_needed(cas_fd, cas_st, readonly_mode)?;
+                    let actual = compute_verity_from_fd::<Sha256HashValue>(cas_fd, Some(expected_size))
+                        .with_context(|| format!("hashing CAS object {} for fs-verity", obj_rel))?;
                     ensure!(
                         actual == *expected_digest,
                         "CAS object {} digest mismatch: expected {}, got {}",
@@ -1033,46 +1001,13 @@ fn verify_cas_object(
     }
 }
 
-fn enable_verity_raw_with_temp_write(
-    fd: &OwnedFd,
-    euid: u32,
-    st: &rustix::fs::Stat,
-    orig_mode: u32,
-    final_mode: u32,
-) -> std::result::Result<(), EnableVerityError> {
-    let is_owner = st.st_uid as u32 == euid;
-    let res = enable_verity_with_retry::<Sha256HashValue>(fd);
-    match res {
-        Err(EnableVerityError::Io(ref io_err))
-            if io_err.kind() == ErrorKind::PermissionDenied
-                && is_owner
-                && (orig_mode & 0o200) == 0 =>
-        {
-            if fchmod(fd, Mode::from_raw_mode(orig_mode | 0o200)).is_ok() {
-                let retry_res = enable_verity_with_retry::<Sha256HashValue>(fd);
-                let _ = fchmod(fd, Mode::from_raw_mode(final_mode));
-                return retry_res;
-            }
-            res
-        }
-        other => {
-            if (orig_mode & 0o222) != 0 {
-                let _ = fchmod(fd, Mode::from_raw_mode(final_mode));
-            }
-            other
-        }
-    }
-}
-
 fn enable_verity_in_place_best_effort(
     fd: &OwnedFd,
-    euid: u32,
     st: &rustix::fs::Stat,
-    orig_mode: u32,
     readonly_mode: u32,
     expected_digest: &Sha256HashValue,
 ) -> Result<bool> {
-    match enable_verity_raw_with_temp_write(fd, euid, st, orig_mode, readonly_mode) {
+    match enable_verity_with_temp_write::<Sha256HashValue>(fd, Some(readonly_mode)) {
         Ok(()) | Err(EnableVerityError::AlreadyEnabled) => {
             let measured = measure_verity::<Sha256HashValue>(fd)
                 .context("measuring fs-verity after in-place enable")?;
@@ -1097,13 +1032,11 @@ fn enable_verity_in_place_best_effort(
 fn try_enable_verity_in_place(
     fd: &OwnedFd,
     objects_fd: &OwnedFd,
-    euid: u32,
     st: &rustix::fs::Stat,
-    orig_mode: u32,
     readonly_mode: u32,
     expected_digest: &Sha256HashValue,
 ) -> Result<(InPlaceVerity, bool)> {
-    match enable_verity_raw_with_temp_write(fd, euid, st, orig_mode, readonly_mode) {
+    match enable_verity_with_temp_write::<Sha256HashValue>(fd, Some(readonly_mode)) {
         Ok(()) | Err(EnableVerityError::AlreadyEnabled) => {
             let measured = measure_verity::<Sha256HashValue>(fd)
                 .context("measuring fs-verity after in-place enable")?;

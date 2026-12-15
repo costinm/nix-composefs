@@ -26,8 +26,10 @@ use crate::erofs::collect_external_files;
 use crate::index::{IndexedSource, ObjectIndex, SourceRecord, SourcesIndex};
 use crate::store::{CasStore, HashingWriter};
 use crate::verity::{
-    digest_to_object_pathname, enable_verity_fd_with_retry, measure_verity_fd,
-    measure_verity_with_fallback, parse_object_pathname, EnableError, FsVerityHasher, MeasureError,
+    digest_to_object_pathname, enable_verity_with_retry, enable_verity_with_temp_write,
+    is_verity_unsupported_enable, is_verity_unsupported_measure, measure_verity,
+    measure_verity_with_fallback, parse_object_pathname, EnableVerityError, MeasureVerityError,
+    Sha256HashValue, Sha256VerityHasher,
 };
 
 static NATIVE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -53,7 +55,7 @@ pub struct NativePlan {
 }
 
 /// Validate a `--native <DIR>` root path and normalize it to a canonical path safe
-/// for `.basedir` sidecars and `mount.composefs -o basedir=...`.
+/// for `.basedir` sidecars and composefs `basedir=...` mount options.
 pub fn validate_basedir_path(dir: &Path) -> Result<PathBuf> {
     fs::create_dir_all(dir)
         .with_context(|| format!("creating native data directory {:?}", dir))?;
@@ -395,40 +397,49 @@ fn check_existing_native_target(
         };
     }
 
-    match measure_verity_fd(fd) {
-        Ok(measured) => Ok(measured == *expected && exec_matches),
-        Err(MeasureError::NotEnabled) => {
+    match measure_verity::<Sha256HashValue>(fd) {
+        Ok(measured) => Ok(<[u8; 32]>::from(measured) == *expected && exec_matches),
+        Err(MeasureVerityError::VerityMissing) => {
             if !exec_matches || !userspace_matches()? {
                 return Ok(false);
             }
-            if (st.st_mode & 0o7777) != target_mode {
-                let _ = fchmod(fd, Mode::from_raw_mode(target_mode));
-            }
-            match enable_verity_fd_with_retry(fd) {
-                Ok(()) | Err(EnableError::AlreadyEnabled) => {
-                    let measured = measure_verity_fd(fd)
-                        .with_context(|| format!("measuring verity after enable on {:?}", rel))?;
-                    Ok(measured == *expected)
+            let seal_target_mode = || {
+                if (st.st_mode & 0o7777) != target_mode {
+                    let _ = fchmod(fd, Mode::from_raw_mode(target_mode));
                 }
-                Err(EnableError::Unsupported) => {
+            };
+            match enable_verity_with_temp_write::<Sha256HashValue>(fd, Some(target_mode)) {
+                Ok(()) | Err(EnableVerityError::AlreadyEnabled) => {
+                    let measured: [u8; 32] = measure_verity::<Sha256HashValue>(fd)
+                        .with_context(|| format!("measuring verity after enable on {:?}", rel))?
+                        .into();
+                    let matched = measured == *expected;
+                    if matched {
+                        seal_target_mode();
+                    }
+                    Ok(matched)
+                }
+                Err(ref e) if is_verity_unsupported_enable(e) => {
                     if require_verity {
                         bail!(
                             "filesystem does not support fs-verity for {:?} (--require-verity set)",
                             rel
                         );
                     }
+                    seal_target_mode();
                     Ok(true)
                 }
-                Err(EnableError::Io(e)) => {
+                Err(e) => {
                     if require_verity {
                         return Err(anyhow::Error::new(e))
                             .with_context(|| format!("enabling fs-verity on {:?}", rel));
                     }
+                    seal_target_mode();
                     Ok(true)
                 }
             }
         }
-        Err(MeasureError::Unsupported) => {
+        Err(ref e) if is_verity_unsupported_measure(e) => {
             if require_verity {
                 bail!(
                     "filesystem does not support fs-verity for {:?} (--require-verity set)",
@@ -444,7 +455,7 @@ fn check_existing_native_target(
                 userspace_matches()
             }
         }
-        Err(MeasureError::Io(e)) => {
+        Err(e) => {
             Err(anyhow::Error::new(e)).with_context(|| format!("measuring fs-verity on {:?}", rel))
         }
     }
@@ -489,10 +500,20 @@ fn try_reuse_local_digest(
         if FileType::from_raw_mode(cand_st.st_mode) != FileType::RegularFile {
             continue;
         }
-        let (digest_ok, has_verity) = match measure_verity_fd(&cand_fd) {
-            Ok(measured) if measured == *digest => (true, true),
+        let (digest_ok, has_verity) = match measure_verity::<Sha256HashValue>(&cand_fd) {
+            Ok(measured) if measured == Sha256HashValue::from(*digest) => (true, true),
             Ok(_) => (false, true),
-            Err(MeasureError::NotEnabled | MeasureError::Unsupported) => {
+            Err(MeasureVerityError::VerityMissing) => {
+                let Ok(cloned) = cand_fd.try_clone() else {
+                    continue;
+                };
+                let mut f = File::from(cloned);
+                match measure_verity_with_fallback(&mut f) {
+                    Ok(actual) if actual == *digest => (true, false),
+                    _ => (false, false),
+                }
+            }
+            Err(ref e) if is_verity_unsupported_measure(e) => {
                 let Ok(cloned) = cand_fd.try_clone() else {
                     continue;
                 };
@@ -648,12 +669,12 @@ pub fn write_verified_native_object_with(
 
     let mut writer = HashingWriter {
         file: File::from(tmp_fd),
-        hasher: FsVerityHasher::new(),
+        hasher: Sha256VerityHasher::new(),
     };
     fill(&mut writer)
         .with_context(|| format!("receiving native object {:?}", target.canonical_rel))?;
 
-    let actual = writer.hasher.digest();
+    let actual: [u8; 32] = writer.hasher.digest().into();
     ensure!(
         actual == *expected,
         "fs-verity digest mismatch for {:?}: expected {}, got {}",
@@ -668,12 +689,6 @@ pub fn write_verified_native_object_with(
             .sync_all()
             .with_context(|| format!("syncing temporary native file {:?}", target.canonical_rel))?;
     }
-    fchmod(&writer.file, Mode::from_raw_mode(target.mode)).with_context(|| {
-        format!(
-            "chmod {:o} on temporary native file {:?}",
-            target.mode, target.canonical_rel
-        )
-    })?;
 
     let ro_fd = openat(
         &parent_fd,
@@ -690,14 +705,16 @@ pub fn write_verified_native_object_with(
     drop(writer);
 
     if !insecure {
-        match enable_verity_fd_with_retry(&ro_fd) {
-            Ok(()) | Err(EnableError::AlreadyEnabled) => {
-                let measured = measure_verity_fd(&ro_fd).with_context(|| {
-                    format!(
-                        "measuring fs-verity after enable on {:?}",
-                        target.canonical_rel
-                    )
-                })?;
+        match enable_verity_with_retry::<Sha256HashValue>(&ro_fd) {
+            Ok(()) | Err(EnableVerityError::AlreadyEnabled) => {
+                let measured: [u8; 32] = measure_verity::<Sha256HashValue>(&ro_fd)
+                    .with_context(|| {
+                        format!(
+                            "measuring fs-verity after enable on {:?}",
+                            target.canonical_rel
+                        )
+                    })?
+                    .into();
                 ensure!(
                     measured == *expected,
                     "kernel fs-verity mismatch on {:?}: expected {}, got {}",
@@ -706,7 +723,7 @@ pub fn write_verified_native_object_with(
                     hex::encode(measured)
                 );
             }
-            Err(EnableError::Unsupported) => {
+            Err(ref e) if is_verity_unsupported_enable(e) => {
                 if require_verity {
                     bail!(
                         "filesystem does not support fs-verity for {:?} (--require-verity set)",
@@ -714,13 +731,19 @@ pub fn write_verified_native_object_with(
                     );
                 }
             }
-            Err(EnableError::Io(e)) => {
+            Err(e) => {
                 return Err(anyhow::Error::new(e)).with_context(|| {
                     format!("enabling fs-verity on {:?}", target.canonical_rel)
                 });
             }
         }
     }
+    fchmod(&ro_fd, Mode::from_raw_mode(target.mode)).with_context(|| {
+        format!(
+            "chmod {:o} on temporary native file {:?}",
+            target.mode, target.canonical_rel
+        )
+    })?;
     drop(ro_fd);
 
     renameat(&parent_fd, &tmp_name, &parent_fd, &leaf_name)

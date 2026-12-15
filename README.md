@@ -140,8 +140,8 @@ cfs-sync pull --unsigned builder/app  # explicit unverified dev pull
 ```
 
 `cfs-sync serve` serves `CFSSYNC1` read-only by default (`--allow-push` opts
-into pushes) over `--stdio` (SSH default), `--listen-unix`, `--listen-tcp`, or
-socket activation (`LISTEN_FD` / `LISTEN_FDS`), streaming CAS objects from
+into pushes) over stdin/stdout (`--stdio`, SSH, or `mesh-init` `Accept = true`
+socket activation), streaming CAS objects from
 `objects/xx/<62-hex>` or `<cas>/sources.tsv` (`--no-copy` builder indexes).
 Incoming objects are verified in pure Rust (`fsverity-sha256-12`), sealed with
 kernel `fs-verity` (`--require-verity`, or skipped with `--unsigned`), and linked as `0444`.
@@ -226,7 +226,7 @@ The bundle includes `nix-cfs`, `cfs-sync`, and `cfs-oci` (with legacy `nix-compo
 ## Deliberate boundaries
 
 - No JSON filesystem manifest or Nix `.ls`/NAR parser: use the EROFS image as authority.
-- Pure-Rust UEFI `db` RSA + Ed25519 signing/verification (`cfs-sync`) without OpenSSL, and direct Linux kernel mounting/unmounting (`cfs-sync mount` / `umount`, with `mount.composefs` fallback on `< 6.12` kernels); unit definitions ship in `lib/systemd/system/` and `etc/mesh-init/`.
+- Pure-Rust UEFI `db` RSA + Ed25519 signing/verification (`cfs-sync`) without OpenSSL, and direct Linux `>= 6.15` kernel mounting/unmounting (`cfs-sync mount` / `umount`); unit definitions ship in `lib/systemd/system/` and `etc/mesh-init/`.
 - `meta.json` is strictly optional: defaults without `meta.json` are
   `fsverity-sha256-12` and EROFS V1, matching bare C `composefs` stores and
   `composefs-rs` defaults.

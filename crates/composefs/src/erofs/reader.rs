@@ -5,7 +5,7 @@
 //! reference collection for garbage collection.
 
 use core::mem::size_of;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
@@ -24,7 +24,7 @@ use super::{
         Superblock, VERSION, XATTR_PREFIXES, XAttrHeader,
     },
 };
-use crate::fsverity::FsVerityHashValue;
+use crate::fsverity::{FsVerityHashValue, Sha256HashValue};
 use crate::generic_tree::LeafId;
 use crate::tree;
 
@@ -1314,12 +1314,10 @@ impl<ObjectID: FsVerityHashValue> ObjectCollector<ObjectID> {
             {
                 self.objects.insert(value.digest);
             }
-        } else if suffix == b"overlay.redirect" {
-            let value = attr.value()?;
-            let path = value.strip_prefix(b"/").unwrap_or(value);
-            if let Ok(id) = ObjectID::from_object_pathname(path) {
-                self.objects.insert(id);
-            }
+        } else if suffix == b"overlay.redirect"
+            && let Some(id) = parse_strict_redirect_object_id(attr.value()?)
+        {
+            self.objects.insert(id);
         }
         Ok(())
     }
@@ -1395,6 +1393,208 @@ pub fn collect_objects<ObjectID: FsVerityHashValue>(image: &[u8]) -> ReadResult<
         this.visit_nid(&img, nid)?;
     }
     Ok(this.objects)
+}
+
+const MAX_EXTERNAL_DIR_DEPTH: usize = 256;
+
+/// External regular-file entry extracted from a composefs EROFS image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErofsExternalFile {
+    /// Tree path inside the EROFS image (leading `/`, e.g. `b"/bin/app"`).
+    pub path: Vec<u8>,
+    /// Raw value of the `trusted.overlay.redirect` xattr, if present.
+    pub redirect: Option<Vec<u8>>,
+    /// 32-byte `fsverity-sha256-12` digest from `trusted.overlay.metacopy` or a CAS redirect.
+    pub digest: [u8; 32],
+    /// File length in bytes recorded on the EROFS inode header.
+    pub size: u64,
+    /// POSIX permission bits (`mode & 0o7777`).
+    pub mode: u16,
+}
+
+#[derive(Clone)]
+struct CachedExternalInode {
+    redirect: Option<Vec<u8>>,
+    digest: [u8; 32],
+    size: u64,
+    mode: u16,
+}
+
+#[derive(Default)]
+struct ExternalInodeDetails {
+    digest: Option<[u8; 32]>,
+    cas_redirect_digest: Option<[u8; 32]>,
+    redirect: Option<Vec<u8>>,
+}
+
+fn inspect_external_xattr(
+    xattr: &XAttr,
+    details: &mut ExternalInodeDetails,
+) -> ReadResult<()> {
+    if xattr.header.name_index != 4 {
+        return Ok(());
+    }
+    let suffix = xattr.suffix()?;
+    let value = xattr.value()?;
+    if suffix == b"overlay.metacopy" {
+        if let Ok(meta) = OverlayMetacopy::<Sha256HashValue>::read_from_bytes(value)
+            && meta.valid()
+        {
+            details.digest = Some(meta.digest.into());
+        }
+    } else if suffix == b"overlay.redirect" {
+        details.redirect = Some(value.to_vec());
+        if let Some(id) = parse_strict_redirect_object_id::<Sha256HashValue>(value) {
+            details.cas_redirect_digest = Some(id.into());
+        }
+    }
+    Ok(())
+}
+
+fn collect_external_xattr_details(
+    img: &Image,
+    inode: &InodeType,
+) -> ReadResult<ExternalInodeDetails> {
+    let mut details = ExternalInodeDetails::default();
+    let Some(xattrs) = inode.xattrs()? else {
+        return Ok(details);
+    };
+    for id in xattrs.shared()? {
+        inspect_external_xattr(img.shared_xattr(id.get())?, &mut details)?;
+    }
+    for xattr in xattrs.local()? {
+        inspect_external_xattr(xattr?, &mut details)?;
+    }
+    if details.digest.is_none() {
+        details.digest = details.cas_redirect_digest;
+    }
+    Ok(details)
+}
+
+fn collect_dir_children(img: &Image, inode: &InodeType) -> ReadResult<Vec<(u64, Vec<u8>)>> {
+    let mut children = Vec::new();
+    for blkid in img.inode_blocks(inode)? {
+        let block = img.directory_block(blkid)?;
+        for entry in block.entries()? {
+            let entry = entry?;
+            if entry.name != b"." && entry.name != b".." {
+                children.push((entry.nid(), entry.name.to_vec()));
+            }
+        }
+    }
+    if let Some(inline) = inode.inline() {
+        let block =
+            DirectoryBlock::ref_from_bytes(inline).map_err(|_| ErofsReaderError::OutOfBounds)?;
+        for entry in block.entries()? {
+            let entry = entry?;
+            if entry.name != b"." && entry.name != b".." {
+                children.push((entry.nid(), entry.name.to_vec()));
+            }
+        }
+    }
+    Ok(children)
+}
+
+/// Walk a composefs EROFS image directory tree and return every external regular-file
+/// entry with its tree path, `trusted.overlay.redirect`, digest, size, and mode bits.
+///
+/// Hardlinked files sharing one inode produce one entry per path pointing to that inode.
+pub fn collect_external_files(image: &[u8]) -> ReadResult<Vec<ErofsExternalFile>> {
+    let img = Image::open(image)?.validate_erofs()?;
+    img.fsck_metadata()?;
+    let root_nid = img.sb.root_nid.get() as u64;
+    let root_inode = img.inode(root_nid)?;
+    if !root_inode.mode().is_dir() {
+        return Err(ErofsReaderError::InvalidImage(format!(
+            "EROFS root inode {root_nid} is not a directory"
+        )));
+    }
+
+    let mut visited_dirs: HashSet<u64> = HashSet::new();
+    visited_dirs.insert(root_nid);
+
+    let mut queue: VecDeque<(u64, Vec<u8>, usize)> = VecDeque::new();
+    queue.push_back((root_nid, Vec::new(), 0));
+
+    let mut leaf_cache: HashMap<u64, Option<CachedExternalInode>> = HashMap::new();
+    let mut out = Vec::new();
+
+    while let Some((dir_nid, dir_path, depth)) = queue.pop_front() {
+        let dir_inode = img.inode(dir_nid)?;
+        if !dir_inode.mode().is_dir() {
+            return Err(ErofsReaderError::InvalidImage(format!(
+                "EROFS nid {dir_nid} expected directory"
+            )));
+        }
+        if matches!(dir_inode.data_layout()?, DataLayout::ChunkBased) {
+            return Err(ErofsReaderError::InvalidImage(format!(
+                "directory nid {dir_nid} cannot use chunk-based layout"
+            )));
+        }
+
+        for (child_nid, name) in collect_dir_children(&img, &dir_inode)? {
+            let mut child_path = Vec::with_capacity(dir_path.len() + 1 + name.len());
+            child_path.extend_from_slice(&dir_path);
+            child_path.push(b'/');
+            child_path.extend_from_slice(&name);
+
+            if let Some(cached) = leaf_cache.get(&child_nid) {
+                if let Some(info) = cached {
+                    out.push(ErofsExternalFile {
+                        path: child_path,
+                        redirect: info.redirect.clone(),
+                        digest: info.digest,
+                        size: info.size,
+                        mode: info.mode,
+                    });
+                }
+                continue;
+            }
+
+            let child_inode = img.inode(child_nid)?;
+            if child_inode.mode().is_dir() {
+                if depth >= MAX_EXTERNAL_DIR_DEPTH {
+                    return Err(ErofsReaderError::InvalidImage(format!(
+                        "EROFS directory nesting exceeds maximum {MAX_EXTERNAL_DIR_DEPTH}"
+                    )));
+                }
+                if !visited_dirs.insert(child_nid) {
+                    return Err(ErofsReaderError::InvalidImage(format!(
+                        "hardlinked or cyclic directory nid {child_nid} in EROFS image"
+                    )));
+                }
+                queue.push_back((child_nid, child_path, depth + 1));
+                continue;
+            }
+
+            let mode_raw = child_inode.mode().0.get();
+            let cached = if (mode_raw & S_IFMT) == S_IFREG {
+                let details = collect_external_xattr_details(&img, &child_inode)?;
+                details.digest.map(|digest| CachedExternalInode {
+                    redirect: details.redirect,
+                    digest,
+                    size: child_inode.size(),
+                    mode: mode_raw & 0o7777,
+                })
+            } else {
+                None
+            };
+
+            if let Some(info) = &cached {
+                out.push(ErofsExternalFile {
+                    path: child_path,
+                    redirect: info.redirect.clone(),
+                    digest: info.digest,
+                    size: info.size,
+                    mode: info.mode,
+                });
+            }
+            leaf_cache.insert(child_nid, cached);
+        }
+    }
+
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
 }
 
 /// Construct the full xattr name from a prefix index and suffix.
@@ -1578,6 +1778,29 @@ fn extract_redirect_object_id<ObjectID: FsVerityHashValue>(
     Ok(None)
 }
 
+fn parse_strict_redirect_object_id<ObjectID: FsVerityHashValue>(
+    value: &[u8],
+) -> Option<ObjectID> {
+    let min_len = 2 * size_of::<ObjectID>() + 1;
+    let path = value.strip_prefix(b"/").unwrap_or(value);
+    if path.len() < min_len {
+        return None;
+    }
+    if path.len() > min_len && path[path.len() - min_len - 1] != b'/' {
+        return None;
+    }
+    let tail = &path[path.len() - min_len..];
+    if tail[2] != b'/'
+        || !tail[..2]
+            .iter()
+            .chain(&tail[3..])
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    {
+        return None;
+    }
+    ObjectID::from_object_pathname(tail).ok()
+}
+
 fn check_redirect_xattr<ObjectID: FsVerityHashValue>(
     xattr: &XAttr,
 ) -> anyhow::Result<Option<ObjectID>> {
@@ -1587,12 +1810,7 @@ fn check_redirect_xattr<ObjectID: FsVerityHashValue>(
     if xattr.suffix()? != b"overlay.redirect" {
         return Ok(None);
     }
-    let value = xattr.value()?;
-    let path = value.strip_prefix(b"/").unwrap_or(value);
-    match ObjectID::from_object_pathname(path) {
-        Ok(id) => Ok(Some(id)),
-        Err(_) => Ok(None),
-    }
+    Ok(parse_strict_redirect_object_id(xattr.value()?))
 }
 
 /// Check if a single xattr is a valid overlay.metacopy and return the digest.
@@ -1988,11 +2206,11 @@ mod tests {
             debug::debug_img,
             writer::{
                 ErofsOptions, RedirectMode, ValidatedFileSystem, WriterFaults, mkfs_erofs,
-                mkfs_erofs_with_faults, mkfs_erofs_with_options,
+                mkfs_erofs_with_faults, mkfs_erofs_with_options, mkfs_erofs_with_redirect,
             },
         },
         fsverity::Sha256HashValue,
-        generic_tree::{LeafId, Stat},
+        generic_tree::{Leaf, LeafId, Stat},
         tree::{Directory, FileSystem, Inode, LeafContent, RegularFile},
     };
     use std::{collections::HashMap, path::Path};
@@ -3185,5 +3403,84 @@ mod tests {
         let mut debug_out = Vec::new();
         debug_img(&mut debug_out, &bytes).unwrap();
         assert!(String::from_utf8(debug_out).unwrap().contains("Superblock"));
+    }
+
+    #[test]
+    fn test_collect_external_files_cas_and_native_with_hardlinks() {
+        let digest = Sha256HashValue::EMPTY;
+        let cas_redirect = format!("/{}", digest.to_object_pathname());
+
+        let dir_stat = Stat {
+            st_mode: 0o755,
+            st_uid: 0,
+            st_gid: 0,
+            st_mtim_sec: 0,
+            st_mtim_nsec: 0,
+            xattrs: BTreeMap::new(),
+        };
+        let mut root_dir = Directory::<Sha256HashValue>::new(dir_stat.clone());
+        let mut bin_dir = Directory::<Sha256HashValue>::new(dir_stat);
+        bin_dir.insert(OsStr::new("app"), Inode::leaf(LeafId(0)));
+        bin_dir.insert(OsStr::new("app-link"), Inode::leaf(LeafId(0)));
+        bin_dir.insert(OsStr::new("inline"), Inode::leaf(LeafId(1)));
+        root_dir.insert(OsStr::new("bin"), Inode::Directory(Box::new(bin_dir)));
+
+        let leaves = vec![
+            Leaf {
+                stat: Stat {
+                    st_mode: 0o755,
+                    st_uid: 0,
+                    st_gid: 0,
+                    st_mtim_sec: 0,
+                    st_mtim_nsec: 0,
+                    xattrs: BTreeMap::new(),
+                },
+                content: LeafContent::Regular(RegularFile::External(digest.clone(), 4096)),
+            },
+            Leaf {
+                stat: Stat {
+                    st_mode: 0o644,
+                    st_uid: 0,
+                    st_gid: 0,
+                    st_mtim_sec: 0,
+                    st_mtim_nsec: 0,
+                    xattrs: BTreeMap::new(),
+                },
+                content: LeafContent::Regular(RegularFile::Inline(Box::from(b"hi".as_slice()))),
+            },
+        ];
+
+        let fs = FileSystem {
+            root: root_dir,
+            leaves,
+        };
+        let validated = ValidatedFileSystem::new(fs).unwrap();
+
+        let cas_img = mkfs_erofs(&validated);
+        let cas_entries = collect_external_files(&cas_img).unwrap();
+        assert_eq!(cas_entries.len(), 2);
+        assert_eq!(cas_entries[0].path, b"/bin/app");
+        assert_eq!(
+            cas_entries[0].redirect.as_deref(),
+            Some(cas_redirect.as_bytes())
+        );
+        assert_eq!(cas_entries[0].digest, <[u8; 32]>::from(digest.clone()));
+        assert_eq!(cas_entries[0].size, 4096);
+        assert_eq!(cas_entries[0].mode, 0o755);
+        assert_eq!(cas_entries[1].path, b"/bin/app-link");
+
+        let native_img = mkfs_erofs_with_redirect(&validated, RedirectMode::Native);
+        let native_entries = collect_external_files(&native_img).unwrap();
+        assert_eq!(native_entries.len(), 2);
+        assert_eq!(native_entries[0].path, b"/bin/app");
+        assert_eq!(
+            native_entries[0].redirect.as_deref(),
+            Some(b"/bin/app".as_slice())
+        );
+        assert_eq!(native_entries[1].path, b"/bin/app-link");
+        assert_eq!(
+            native_entries[1].redirect.as_deref(),
+            Some(b"/bin/app".as_slice())
+        );
     }
 }

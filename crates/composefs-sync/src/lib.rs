@@ -1,9 +1,11 @@
 //! Serverless, OpenSSL-free composefs image and CAS object synchronization.
 //!
-//! Designed to run over SSH stdio, Unix/TCP sockets, or `mesh-init` / systemd
-//! socket activation without retaining long-lived memory or OpenSSL dependencies.
+//! Designed to run over SSH stdio or xinetd/`mesh-init` `Accept = true`
+//! stdin/stdout streams (or direct `unix://` / `tcp://` client connects) without
+//! retaining long-lived daemons or OpenSSL dependencies.
 
-pub mod activate;
+#![forbid(unsafe_code)]
+
 pub mod proto;
 
 pub use cfs_cas::{
@@ -19,7 +21,6 @@ use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 
@@ -42,8 +43,6 @@ pub struct ServeOptions {
     pub verify_existing: bool,
     pub insecure: bool,
     pub verify: VerifyConfig,
-    pub idle_timeout: Option<Duration>,
-    pub max_connections: usize,
 }
 
 /// Client configuration for `composefs-sync push`.
@@ -75,7 +74,6 @@ pub fn write_verified_object(
 /// Transport target for `pull` and `push`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteTarget {
-    Exec(String),
     Unix(PathBuf),
     Tcp(String),
     Ssh {
@@ -90,34 +88,17 @@ pub enum RemoteTarget {
     },
 }
 
-fn is_bare_oci_base(spec: &str) -> bool {
-    if spec.starts_with('/') || spec.starts_with("./") || spec.starts_with("../") {
-        return false;
-    }
-    let Some((head, tail)) = spec.split_once('/') else {
-        return false;
-    };
-    !head.is_empty()
-        && !tail.is_empty()
-        && !head.contains('@')
-        && (head.contains('.') || head.contains(':'))
-}
-
 impl RemoteTarget {
     /// Parse a remote target specification (`ssh://...`, `unix://...`, `tcp://...`,
     /// `oci://...`, `http(s)://...`, `ocidir:///...`, `[host.domain]/prefix`,
-    /// `/path`, `[user@]host`, or explicit `--exec <CMD>`).
+    /// `/path`, or `[user@]host`).
     pub fn parse(
         remote: Option<&str>,
-        exec_cmd: Option<&str>,
         remote_cas: Option<PathBuf>,
         remote_cmd: Option<String>,
         ssh_opts: Vec<String>,
     ) -> Result<Self> {
-        if let Some(cmd) = exec_cmd {
-            return Ok(Self::Exec(cmd.to_owned()));
-        }
-        let remote = remote.context("a remote target (or `--exec <CMD>`) is required")?;
+        let remote = remote.context("a remote target is required")?;
         if let Some(path) = remote.strip_prefix("unix://") {
             ensure!(!path.is_empty(), "empty unix:// socket path");
             return Ok(Self::Unix(PathBuf::from(path)));
@@ -156,7 +137,7 @@ impl RemoteTarget {
                 ssh_opts,
             });
         }
-        if is_bare_oci_base(remote) {
+        if config::is_bare_oci_base(remote) {
             return Ok(Self::Oci {
                 base: remote.trim_end_matches('/').to_owned(),
             });
@@ -223,17 +204,6 @@ fn connect_and_run<T>(
     match target {
         RemoteTarget::Oci { base } => {
             bail!("CFSSYNC1 stream protocol cannot connect directly to OCI base {base:?}")
-        }
-        RemoteTarget::Exec(cmd) => {
-            let child = Command::new("/bin/sh")
-                .arg("-c")
-                .arg(cmd)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit())
-                .spawn()
-                .with_context(|| format!("spawning transport command {cmd:?}"))?;
-            run_child_stdio(child, f, "transport command")
         }
         RemoteTarget::Ssh {
             destination,
@@ -374,12 +344,8 @@ pub fn pull_multi(
     let mut expected: Option<[u8; 32]> = None;
     for (sec_target, sec_image) in secondary {
         let sec_bundle = fetch_ref_bundle(sec_target, sec_image, opts.compress)?;
-        let verify_name = opts
-            .dest_image
-            .as_deref()
-            .unwrap_or_else(|| sec_image.split(':').next().unwrap_or(sec_image));
         if opts.verify.is_enabled() {
-            verify::verify_bundle(&opts.verify, verify_name, &sec_bundle, Some(&opts.cas))?;
+            verify::verify_bundle(&opts.verify, &sec_bundle)?;
         }
         match expected {
             None => expected = Some(sec_bundle.digest),
@@ -432,7 +398,7 @@ fn pull_with_expected(
         }
 
         if opts.verify.is_enabled() {
-            verify::verify_bundle(&opts.verify, dest_ref, &bundle, Some(&opts.cas))?;
+            verify::verify_bundle(&opts.verify, &bundle)?;
         }
 
         let store = CasStore::open_or_create(&opts.cas)?;
@@ -817,12 +783,7 @@ pub fn serve_stream(
                     }
                 };
                 if opts.verify.is_enabled() {
-                    if let Err(e) = verify::verify_bundle(
-                        &opts.verify,
-                        &ref_name,
-                        &bundle,
-                        Some(&opts.cas),
-                    ) {
+                    if let Err(e) = verify::verify_bundle(&opts.verify, &bundle) {
                         proto::write_error(&mut w, ERR_VERIFY_FAILED, &format!("{e:#}"))?;
                         continue;
                     }
