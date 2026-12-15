@@ -1,0 +1,6 @@
+[Service]
+ExecStart = "cfs-sync mount --restricted --"
+Restart = "no"
+NoNewPrivileges = true
+CapabilityBoundingSet = ["CAP_SYS_ADMIN"]
+ProtectHome = "true"

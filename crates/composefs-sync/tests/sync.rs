@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey};
 use rand::rngs::OsRng;
-use rsa::pkcs1::EncodeRsaPublicKey;
+use rsa::pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey};
+use rsa::pkcs8::EncodePrivateKey;
 use rsa::{Pkcs1v15Sign, RsaPrivateKey};
 use sha2::{Digest, Sha256};
 use x509_cert::der::asn1::BitString;
@@ -28,11 +29,12 @@ use composefs_sync::erofs::collect_objects;
 use composefs_sync::proto::{self, ENC_RAW, ENC_ZSTD};
 use composefs_sync::store::{CasStore, RefBundle};
 use composefs_sync::verity::{
-    compute_verity, digest_to_object_pathname, FsVerityHasher, BLOCK_SIZE,
+    compute_verity, digest_to_object_pathname, measure_verity_fd, FsVerityHasher, MeasureError,
+    BLOCK_SIZE,
 };
 use composefs_sync::RemoteTarget;
 
-const BIN: &str = env!("CARGO_BIN_EXE_composefs-sync");
+const BIN: &str = env!("CARGO_BIN_EXE_cfs-sync");
 
 /// Build a valid composefs V1 EROFS image containing inline dir root + regular external files.
 fn build_minimal_erofs(objects: &[(&str, &[u8; 32], u64)]) -> Vec<u8> {
@@ -148,7 +150,7 @@ fn populate_cas(
         let (_, p) = proto::read_frame(&mut cur, 1024).unwrap().unwrap();
         let (_, size, enc) = proto::decode_obj_start(&p).unwrap();
         store
-            .write_verified_object(&digest, size, enc, &mut cur, false)
+            .write_verified_object(&digest, size, enc, &mut cur, false, false)
             .unwrap();
         digests.push(digest);
         entries.push((*name, data.len() as u64));
@@ -175,7 +177,7 @@ fn populate_cas(
         erofs,
         sidecars: sc,
     };
-    store.commit_ref_and_sidecars(ref_name, &bundle, false).unwrap();
+    store.commit_ref_and_sidecars(ref_name, &bundle, false, false).unwrap();
     (erofs_digest, digests)
 }
 
@@ -378,7 +380,7 @@ fn ed25519_sig_verification_pull_and_push() {
 
     // Push server enforcing --pub-key rejects wrong key and accepts valid signature.
     let push_bad_exec = format!(
-        "{BIN} serve --stdio --cas {} --pub-key {wrong_key_b64}",
+        "{BIN} serve --stdio --allow-push --cas {} --pub-key {wrong_key_b64}",
         push_cas.display()
     );
     let fail_push = Command::new(BIN)
@@ -391,7 +393,7 @@ fn ed25519_sig_verification_pull_and_push() {
     assert!(!push_cas.exists());
 
     let push_ok_exec = format!(
-        "{BIN} serve --stdio --cas {} --pub-key {pub_key_b64}",
+        "{BIN} serve --stdio --allow-push --cas {} --pub-key {pub_key_b64}",
         push_cas.display()
     );
     let ok_push = Command::new(BIN)
@@ -596,7 +598,7 @@ fn corrupt_stream_rejected_and_existing_readonly_object_never_overwritten() {
     let (_, size, enc) = proto::decode_obj_start(&payload).unwrap();
     assert_eq!(enc, ENC_ZSTD);
     let err = store
-        .write_verified_object(&expected, size, enc, &mut cur, false)
+        .write_verified_object(&expected, size, enc, &mut cur, false, false)
         .unwrap_err();
     assert!(err.to_string().contains("digest mismatch"), "unexpected err: {err:#}");
 
@@ -617,7 +619,7 @@ fn corrupt_stream_rejected_and_existing_readonly_object_never_overwritten() {
     let mut bomb_cur = bomb_wire.as_slice();
     let _ = proto::read_frame(&mut bomb_cur, 1024).unwrap().unwrap();
     let bomb_err = store
-        .write_verified_object(&expected, 128, ENC_ZSTD, &mut bomb_cur, false)
+        .write_verified_object(&expected, 128, ENC_ZSTD, &mut bomb_cur, false, false)
         .unwrap_err();
     assert!(
         bomb_err.to_string().contains("receiving CAS object"),
@@ -637,7 +639,7 @@ fn corrupt_stream_rejected_and_existing_readonly_object_never_overwritten() {
     let mut good_cur = good_wire.as_slice();
     let _ = proto::read_frame(&mut good_cur, 1024).unwrap().unwrap();
     assert!(store
-        .write_verified_object(&expected, good.len() as u64, ENC_RAW, &mut good_cur, false)
+        .write_verified_object(&expected, good.len() as u64, ENC_RAW, &mut good_cur, false, false)
         .unwrap());
     let meta1 = fs::metadata(&obj_path).unwrap();
     assert_eq!(meta1.permissions().mode() & 0o777, 0o444);
@@ -645,7 +647,7 @@ fn corrupt_stream_rejected_and_existing_readonly_object_never_overwritten() {
     let mut dup_cur = good_wire.as_slice();
     let _ = proto::read_frame(&mut dup_cur, 1024).unwrap().unwrap();
     assert!(!store
-        .write_verified_object(&expected, good.len() as u64, ENC_RAW, &mut dup_cur, false)
+        .write_verified_object(&expected, good.len() as u64, ENC_RAW, &mut dup_cur, false, false)
         .unwrap());
     assert_eq!(fs::metadata(&obj_path).unwrap().ino(), meta1.ino());
 }
@@ -668,7 +670,7 @@ fn socket_activation_unix_and_tcp_with_idle_exit() {
         let out = Command::new(BIN)
             .args(["--cas"])
             .arg(&dst)
-            .args(["pull", &unix_uri, "--image", "activated.erofs"])
+            .args(["pull", "--unsigned", &unix_uri, "--image", "activated.erofs"])
             .output()
             .unwrap();
         assert!(
@@ -685,7 +687,7 @@ fn socket_activation_unix_and_tcp_with_idle_exit() {
     let addr = tcp_listener.local_addr().unwrap();
     let tcp_fd = OwnedFd::from(tcp_listener);
     let tcp_cas = tmp.path().join("tcp-cas");
-    let tcp_server = spawn_activated_serve(&tcp_cas, &tcp_fd, false, &[]);
+    let tcp_server = spawn_activated_serve(&tcp_cas, &tcp_fd, false, &["--allow-push"]);
     drop(tcp_fd);
 
     let tcp_uri = format!("tcp://{addr}");
@@ -705,7 +707,7 @@ fn socket_activation_unix_and_tcp_with_idle_exit() {
     let pull_out = Command::new(BIN)
         .args(["--cas"])
         .arg(&dst_tcp)
-        .args(["pull", &tcp_uri, "--image", "activated.erofs"])
+        .args(["pull", "--unsigned", &tcp_uri, "--image", "activated.erofs"])
         .output()
         .unwrap();
     assert!(
@@ -720,12 +722,137 @@ fn socket_activation_unix_and_tcp_with_idle_exit() {
 }
 
 #[test]
+fn insecure_mode_skips_verity_and_conflicts_with_require_verity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_cas = tmp.path().join("src-cas");
+    let pull_cas = tmp.path().join("pull-cas");
+    let push_cas = tmp.path().join("push-cas");
+
+    let payload = b"insecure mode payload checking userspace digest\n".repeat(120);
+    let (_, digests) = populate_cas(&src_cas, "fast.erofs", &[("fast.bin", &payload)], &[]);
+    let obj_rel = digest_to_object_pathname(&digests[0]);
+
+    let serve_pull_cmd = format!(
+        "{BIN} serve --stdio --cas '{}'",
+        src_cas.display()
+    );
+    // Single-flag `--unsigned` skips both signature check and kernel fs-verity/fsync.
+    let pull_out = Command::new(BIN)
+        .args(["--cas"])
+        .arg(&pull_cas)
+        .args([
+            "pull",
+            "--unsigned",
+            "--exec",
+            &serve_pull_cmd,
+            "--image",
+            "fast.erofs",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pull_out.status.success(),
+        "unsigned fast pull failed: {}",
+        String::from_utf8_lossy(&pull_out.stderr)
+    );
+    assert!(pull_cas.join("images/refs/fast.erofs").exists());
+
+    let pulled_obj = pull_cas.join("objects").join(&obj_rel);
+    assert_eq!(
+        fs::metadata(&pulled_obj).unwrap().permissions().mode() & 0o777,
+        0o444
+    );
+    let pulled_file = fs::File::open(&pulled_obj).unwrap();
+    assert!(matches!(
+        measure_verity_fd(&pulled_file),
+        Err(MeasureError::NotEnabled | MeasureError::Unsupported)
+    ));
+
+    let pulled_erofs = fs::File::open(pull_cas.join("images/refs/fast.erofs")).unwrap();
+    assert!(matches!(
+        measure_verity_fd(&pulled_erofs),
+        Err(MeasureError::NotEnabled | MeasureError::Unsupported)
+    ));
+
+    // Corrupt objects must still fail userspace digest verification under --insecure.
+    let mut bad = payload.clone();
+    bad[0] ^= 0xff;
+    let mut bad_wire = Vec::new();
+    proto::send_object_stream(
+        &mut bad_wire,
+        &digests[0],
+        &mut bad.as_slice(),
+        bad.len() as u64,
+        false,
+    )
+    .unwrap();
+    let mut bad_cur = bad_wire.as_slice();
+    let _ = proto::read_frame(&mut bad_cur, 1024).unwrap().unwrap();
+    let pull_store = CasStore::open_existing(&pull_cas).unwrap();
+    let corrupt_err = pull_store
+        .write_verified_object(&digests[0], bad.len() as u64, ENC_RAW, &mut bad_cur, false, true)
+        .unwrap_err();
+    assert!(
+        corrupt_err.to_string().contains("digest mismatch"),
+        "unexpected corrupt err: {corrupt_err:#}"
+    );
+
+    // Push into a server running --insecure also skips kernel fs-verity.
+    let serve_push_cmd = format!(
+        "{BIN} serve --stdio --allow-push --insecure --cas '{}'",
+        push_cas.display()
+    );
+    let push_out = Command::new(BIN)
+        .args(["--cas"])
+        .arg(&src_cas)
+        .args([
+            "push",
+            "--exec",
+            &serve_push_cmd,
+            "--image",
+            "fast.erofs",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        push_out.status.success(),
+        "insecure push failed: {}",
+        String::from_utf8_lossy(&push_out.stderr)
+    );
+    let pushed_obj = push_cas.join("objects").join(&obj_rel);
+    assert_eq!(
+        fs::metadata(&pushed_obj).unwrap().permissions().mode() & 0o777,
+        0o444
+    );
+    let pushed_file = fs::File::open(&pushed_obj).unwrap();
+    assert!(matches!(
+        measure_verity_fd(&pushed_file),
+        Err(MeasureError::NotEnabled | MeasureError::Unsupported)
+    ));
+
+    // CLI conflict checks: --unsigned (and hidden --insecure alias) cannot combine with --require-verity.
+    for sub in ["serve", "pull"] {
+        for flag in ["--unsigned", "--insecure"] {
+            let mut args = vec![sub, flag, "--require-verity"];
+            if sub == "pull" {
+                args.extend(["--image", "fast.erofs", "--exec", "true"]);
+            }
+            let conflict = Command::new(BIN).args(&args).output().unwrap();
+            assert!(
+                !conflict.status.success(),
+                "{sub} {flag} --require-verity should fail"
+            );
+        }
+    }
+}
+
+#[test]
 fn parses_remote_targets() {
     assert_eq!(
         RemoteTarget::parse(
             Some("ssh://builder@host.example:2222"),
             None,
-            "/z/composefs".into(),
+            None,
             None,
             vec![]
         )
@@ -733,7 +860,7 @@ fn parses_remote_targets() {
         RemoteTarget::Ssh {
             destination: "builder@host.example".into(),
             port: Some(2222),
-            remote_cas: "/z/composefs".into(),
+            remote_cas: None,
             remote_cmd: None,
             ssh_opts: vec![],
         }
@@ -742,7 +869,7 @@ fn parses_remote_targets() {
         RemoteTarget::parse(
             Some("ssh://[::1]:2200"),
             None,
-            "/z/composefs".into(),
+            Some("/nix/var/cfs".into()),
             None,
             vec![]
         )
@@ -750,7 +877,7 @@ fn parses_remote_targets() {
         RemoteTarget::Ssh {
             destination: "::1".into(),
             port: Some(2200),
-            remote_cas: "/z/composefs".into(),
+            remote_cas: Some("/nix/var/cfs".into()),
             remote_cmd: None,
             ssh_opts: vec![],
         }
@@ -759,7 +886,7 @@ fn parses_remote_targets() {
         RemoteTarget::parse(
             Some("unix:///run/cfs.sock"),
             None,
-            "/z/composefs".into(),
+            None,
             None,
             vec![]
         )
@@ -770,11 +897,302 @@ fn parses_remote_targets() {
         RemoteTarget::parse(
             Some("tcp://127.0.0.1:7777"),
             None,
-            "/z/composefs".into(),
+            None,
             None,
             vec![]
         )
         .unwrap(),
         RemoteTarget::Tcp("127.0.0.1:7777".into())
     );
+    assert_eq!(
+        RemoteTarget::parse(Some("oci://ghcr.io/costinm"), None, None, None, vec![]).unwrap(),
+        RemoteTarget::Oci {
+            base: "oci://ghcr.io/costinm".into()
+        }
+    );
+    assert_eq!(
+        RemoteTarget::parse(
+            Some("http://127.0.0.1:5000/composefs"),
+            None,
+            None,
+            None,
+            vec![]
+        )
+        .unwrap(),
+        RemoteTarget::Oci {
+            base: "http://127.0.0.1:5000/composefs".into()
+        }
+    );
+}
+
+#[test]
+fn serve_is_read_only_by_default() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_cas = tmp.path().join("src");
+    let dst_cas = tmp.path().join("dst");
+    populate_cas(&src_cas, "ro.cfs", &[("data.bin", b"read-only-check-data")], &[]);
+
+    let ro_exec = format!("{BIN} serve --stdio --cas {}", src_cas.display());
+    let ro_push = Command::new(BIN)
+        .args(["--cas"])
+        .arg(&src_cas)
+        .args(["push", "--exec", &ro_exec, "--image", "ro.cfs"])
+        .output()
+        .unwrap();
+    assert!(!ro_push.status.success(), "default serve should reject push");
+    let err_msg = String::from_utf8_lossy(&ro_push.stderr);
+    assert!(err_msg.contains("read-only"), "unexpected stderr: {err_msg}");
+
+    let rw_exec = format!(
+        "{BIN} serve --stdio --allow-push --cas {}",
+        dst_cas.display()
+    );
+    let rw_push = Command::new(BIN)
+        .args(["--cas"])
+        .arg(&src_cas)
+        .args(["push", "--exec", &rw_exec, "--image", "ro.cfs"])
+        .output()
+        .unwrap();
+    assert!(
+        rw_push.status.success(),
+        "--allow-push should succeed: {}",
+        String::from_utf8_lossy(&rw_push.stderr)
+    );
+    assert!(dst_cas.join("images/refs/ro.cfs").exists());
+}
+
+#[test]
+fn pull_requires_signature_by_default() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_cas = tmp.path().join("src");
+    let dst_cas = tmp.path().join("dst");
+    let missing_efi = tmp.path().join("no-efi");
+    fs::create_dir_all(&missing_efi).unwrap();
+
+    populate_cas(&src_cas, "unsigned.cfs", &[("f.bin", b"unsigned-payload")], &[]);
+    let src_exec = format!("{BIN} serve --stdio --cas {}", src_cas.display());
+
+    // Without UEFI db or configured pubkey/cert, pull rejects by default and leaves dst_cas absent.
+    let fail = Command::new(BIN)
+        .args(["--cas"])
+        .arg(&dst_cas)
+        .args([
+            "pull",
+            "--exec",
+            &src_exec,
+            "--efi-path",
+        ])
+        .arg(&missing_efi)
+        .arg("unsigned")
+        .output()
+        .unwrap();
+    assert!(!fail.status.success(), "unsigned pull must fail without --unsigned");
+    assert!(!dst_cas.exists());
+
+    // Explicit --unsigned succeeds and auto-creates default config file.
+    let ok = Command::new(BIN)
+        .args(["--cas"])
+        .arg(&dst_cas)
+        .args(["pull", "--unsigned", "--exec", &src_exec, "unsigned"])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "--unsigned pull failed: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(dst_cas.join("images/refs/unsigned.cfs").exists());
+    assert!(dst_cas.join("config").exists());
+}
+
+#[test]
+fn self_contained_sign_and_verify_ed25519_and_rsa_db() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = tmp.path().join("cas");
+    let keys_dir = tmp.path().join("uefi-keys");
+    let efi_dir = tmp.path().join("efivars");
+    fs::create_dir_all(&keys_dir).unwrap();
+    fs::create_dir_all(&efi_dir).unwrap();
+
+    populate_cas(&cas, "app.cfs", &[("bin/app", &vec![0x33u8; 4096])], &[]);
+
+    let (priv1, key_id1, cert_der1, cert_pem1, efi_db1) = build_rsa_cert_and_esl();
+    let (priv2, key_id2, _cert_der2, cert_pem2, _efi_db2) = build_rsa_cert_and_esl();
+    let pkcs8_pem1 = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        base64::engine::general_purpose::STANDARD.encode(priv1.to_pkcs8_der().unwrap().as_bytes())
+    );
+    let pkcs1_pem2 = format!(
+        "-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----\n",
+        base64::engine::general_purpose::STANDARD.encode(priv2.to_pkcs1_der().unwrap().as_bytes())
+    );
+
+    fs::write(keys_dir.join("db.key"), pkcs8_pem1).unwrap();
+    fs::write(keys_dir.join("db.crt"), &cert_pem1).unwrap();
+    let rot_dir = keys_dir.join(&key_id2);
+    fs::create_dir_all(&rot_dir).unwrap();
+    fs::write(rot_dir.join("db.key"), pkcs1_pem2).unwrap();
+    fs::write(rot_dir.join("db.crt"), &cert_pem2).unwrap();
+
+    let ed_key = SigningKey::generate(&mut OsRng);
+    fs::write(keys_dir.join("image_key.raw"), ed_key.to_bytes()).unwrap();
+    let ed_pub_path = tmp.path().join("image.pub");
+    fs::write(
+        &ed_pub_path,
+        format!(
+            "{}\n",
+            base64::engine::general_purpose::STANDARD.encode(ed_key.verifying_key().as_bytes())
+        ),
+    )
+    .unwrap();
+
+    // Sign via `cfs-sync sign app --keys <keys_dir>`.
+    let sign_out = Command::new(BIN)
+        .args(["--cas"])
+        .arg(&cas)
+        .args(["sign", "app", "--keys"])
+        .arg(&keys_dir)
+        .output()
+        .unwrap();
+    assert!(
+        sign_out.status.success(),
+        "cfs-sync sign failed: {}",
+        String::from_utf8_lossy(&sign_out.stderr)
+    );
+    assert!(cas.join(format!("images/refs/app.cfs.{key_id1}.db.sig")).exists());
+    assert!(cas.join(format!("images/refs/app.cfs.{key_id2}.db.sig")).exists());
+    assert!(cas.join("images/refs/app.cfs.sig").exists());
+
+    fs::write(efi_dir.join("db-d719b2cb-3d3a-4596-a3bc-dad00e67656f"), efi_db1).unwrap();
+    let cert2_path = tmp.path().join("cert2.pem");
+    let cert1_der_path = tmp.path().join("cert1.der");
+    fs::write(&cert2_path, cert_pem2).unwrap();
+    fs::write(&cert1_der_path, cert_der1).unwrap();
+
+    // `cfs-sync verify app` verifies UEFI db automatically when CFS_EFI_PATH is set,
+    // and also works with explicit --cert (rotation key) and --pub-key (file path).
+    let v_efi = Command::new(BIN)
+        .env("CFS_EFI_PATH", &efi_dir)
+        .args(["--cas"])
+        .arg(&cas)
+        .args(["verify", "app"])
+        .output()
+        .unwrap();
+    assert!(
+        v_efi.status.success(),
+        "verify via auto UEFI db failed: {}",
+        String::from_utf8_lossy(&v_efi.stderr)
+    );
+
+    let v_rot = Command::new(BIN)
+        .args(["--cas"])
+        .arg(&cas)
+        .args(["verify", "app", "--cert"])
+        .arg(&cert2_path)
+        .args(["--pub-key"])
+        .arg(&ed_pub_path)
+        .output()
+        .unwrap();
+    assert!(
+        v_rot.status.success(),
+        "verify via rotation cert + ed25519 pub file failed: {}",
+        String::from_utf8_lossy(&v_rot.stderr)
+    );
+    let _ = cert1_der_path;
+}
+
+#[test]
+fn config_defaults_and_multi_builder_digest_match() {
+    let tmp = tempfile::tempdir().unwrap();
+    let b1_cas = tmp.path().join("b1-cas");
+    let b2_cas = tmp.path().join("b2-cas");
+    let worker_match = tmp.path().join("worker-match");
+    let worker_mismatch = tmp.path().join("worker-mismatch");
+
+    let payload = b"deterministic-erofs-object\n".repeat(250);
+    let (digest1, _) = populate_cas(&b1_cas, "app.cfs", &[("bin/app", &payload)], &[]);
+    let (digest2, _) = populate_cas(&b2_cas, "app.cfs", &[("bin/app", &payload)], &[]);
+    assert_eq!(digest1, digest2);
+
+    let key1 = SigningKey::generate(&mut OsRng);
+    let key2 = SigningKey::generate(&mut OsRng);
+    let pub1 = base64::engine::general_purpose::STANDARD.encode(key1.verifying_key().as_bytes());
+    let pub2 = base64::engine::general_purpose::STANDARD.encode(key2.verifying_key().as_bytes());
+    fs::write(b1_cas.join("images/refs/app.cfs.sig"), key1.sign(&digest1).to_bytes()).unwrap();
+    fs::write(b2_cas.join("images/refs/app.cfs.sig"), key2.sign(&digest2).to_bytes()).unwrap();
+
+    fs::create_dir_all(&worker_match).unwrap();
+    let pub1_file = tmp.path().join("b1.pub");
+    let pub2_file = tmp.path().join("b2.pub");
+    fs::write(&pub1_file, format!("{pub1}\n")).unwrap();
+    fs::write(&pub2_file, format!("{pub2}\n")).unwrap();
+    let cfg_text = format!(
+        "pub_key = {}\npub_key = {}\ninsecure = true\n",
+        pub1_file.display(),
+        pub2_file.display()
+    );
+    fs::write(worker_match.join("config"), &cfg_text).unwrap();
+
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr1 = l1.local_addr().unwrap();
+    let s1 = spawn_activated_serve(&b1_cas, &OwnedFd::from(l1), true, &[]);
+
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = l2.local_addr().unwrap();
+    let s2 = spawn_activated_serve(&b2_cas, &OwnedFd::from(l2), true, &[]);
+
+    let t1 = format!("tcp://{addr1}/app");
+    let t2 = format!("tcp://{addr2}/app");
+    let ok = Command::new(BIN)
+        .args(["--cas"])
+        .arg(&worker_match)
+        .args(["pull", &t1, &t2])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "multi-builder matching pull failed: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(worker_match.join("images/refs/app.cfs").exists());
+    let _ = wait_with_timeout(s1, Duration::from_secs(5));
+    let _ = wait_with_timeout(s2, Duration::from_secs(5));
+
+    // Mutate builder2 so both builders have valid signatures over DIFFERENT EROFS digests.
+    let (digest2_bad, _) = populate_cas(&b2_cas, "app.cfs", &[("bin/app", b"tampered-build-data-payload")], &[]);
+    assert_ne!(digest1, digest2_bad);
+    fs::write(
+        b2_cas.join("images/refs/app.cfs.sig"),
+        key2.sign(&digest2_bad).to_bytes(),
+    )
+    .unwrap();
+
+    let l1b = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr1b = l1b.local_addr().unwrap();
+    let s1b = spawn_activated_serve(&b1_cas, &OwnedFd::from(l1b), true, &[]);
+    let l2b = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2b = l2b.local_addr().unwrap();
+    let s2b = spawn_activated_serve(&b2_cas, &OwnedFd::from(l2b), true, &[]);
+
+    fs::create_dir_all(&worker_mismatch).unwrap();
+    fs::write(worker_mismatch.join("config"), &cfg_text).unwrap();
+    let bad = Command::new(BIN)
+        .args(["--cas"])
+        .arg(&worker_mismatch)
+        .args([
+            "pull",
+            &format!("tcp://{addr1b}/app"),
+            &format!("tcp://{addr2b}/app"),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success(), "mismatched builders must be rejected");
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        bad_err.contains("digest mismatch across builders"),
+        "unexpected stderr: {bad_err}"
+    );
+    assert!(!worker_mismatch.join("images/refs/app.cfs").exists());
+    let _ = wait_with_timeout(s1b, Duration::from_secs(5));
+    let _ = wait_with_timeout(s2b, Duration::from_secs(5));
 }

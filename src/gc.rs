@@ -118,6 +118,7 @@ pub fn gc(opts: &GcOptions) -> Result<GcReport> {
     let mut parsed_erofs_ids = HashSet::new();
 
     let mut all_images: HashMap<String, Sha256HashValue> = HashMap::new();
+    let mut direct_images: HashSet<String> = HashSet::new();
     let mut image_ids: HashSet<Sha256HashValue> = HashSet::new();
     let mut all_streams: HashMap<String, Sha256HashValue> = HashMap::new();
     let mut id_to_stream_name: HashMap<Sha256HashValue, String> = HashMap::new();
@@ -150,18 +151,27 @@ pub fn gc(opts: &GcOptions) -> Result<GcReport> {
                     }
                     FileType::RegularFile => {
                         if !is_sidecar_bytes(filename.to_bytes()) {
-                            let data = read_fd_bytes(
-                                openat(
-                                    &images_fd,
-                                    filename,
-                                    OFlags::RDONLY | OFlags::CLOEXEC,
-                                    Mode::empty(),
-                                )
-                                .with_context(|| format!("opening images/{filename:?}"))?,
-                            )?;
-                            collect_erofs_bytes(&data, &mut live_objects).with_context(|| {
-                                format!("reading EROFS image images/{filename:?}")
-                            })?;
+                            let name = OsStr::from_bytes(filename.to_bytes())
+                                .to_string_lossy()
+                                .into_owned();
+                            if let Ok(id) = Sha256HashValue::from_hex(filename.to_bytes()) {
+                                image_ids.insert(id.clone());
+                                all_images.insert(name.clone(), id);
+                                direct_images.insert(name);
+                            } else {
+                                let data = read_fd_bytes(
+                                    openat(
+                                        &images_fd,
+                                        filename,
+                                        OFlags::RDONLY | OFlags::CLOEXEC,
+                                        Mode::empty(),
+                                    )
+                                    .with_context(|| format!("opening images/{filename:?}"))?,
+                                )?;
+                                collect_erofs_bytes(&data, &mut live_objects).with_context(|| {
+                                    format!("reading EROFS image images/{filename:?}")
+                                })?;
+                            }
                         }
                     }
                     _ => {}
@@ -180,15 +190,34 @@ pub fn gc(opts: &GcOptions) -> Result<GcReport> {
             }
 
             for (name, id) in &all_images {
-                let is_locked = match objects_fd.as_ref() {
-                    Some(obj_dir) => is_object_locked(obj_dir, id)?,
-                    None => false,
+                let is_direct = direct_images.contains(name);
+                let is_locked = if is_direct {
+                    let c_name = CString::new(name.as_bytes()).context("building image name")?;
+                    is_file_locked(&images_fd, &c_name)?
+                } else {
+                    match objects_fd.as_ref() {
+                        Some(obj_dir) => is_object_locked(obj_dir, id)?,
+                        None => false,
+                    }
                 };
 
                 if root_image_names.contains(name) || is_locked {
                     live_objects.insert(id.clone());
                     if !parsed_erofs_ids.contains(id) {
-                        if let Some(obj_dir) = objects_fd.as_ref() {
+                        if is_direct {
+                            if let Ok(fd) = openat(
+                                &images_fd,
+                                name.as_str(),
+                                OFlags::RDONLY | OFlags::CLOEXEC,
+                                Mode::empty(),
+                            ) {
+                                let data = read_fd_bytes(fd)?;
+                                collect_erofs_bytes(&data, &mut live_objects).with_context(
+                                    || format!("collecting objects for direct image {name}"),
+                                )?;
+                                parsed_erofs_ids.insert(id.clone());
+                            }
+                        } else if let Some(obj_dir) = objects_fd.as_ref() {
                             if let Some(fd) = open_object_optional(obj_dir, id)? {
                                 let data = read_fd_bytes(fd)?;
                                 collect_erofs_bytes(&data, &mut live_objects).with_context(
@@ -759,9 +788,24 @@ fn cleanup_dir_links(
                     }
                 }
             }
-            _ => {
+            FileType::RegularFile => {
+                if !recursive && !is_sidecar_bytes(filename.to_bytes()) {
+                    if let Ok(id) = Sha256HashValue::from_hex(filename.to_bytes()) {
+                        if !live_objects.contains(&id) {
+                            count += 1;
+                            pruned_names
+                                .insert(OsStr::from_bytes(filename.to_bytes()).to_os_string());
+                            if !dry_run {
+                                unlinkat(dirfd, filename, AtFlags::empty()).with_context(|| {
+                                    format!("unlinking unanchored image {filename:?}")
+                                })?;
+                            }
+                        }
+                    }
+                }
                 // Leave regular sidecars (e.g. .sig, .db.sig, .basedir) intact.
             }
+            _ => {}
         }
     }
     Ok(count)

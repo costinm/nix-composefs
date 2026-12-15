@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use nix_composefs::build::{build, BuildOptions};
+use nix_composefs::build::{build, BuildMode, BuildOptions};
 use nix_composefs::store::{read_completion, StorePath};
 
 fn write(path: &Path, content: &[u8]) {
@@ -45,6 +45,8 @@ fn build_populates_repository_from_nix32_completion() {
             cas: cas.clone(),
             image: image.into(),
             threads: 1,
+            mode: BuildMode::Copy,
+            native_redirects: false,
         },
     )
     .unwrap();
@@ -77,6 +79,8 @@ fn build_populates_repository_from_nix32_completion() {
             cas: cas.clone(),
             image: "slots/101.composefs".into(),
             threads: 1,
+            mode: BuildMode::Copy,
+            native_redirects: false,
         },
     )
     .unwrap();
@@ -96,6 +100,8 @@ fn build_populates_repository_from_nix32_completion() {
             cas,
             image: "bad.composefs".into(),
             threads: 1,
+            mode: BuildMode::Copy,
+            native_redirects: false,
         },
     )
     .is_err());

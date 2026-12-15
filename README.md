@@ -1,81 +1,74 @@
-# nix-composefs
+# nix-composefs (`nix-cfs` / `cfs-sync`)
 
-The core idea: build and sign a Nix or NixOS app and all deps on a trusted machine.
-Distribute efficiently to multiple worker machines - where it just runs as a
-real read-only composefs image backed by a CAS.
+Build, sign, sync, and verify composefs V1 EROFS metadata images and CAS digest
+stores rooted at `/nix/var/cfs` for Nix closures and directory trees. See
+[docs/flow.md](docs/flow.md) for the minimal standard flow and
+[docs/advanced.md](docs/advanced.md) for `bwrap`, OCI remotes, systemd/mesh-init
+mount services, and all config/env settings.
 
-It takes Nix closures and builds composefs V1 EROFS metadata images backed by a
-composefs digest store. It is only for builder-to-worker deployment, not a
-replacement for normal Nix store copy or daemon semantics which continue to be
-used on the build machines.
+It is for builder-to-signer-to-worker deployment rather than replacing normal
+Nix store or daemon semantics on build machines.
 
-`nix-composefs` uses `composefs-rs` for the tree scanner, V1 EROFS writer,
-reader, and `FlatDigestStore` (`<cas>/objects/xx/<62-hex>`). The default
-repository root is `/z/composefs`. `meta.json` is **strictly optional**: without
-`meta.json`, both `build` and `gc` use the exact same fixed defaults
-(`fsverity-sha256-12` with 4 KiB blocks, EROFS V1 with 64-byte inline threshold,
-and userspace fs-verity digest fallback on builders).
+`nix-cfs` uses `composefs-rs` for the tree scanner, V1 EROFS writer/reader, and
+`FlatDigestStore` (`<cas>/objects/xx/<62-hex>`). The default repository root
+is `/nix/var/cfs`, default image suffix is `.cfs` (`.composefs` remains
+supported on read), and `meta.json` is **strictly optional** (`fsverity-sha256-12`
+with 4 KiB blocks and EROFS V1 64-byte inline threshold are used automatically).
 
-`costinm/initos` or another project owns image signing, verification, import,
-and runtime mounting. Use the read-only OCI server or a transport such as
-`rsync` to distribute the image and its backing objects.
+`cfs-sync` (`crates/composefs-sync`) is a standalone, OpenSSL-free binary for
+SSH/`unix://`/`tcp://`/OCI CAS sync as well as pure-Rust image signing (`cfs-sync sign`),
+verification (`cfs-sync verify`), and direct read-only mounting (`cfs-sync mount` / `umount`).
 
 ## Trust model
 
 The signed composefs image is the sole filesystem manifest. It contains the
 authenticated directory tree, per-path metadata, backing-object redirects, and
-expected fs-verity digests. OCI, SSH, rsync, or another transport may deliver
-the image and objects, but cannot alter the mounted tree without failing
-fs-verity or InitOS image-signature verification.
+expected fs-verity digests. SSH, OCI, or untrusted mirrors may deliver images and
+objects, but cannot alter the mounted tree without failing signature verification
+or fs-verity.
 
 ```text
-InitOS image signature -> EROFS fs-verity digest -> composefs metadata
+signer/UEFI db signature -> EROFS fs-verity digest -> composefs metadata
                                                     -> backing-object digest
 ```
 
-Workers mount the verified image (or check out verified individual files by
-hardlinking from `objects/xx/<62-hex>`); they do not materialize a writable
-physical `/nix/store`. Because objects on workers carry kernel `fs-verity` and
-`0444` permissions, hardlinked checkouts are immutable even to root.
+`builders` auto-generate lower-trust Ed25519 keys (`keys/builder.key` +
+`builder.pub`); `signer` verifies builder signatures (and can cross-check
+matching EROFS digests across multiple builders) before re-signing with the
+prod UEFI `db` key (`cfs-sync sign`). Prod `workers` verify against UEFI `db` (or
+`/nix/var/cfs/config`), seal objects with kernel `fs-verity` + `0444`, and
+mount or hardlink-checkout verified files.
 
-## Build
-
-```sh
-nix-store -qR /nix/store/xxx-package | nix-composefs --image system.composefs
-```
-
-The completion defaults to standard input; `/nix/store` and `/z/composefs` are
-the default store and repository paths. Use `--paths`, `--store`, or `--cas`
-only when a build needs different locations. The build populates
-`<cas>/objects/xx/<62-hex>` and writes a V1 metadata-only EROFS image:
-`--image` is the repository ref name under `images/refs/` (not an external file
-path) — the EROFS image itself is stored once in `objects/`, linked from
-`images/<digest>`, and anchored at `images/refs/system.composefs`. No
-`meta.json` is required or created (if `meta.json` is already present, its
-algorithm must match `fsverity-sha256-12`).
-
-The builder enables kernel fs-verity when supported and falls back to computing
-composefs-compatible fs-verity digests in userspace (`FlatDigestStore` insecure
-mode), so the builder filesystem does not need fs-verity support.
-
-To import an arbitrary directory tree (not tied to `/nix/store`, e.g., firmware
-trees, `/etc` overlays, or container rootfs bundles) into `<cas>/objects` and
-create a composefs V1 EROFS image mountable back onto that directory:
+## Build & Init
 
 ```sh
-# Imports /path/to/dir -> /z/composefs/images/refs/dir.composefs (or --image <NAME>):
-nix-composefs import --cas /z/composefs /path/to/dir
-
-# Mount back over /path/to/dir (requires root / CAP_SYS_ADMIN; remove -o verity if FS lacks fs-verity):
-mount.composefs -o basedir=/z/composefs/objects /z/composefs/images/refs/dir.composefs /path/to/dir
-# Or using kernel EROFS loop + overlayfs (the EROFS root includes 00..ff whiteouts hiding CAS shards):
-mount -t erofs -o loop,ro /z/composefs/images/refs/dir.composefs /mnt/.meta
-mount -t overlay composefs -o metacopy=on,redirect_dir=on,lowerdir=/mnt/.meta::/z/composefs/objects /path/to/dir
+nix-cfs init                               # optional: creates /nix/var/cfs, config, builder.key
+nix build .#nixtarget -o target/app
+nix-cfs build target/app                   # creates target/app -> app.cfs + app.cfs.sig
 ```
 
-Sign the resulting image through the existing InitOS release flow, ship it and
-the referenced objects through the chosen transport, import objects with
-fs-verity, then have InitOS verify and mount it with verity enforcement.
+`nix-cfs build <TARGET>` follows symlinks, names the ref `<TARGET>.cfs`
+(override with `--image`), queries `nix-store -qR` when `<TARGET>` resolves into
+`--store`, or packs the directory tree otherwise. `--cas` defaults to
+`$CFS_CAS`, `$COMPOSEFS_CAS`, or `/nix/var/cfs` (`--store` defaults to `/nix/store`).
+You can also pipe store paths via stdin or `--paths`:
+
+```sh
+nix-store -qR /nix/store/xxx-package | nix-cfs build --image system
+```
+
+- When `<cas>` and `<store>` share a filesystem: defaults to **in-place** when
+  permitted, else `FICLONE` CoW reflink without mutating source files (`--copy`).
+- Pass `--no-copy` (`--direct`) on builders/CI to compute userspace fs-verity
+  digests and index `/nix/store` paths in `<cas>/sources.tsv` without copying objects.
+- Pass `--no-sign` to skip automatic builder signing (`$CFS_NO_SIGN=1`).
+
+To import an arbitrary directory tree into `<cas>/objects` and create `<DIR>.cfs`:
+
+```sh
+nix-cfs import /path/to/dir
+sudo cfs-sync mount dir                # verifies and mounts at /mnt/dir
+```
 
 ## Checkout & Nix DB registration
 
@@ -87,12 +80,12 @@ object (`--require-verity` fails if the filesystem does not support `fs-verity`)
 
 ```sh
 # Check out an arbitrary directory or subpath from the CAS via hardlinks:
-nix-composefs checkout --cas /z/composefs --image app-bundle.composefs /srv/app
-nix-composefs checkout --cas /z/composefs --image system.composefs --subpath etc/foo /tmp/foo
+nix-cfs checkout app-bundle /srv/app
+nix-cfs checkout system --subpath etc/foo /tmp/foo
 
 # Check out Nix store paths into /nix/store via hardlinks AND register them in
 # Nix's SQLite DB (`nix-store --load-db`) without duplicating files:
-nix-composefs checkout --cas /z/composefs --image system.composefs /nix/store --import
+nix-cfs checkout system --import
 ```
 
 Unlike `nix-store --import` (which extracts raw bytes from a NAR stream and
@@ -116,116 +109,37 @@ and exact `objects/xx/<62-hex>` digests for arbitrary directories.
 ## Serve composefs via OCI
 
 ```sh
-nix-composefs import --cas /z/composefs --image firmware.erofs /path/to/firmware
-nix-composefs serve --cas /z/composefs
-
-skopeo copy --src-tls-verify=false --dest-oci-accept-uncompressed-layers \
-  docker://127.0.0.1:5000/composefs/firmware.erofs:latest oci:./firmware-oci:latest
-umoci unpack --rootless --image ./firmware-oci:latest ./firmware-bundle
+nix-cfs import --image firmware.erofs /path/to/firmware
+nix-cfs serve
 ```
 
-Repeat the copy into the same OCI layout to reuse previously downloaded blobs.
-`composefs/<ref>` maps to `<cas>/images/refs/<ref>`, including nested names
-that follow OCI repository naming rules. The server resolves the ref and
-generates its image on the first request and when the ref changes. It serves
-HTTP GET/HEAD and listens on `127.0.0.1:5000` by default; for remote access,
-put it behind a TLS proxy with any required authentication.
+Serves HTTP GET/HEAD at `/v2/composefs/<ref>` and `/v2/cfs/<ref>` on
+`127.0.0.1:5000` by default (`prune-oci-cache --keep-releases N` prunes stale
+tag history). `cfs-sync pull` also supports OCI remotes (`http://`, `https://`,
+`oci://`, `ocidir://`) natively; see [docs/advanced.md](docs/advanced.md) for
+tag semantics (`latest`, `sharded`, `single`, `from-...`, `since-...`).
 
-| Tag | Layers |
-| --- | --- |
-| `latest` | Reuse available object layers from the previous `latest`, add a layer for missing objects, and replace the final EROFS layer. Deletions emit no whiteouts. |
-| `sharded` | Group the current objects by the first hexadecimal digit of their digest, with a final EROFS layer. Unchanged shards keep the same digests, independent of publication history. |
-| `single` | Put the EROFS and all its objects in one layer. |
-| `from-<manifest-hex>` | Reuse the layers from the exact OCI manifest the client pulled. Use its 64 lowercase hex digits, without `sha256:`. |
-| `since-YYYY-MM-DD` | Use the last `latest` publication of that ref strictly before midnight UTC on that date. |
+## Sync, Sign, Verify & Mount (`cfs-sync`)
 
-Incremental pulls reuse available baseline layers that supply objects needed
-by the current EROFS. Missing objects go into at most one new layer. If GC
-removed part of a layer, the new manifest drops that layer and repacks just
-the objects it needs from it. Every incremental layout repacks if it would
-exceed 99 object layers. A `single` baseline can be reused while its original
-EROFS and all its objects exist; an unchanged `single` is returned as-is.
-Unknown baselines return `404 MANIFEST_UNKNOWN`.
-
-The per-ref history records publication times, OCI manifest digests, and the
-source EROFS fs-verity digests. It records publications when the registry
-generates a tag for a version; repeat pulls of the same tag and version do
-not move the timestamp. `single`, `sharded`, and historical pulls do not
-change the `since-` timeline. Use `from-<manifest-hex>` to select the exact
-version a host pulled.
-
-Layers are deterministic uncompressed tars with sorted objects and fixed
-ownership, mode, and timestamps. The EROFS bytes and the metadata inside them
-are preserved. The unpacked `firmware-bundle/rootfs` contains
-`images/refs/firmware.erofs` and `objects/xx/<62-hex>`, rather than the mounted
-firmware tree. Use an OCI-aware unpacker such as `umoci`, which applies
-replacement entries across layers. Import and verify those files as described
-below. The OCI config sets `architecture` to `unknown` because the transport
-package has no executable platform.
-
-The server hashes tar streams to calculate OCI digests and generates them
-again from live CAS files when pulled. It writes no tar blobs and adds no GC
-refs. A manifest is available by digest only while its EROFS and every
-layer's contents remain available. Historical manifests can still identify
-baseline layers for a new tagged pull.
-
-Full layer transfers are checked against the advertised OCI digest. Single
-byte-range requests on indexed layers seek directly to the needed payloads.
-Malformed or multipart ranges are ignored. Downloads do not hold the GC lock
-and time out after 30 seconds of output backpressure; if GC removes data
-during a download, retry the tag to obtain a fresh manifest.
-
-The cache defaults to `<cas>/cache/oci` (`/z/composefs/cache/oci` by default).
-It holds OCI configs and manifests, publication history, and layer recipes
-with sorted object digests stored in chunks of at most 64 KiB. `--cache-dir`
-uses the directory you specify directly. A legacy cache containing stored
-tar blobs is not used: move it aside while the server is stopped or choose a
-fresh `--cache-dir`.
-
-To prune metadata, stop the registry and run:
+`cfs-sync` (`crates/composefs-sync`) is a standalone, OpenSSL-free binary for
+verified sync, detached signing (`sign`), signature verification (`verify`),
+and shell-free verified read-only mounting (`mount` / `umount`):
 
 ```sh
-nix-composefs prune-oci-cache --cas /z/composefs --keep-releases 30
+cfs-sync pull builder/app          # verifies signature by default (UEFI db or /nix/var/cfs/config)
+cfs-sync sign app                  # signs app.cfs in CAS using UEFI db RSA / Ed25519 keys
+cfs-sync verify app                # verifies local CAS ref or image file
+sudo cfs-sync mount app            # verifies and mounts read-only at /mnt/app
+sudo cfs-sync umount app           # unmounts /mnt/app
+cfs-sync pull --unsigned builder/app  # explicit unverified dev pull
 ```
 
-Pass the same `--cache-dir` if you use a custom cache. Per ref, this keeps the
-last 30 publications, the last 30 `latest` releases, and the current `single`
-and `sharded` results, along with their required metadata. Pruned history
-can no longer answer old date or digest lookups. Composefs objects and refs
-are unaffected.
-
-## Sync over SSH or sockets (`composefs-sync`)
-
-`composefs-sync` (`crates/composefs-sync`) is a standalone, OpenSSL-free binary for
-direct verified sync of an EROFS image, its signature sidecars (`*.sig`,
-`*.db.sig`, `*.<key-id>.db.sig`, `*.basedir`), and only the backing
-`objects/xx/<62-hex>` missing on the destination:
-
-```sh
-# Pull with native InitOS Ed25519 (.sig) or UEFI db / X.509 RSA (.<key-id>.db.sig) verification:
-composefs-sync pull --cas /z/composefs builder.example --image firmware.erofs \
-  --pub-key "$INITOS_PUB_KEY"
-composefs-sync pull --cas /z/composefs builder.example --image firmware.erofs --verify-db
-
-# Or delegate to `initos verify` / a custom hook:
-composefs-sync pull --cas /z/composefs builder.example --image firmware.erofs --verify-initos
-
-# Push from a builder to a host over SSH:
-composefs-sync push --cas /z/composefs host.example --image firmware.erofs
-```
-
-Incoming objects are hashed in pure Rust with `fsverity-sha256-12` (and sealed
-via kernel `fs-verity` ioctls when supported, falling back unless `--require-verity`
-is set), chmodded `0444`, and linked non-destructively (`linkat`, never
-overwriting existing CAS objects).
-
-`composefs-sync serve` speaks the binary `CFSSYNC1` protocol over stdin/stdout
-by default (`--stdio`), `--listen-unix <PATH>` / `--listen-tcp <ADDR>`, or
-socket-activated descriptors (`LISTEN_FD` / `LISTEN_FDS` from `mesh-init` or
-`systemd`), exiting cleanly after `--idle-timeout` seconds (default `30`) with
-no active sessions. Use `--read-only` to reject pushes and `--pub-key` /
-`--verify-db` / `--cert` / `--verify-initos` / `--verify-cmd` to gate pushes
-before any object is accepted.
+`cfs-sync serve` serves `CFSSYNC1` read-only by default (`--allow-push` opts
+into pushes) over `--stdio` (SSH default), `--listen-unix`, `--listen-tcp`, or
+socket activation (`LISTEN_FD` / `LISTEN_FDS`), streaming CAS objects from
+`objects/xx/<62-hex>` or `<cas>/sources.tsv` (`--no-copy` builder indexes).
+Incoming objects are verified in pure Rust (`fsverity-sha256-12`), sealed with
+kernel `fs-verity` (`--require-verity`, or skipped with `--unsigned`), and linked as `0444`.
 
 ## Receiver import
 
@@ -283,11 +197,11 @@ while remaining compatible with both bare C-style stores (no `meta.json`) and
   `sign.sh image`) are ignored and preserved rather than aborting GC.
 
 ```sh
-# Preview deletions without modifying /z/composefs:
-nix-composefs gc --cas /z/composefs --dry-run
+# Preview deletions without modifying /nix/var/cfs:
+nix-cfs gc --dry-run
 
 # Run GC:
-nix-composefs gc --cas /z/composefs
+nix-cfs gc
 ```
 
 ## Development
@@ -301,15 +215,13 @@ ncp-build
 ncp-test
 ```
 
-The bundle includes `nix-composefs` plus standard composefs, EROFS, and
-fs-verity runtime tools.
+The bundle includes `nix-cfs` and `cfs-sync` (with legacy `nix-composefs` /
+`composefs-sync` symlinks) plus standard composefs, EROFS, and fs-verity runtime tools.
 
 ## Deliberate boundaries
 
 - No JSON filesystem manifest or Nix `.ls`/NAR parser: use the EROFS image as authority.
-- No signing implementation: use InitOS's existing signature chain.
-- Delivery serves standard read-only OCI pulls (`nix-composefs serve`) and
-  direct CAS sync (`composefs-sync`); receiver signing policy stays external (`--verify-cmd`).
+- Pure-Rust UEFI `db` RSA + Ed25519 signing/verification (`cfs-sync`) without OpenSSL, and direct Linux kernel mounting/unmounting (`cfs-sync mount` / `umount`, with `mount.composefs` fallback on `< 6.12` kernels); unit definitions ship in `lib/systemd/system/` and `etc/mesh-init/`.
 - `meta.json` is strictly optional: defaults without `meta.json` are
   `fsverity-sha256-12` and EROFS V1, matching bare C `composefs` stores and
   `composefs-rs` defaults.

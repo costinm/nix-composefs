@@ -1,0 +1,19 @@
+[Service]
+ExecStart = "cfs-sync serve"
+User = "cfs"
+Group = "cfs"
+Restart = "no"
+NoNewPrivileges = true
+CapabilityBoundingSet = []
+ProtectHome = "true"
+
+[Resources]
+MemoryMax = "128M"
+
+[Socket]
+Accept = false
+
+[[Socket.Listen]]
+Type = "stream"
+Address = "/run/mesh/cfs-sync/sync.sock"
+Name = "cfs-sync"

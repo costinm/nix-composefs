@@ -1,8 +1,8 @@
 //! Deterministic, uncompressed OCI layers over the composefs CAS.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
@@ -10,6 +10,9 @@ use composefs::erofs::reader::collect_objects;
 use composefs::fsverity::{
     compute_verity, measure_verity_with_fallback, FsVerityHashValue, Sha256HashValue,
 };
+use composefs_sync::proto::is_valid_sidecar_suffix;
+use composefs_sync::store::CasStore;
+use composefs_sync::verity::parse_object_pathname;
 use rustix::fs::{flock, open, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
@@ -48,6 +51,8 @@ pub(super) struct Tag {
     #[serde(default)]
     policy_version: u32,
     source: String,
+    #[serde(default)]
+    sidecars_digest: String,
     pub(super) manifest: String,
 }
 
@@ -77,10 +82,18 @@ pub(super) struct Layer {
     erofs: Option<Erofs>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct ErofsSidecar {
+    path: String,
+    data: Vec<u8>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Erofs {
     source: Source,
     path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sidecars: Vec<ErofsSidecar>,
 }
 
 // Store only 32 bytes per CAS ID, in chunks of at most 64 KiB.
@@ -178,6 +191,8 @@ impl Registry {
             digest: compute_verity::<Sha256HashValue>(&image).to_hex(),
             path: source.strip_prefix(&self.cas)?.to_owned(),
         };
+        let sidecars = collect_ref_sidecars(&self.cas, name, &source.digest)?;
+        let sidecars_digest = hash_sidecars(&sidecars);
         let base = baseline.or_else(|| {
             matches!(selector, TagSelector::Incremental)
                 .then_some(previous)
@@ -187,6 +202,7 @@ impl Registry {
         if let Some(previous) = previous {
             if previous.policy_version == TAG_POLICY_VERSION
                 && previous.source == source.digest
+                && previous.sidecars_digest == sidecars_digest
                 && self.manifest_available(
                     publication,
                     &previous.manifest,
@@ -207,6 +223,7 @@ impl Registry {
             let erofs = include_erofs.then(|| Erofs {
                 source: source.clone(),
                 path: erofs_path.clone(),
+                sidecars: sidecars.clone(),
             });
             self.layer(&layer_dir, paths, &image, erofs)
         };
@@ -305,6 +322,7 @@ impl Registry {
         let state = Tag {
             policy_version: TAG_POLICY_VERSION,
             source: source.digest.clone(),
+            sidecars_digest,
             manifest: manifest_digest.clone(),
         };
         record_release(&history_path, history, &tag, state, source.digest)?;
@@ -330,6 +348,12 @@ impl Registry {
             key.update(&erofs.path);
             key.update(b"\0");
             key.update(Sha256::digest(image));
+            for sc in &erofs.sidecars {
+                key.update(b"sc\0");
+                key.update(&sc.path);
+                key.update(b"\0");
+                key.update(Sha256::digest(&sc.data));
+            }
         }
         let recipe_path = self.cache.join(format!("recipes/{:x}", key.finalize()));
         let cached: Option<Descriptor> = read_cache_json(&recipe_path)?;
@@ -357,7 +381,9 @@ impl Registry {
                 self.render(
                     &mut tar::Builder::new(&mut hash),
                     objects.iter().copied(),
-                    erofs.as_ref().map(|entry| (entry.path.as_str(), image)),
+                    erofs
+                        .as_ref()
+                        .map(|entry| (entry.path.as_str(), image, entry.sidecars.as_slice())),
                 )?;
                 let descriptor = Descriptor {
                     media_type: TAR.into(),
@@ -388,13 +414,15 @@ impl Registry {
             for (index, chunk) in objects.chunks(OBJECTS_PER_CHUNK).enumerate() {
                 let mut ids = Vec::with_capacity(chunk.len() * 32);
                 let mut sizes = Vec::with_capacity(chunk.len() * 8);
+                let mut fallback_store = None;
                 for path in chunk {
                     let object = &path["objects/".len()..];
                     let mut id = [0; 32];
                     hex::decode_to_slice(&object[..2], &mut id[..1])?;
                     hex::decode_to_slice(&object[3..], &mut id[1..])?;
                     ids.extend_from_slice(&id);
-                    let size = regular_size(&self.cas.join(path))?
+                    let (_, size) = self
+                        .open_object(path, &mut fallback_store)?
                         .with_context(|| format!("missing CAS object {path}"))?;
                     sizes.extend_from_slice(&size.to_le_bytes());
                 }
@@ -425,23 +453,57 @@ impl Registry {
         &self,
         tar: &mut tar::Builder<impl Write>,
         objects: impl Iterator<Item = &'a String>,
-        erofs: Option<(&str, &[u8])>,
+        erofs: Option<(&str, &[u8], &[ErofsSidecar])>,
     ) -> Result<()> {
-        if let Some((path, image)) = erofs {
+        if let Some((path, image, sidecars)) = erofs {
             append_file(tar, path, image.len() as u64, image)?;
+            for sc in sidecars {
+                append_file(tar, &sc.path, sc.data.len() as u64, sc.data.as_slice())?;
+            }
         }
         for path in objects {
-            self.append_object(tar, path)?;
+            let mut fallback_store = None;
+            self.append_object(tar, path, &mut fallback_store)?;
         }
         tar.finish()?;
         tar.get_mut().flush()?;
         Ok(())
     }
 
-    fn append_object(&self, tar: &mut tar::Builder<impl Write>, path: &str) -> Result<()> {
-        let object =
-            open_regular(&self.cas.join(path)).with_context(|| format!("opening {path}"))?;
-        append_regular(tar, path, object)
+    fn open_object(
+        &self,
+        path: &str,
+        fallback_store: &mut Option<CasStore>,
+    ) -> Result<Option<(File, u64)>> {
+        if let Some(file) = open_regular_if_present(&self.cas.join(path))? {
+            let size = file.metadata()?.len();
+            return Ok(Some((file, size)));
+        }
+        if let Some(rel) = path.strip_prefix("objects/") {
+            if let Some(digest) = parse_object_pathname(rel.as_bytes()) {
+                let store = match fallback_store {
+                    Some(s) => s,
+                    None => fallback_store.insert(CasStore::open_existing(&self.cas)?),
+                };
+                return store.open_object_for_send(&digest);
+            }
+        }
+        Ok(None)
+    }
+
+    fn append_object(
+        &self,
+        tar: &mut tar::Builder<impl Write>,
+        path: &str,
+        fallback_store: &mut Option<CasStore>,
+    ) -> Result<()> {
+        let (object, size) = self
+            .open_object(path, fallback_store)?
+            .with_context(|| format!("opening {path}"))?;
+        let mut data = object.take(size);
+        append_file(tar, path, size, &mut data)?;
+        ensure!(data.limit() == 0, "{path} shrank while writing layer");
+        Ok(())
     }
 
     pub(super) fn manifest_available(
@@ -560,9 +622,11 @@ impl Layer {
     }
 
     fn objects_available(&self, registry: &Registry, dir: &Path) -> Result<bool> {
+        let mut fallback_store = None;
         self.visit_objects(dir, |path, expected| {
-            Ok(regular_size(&registry.cas.join(path))?
-                .is_some_and(|size| expected.is_none_or(|expected| expected == size)))
+            Ok(registry
+                .open_object(&path, &mut fallback_store)?
+                .is_some_and(|(_, size)| expected.is_none_or(|expected| expected == size)))
         })
     }
 
@@ -607,9 +671,13 @@ impl Layer {
         let mut tar = tar::Builder::new(output);
         if let Some(erofs) = &self.erofs {
             append_regular(&mut tar, &erofs.path, erofs.source.open(registry)?)?;
+            for sc in &erofs.sidecars {
+                append_file(&mut tar, &sc.path, sc.data.len() as u64, sc.data.as_slice())?;
+            }
         }
+        let mut fallback_store = None;
         self.visit_objects(dir, |path, _| {
-            registry.append_object(&mut tar, &path)?;
+            registry.append_object(&mut tar, &path, &mut fallback_store)?;
             Ok(true)
         })?;
         tar.finish()?;
@@ -632,12 +700,23 @@ impl Layer {
         };
         if let Some(erofs) = &self.erofs {
             let file = erofs.source.open(registry)?;
-            range.entry(&erofs.path, file.metadata()?.len(), || Ok(file))?;
+            let size = file.metadata()?.len();
+            range.entry(&erofs.path, size, || Ok(Box::new(file)))?;
+            for sc in &erofs.sidecars {
+                let bytes = sc.data.clone();
+                range.entry(&sc.path, bytes.len() as u64, move || {
+                    Ok(Box::new(Cursor::new(bytes)))
+                })?;
+            }
         }
         if range.remaining != 0 {
+            let mut fallback_store = None;
             self.visit_objects(dir, |path, size| {
                 range.entry(&path, size.context("missing tar member size")?, || {
-                    open_regular(&registry.cas.join(&path))
+                    let (file, _) = registry
+                        .open_object(&path, &mut fallback_store)?
+                        .with_context(|| format!("missing CAS object {path}"))?;
+                    Ok(Box::new(file))
                 })?;
                 Ok(range.remaining != 0)
             })?;
@@ -648,6 +727,9 @@ impl Layer {
         Ok(())
     }
 }
+
+trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
 
 struct TarRange<W> {
     output: W,
@@ -675,7 +757,7 @@ impl<W: Write> TarRange<W> {
         &mut self,
         path: &str,
         size: u64,
-        open_file: impl FnOnce() -> Result<File>,
+        open_reader: impl FnOnce() -> Result<Box<dyn ReadSeek>>,
     ) -> Result<()> {
         // Ask the same encoder for the header, including any GNU long-name
         // record. An empty reader emits only those bytes, with no payload.
@@ -684,20 +766,89 @@ impl<W: Write> TarRange<W> {
         self.bytes(header.get_ref())?;
         let (offset, count) = self.select(size);
         if count != 0 {
-            let mut file = open_file()?;
+            let mut reader = open_reader()?;
+            let actual_size = reader.seek(io::SeekFrom::End(0))?;
             ensure!(
-                file.metadata()?.len() == size,
+                actual_size == size,
                 "{path} changed size while writing layer"
             );
-            file.seek(io::SeekFrom::Start(offset))?;
+            reader.seek(io::SeekFrom::Start(offset))?;
             ensure!(
-                io::copy(&mut file.take(count), &mut self.output)? == count,
+                io::copy(&mut reader.take(count), &mut self.output)? == count,
                 "{path} shrank while writing layer"
             );
         }
         let padding = ((512 - size % 512) % 512) as usize;
         self.bytes(&[0; 512][..padding])
     }
+}
+
+fn collect_ref_sidecars(cas: &Path, ref_name: &str, erofs_hex: &str) -> Result<Vec<ErofsSidecar>> {
+    let ref_path = cas.join("images/refs").join(ref_name);
+    let refs_dir = cas.join("images/refs");
+    let parent = ref_path.parent().unwrap_or(&refs_dir);
+    let leaf = Path::new(ref_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(ref_name);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    scan_sidecar_dir(parent, leaf, ref_name, &mut seen, &mut out)?;
+    scan_sidecar_dir(&cas.join("images"), erofs_hex, ref_name, &mut seen, &mut out)?;
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}
+
+fn scan_sidecar_dir(
+    dir: &Path,
+    prefix: &str,
+    ref_name: &str,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<ErofsSidecar>,
+) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(it) => it,
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+            return Ok(());
+        }
+        Err(e) => return Err(e).with_context(|| format!("reading directory {:?}", dir)),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(suffix) = name_str.strip_prefix(prefix) else {
+            continue;
+        };
+        if !is_valid_sidecar_suffix(suffix) || !seen.insert(suffix.to_owned()) {
+            continue;
+        }
+        if let Some(mut file) = open_regular_if_present(&entry.path())? {
+            let mut data = Vec::new();
+            file.read_to_end(&mut data)?;
+            out.push(ErofsSidecar {
+                path: format!("images/refs/{ref_name}{suffix}"),
+                data,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn hash_sidecars(sidecars: &[ErofsSidecar]) -> String {
+    if sidecars.is_empty() {
+        return String::new();
+    }
+    let mut h = Sha256::new();
+    for sc in sidecars {
+        h.update(&sc.path);
+        h.update(b"\0");
+        h.update((sc.data.len() as u64).to_be_bytes());
+        h.update(&sc.data);
+    }
+    format!("{:x}", h.finalize())
 }
 
 fn open_regular(path: &Path) -> Result<File> {

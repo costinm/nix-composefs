@@ -33,6 +33,13 @@ export NIX_PROFILE="${NCP_PROFILE}"
 # Keep all cargo state under target/ as well.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${NCP_TARGET}/cargo}"
 
+if [ -d "${NCP_TARGET}/cargo/${NCP_MUSL_TARGET}/release" ]; then
+    case ":${PATH}:" in
+        *":${NCP_TARGET}/cargo/${NCP_MUSL_TARGET}/release:"*) ;;
+        *) export PATH="${NCP_TARGET}/cargo/${NCP_MUSL_TARGET}/release:${PATH}" ;;
+    esac
+fi
+
 if [ -d "${NCP_PROFILE}/bin" ]; then
     case ":${PATH}:" in
         *":${NCP_PROFILE}/bin:"*) ;;
@@ -41,7 +48,7 @@ if [ -d "${NCP_PROFILE}/bin" ]; then
 fi
 
 # If the musl cc is available (inside `nix develop`, or already on PATH),
-# point cargo/CC at it so vendored openssl builds for musl too.
+# point cargo/CC at it so native C crates (e.g. zstd-sys) and static musl binaries build for musl.
 if command -v x86_64-unknown-linux-musl-gcc >/dev/null 2>&1; then
     MUSL_CC="$(command -v x86_64-unknown-linux-musl-gcc)"
     export CC_x86_64_unknown_linux_musl="${MUSL_CC}"
@@ -49,17 +56,21 @@ if command -v x86_64-unknown-linux-musl-gcc >/dev/null 2>&1; then
 fi
 
 ncp-build() {
-    cargo build --release --manifest-path "${NCP_ROOT}/Cargo.toml" \
+    cargo build --release --workspace --manifest-path "${NCP_ROOT}/Cargo.toml" \
         --target "${NCP_MUSL_TARGET}" "$@"
 }
 
 ncp-test() {
-    cargo test --manifest-path "${NCP_ROOT}/Cargo.toml" \
+    cargo test --workspace --manifest-path "${NCP_ROOT}/Cargo.toml" \
         --target "${NCP_MUSL_TARGET}" "$@"
 }
 
 ncp() {
-    "${NCP_TARGET}/cargo/${NCP_MUSL_TARGET}/release/nix-composefs" "$@"
+    "${NCP_TARGET}/cargo/${NCP_MUSL_TARGET}/release/nix-cfs" "$@"
+}
+
+cfs-sync-bin() {
+    "${NCP_TARGET}/cargo/${NCP_MUSL_TARGET}/release/cfs-sync" "$@"
 }
 
 ncp-run() {

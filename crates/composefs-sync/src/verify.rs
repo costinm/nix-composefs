@@ -14,7 +14,9 @@ use sha2::{Digest, Sha256};
 use x509_cert::der::oid::ObjectIdentifier;
 use x509_cert::der::{Decode, Encode};
 
-use super::store::{validate_ref_name, RefBundle};
+use crate::config::resolve_pub_key_b64;
+use crate::sign::decode_pem_block;
+use crate::store::{validate_ref_name, RefBundle};
 
 const EFI_IMAGE_SECURITY_DB_GUID: &str = "d719b2cb-3d3a-4596-a3bc-dad00e67656f";
 const DEFAULT_EFI_PATH: &str = "/sys/firmware/efi/efivars";
@@ -27,8 +29,10 @@ const RSA_ENCRYPTION_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.8
 /// Verification policy applied before fetching objects (`pull`) or accepting a `push`.
 #[derive(Debug, Clone, Default)]
 pub struct VerifyConfig {
-    /// Base64-encoded 32-byte Ed25519 public key (verifies `.sig`, matches `INITOS_PUB_KEY`).
+    /// Single Base64-encoded 32-byte Ed25519 public key or file path (verifies `.sig`).
     pub pub_key_b64: Option<String>,
+    /// Additional Ed25519 public keys (base64 or file paths); passes if any configured key verifies `.sig`.
+    pub pub_keys_b64: Vec<String>,
     /// Verify RSA PKCS#1 v1.5 / SHA-256 `.<key-id>.db.sig` against UEFI `db` certs.
     pub verify_db: bool,
     /// EFI variables directory (default `/sys/firmware/efi/efivars`, matches `INITOS_EFI_PATH`).
@@ -44,11 +48,20 @@ pub struct VerifyConfig {
 impl VerifyConfig {
     pub fn is_enabled(&self) -> bool {
         self.pub_key_b64.is_some()
+            || !self.pub_keys_b64.is_empty()
             || self.verify_db
             || !self.certs.is_empty()
             || self.initos_bin.is_some()
             || self.verify_cmd.is_some()
     }
+}
+
+/// Return true if a UEFI `db` variable file exists under `efi_path` (or `/sys/firmware/efi/efivars`).
+pub fn default_efi_db_exists(efi_path: Option<&Path>) -> bool {
+    let efi_dir = efi_path.unwrap_or_else(|| Path::new(DEFAULT_EFI_PATH));
+    efi_dir
+        .join(format!("db-{EFI_IMAGE_SECURITY_DB_GUID}"))
+        .is_file()
 }
 
 #[derive(Debug, Clone)]
@@ -64,8 +77,28 @@ pub fn verify_bundle(
     bundle: &RefBundle,
     cas_hint: Option<&Path>,
 ) -> Result<()> {
-    if let Some(pub_key_b64) = &cfg.pub_key_b64 {
-        verify_ed25519(&bundle.digest, bundle, pub_key_b64)?;
+    let mut ed25519_keys = Vec::new();
+    if let Some(k) = &cfg.pub_key_b64 {
+        ed25519_keys.push(k.as_str());
+    }
+    for k in &cfg.pub_keys_b64 {
+        ed25519_keys.push(k.as_str());
+    }
+    if !ed25519_keys.is_empty() {
+        let mut last_err = None;
+        let mut verified = false;
+        for spec in ed25519_keys {
+            match resolve_pub_key_b64(spec).and_then(|b64| verify_ed25519(&bundle.digest, bundle, &b64)) {
+                Ok(()) => {
+                    verified = true;
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if !verified {
+            return Err(last_err.expect("ed25519_keys is non-empty"));
+        }
     }
 
     if cfg.verify_db {
@@ -204,18 +237,7 @@ pub fn parse_x509_der_or_pem(bytes: &[u8]) -> Result<DbCert> {
 }
 
 fn decode_pem_cert(text: &str) -> Result<Option<Vec<u8>>> {
-    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
-    const END: &str = "-----END CERTIFICATE-----";
-    let Some(start) = text.find(BEGIN) else {
-        return Ok(None);
-    };
-    let rest = &text[start + BEGIN.len()..];
-    let end = rest.find(END).context("missing PEM END CERTIFICATE marker")?;
-    let b64: String = rest[..end].chars().filter(|c| !c.is_whitespace()).collect();
-    let der = base64::engine::general_purpose::STANDARD
-        .decode(b64.as_bytes())
-        .context("decoding PEM certificate base64")?;
-    Ok(Some(der))
+    decode_pem_block(text, "CERTIFICATE")
 }
 
 fn parse_x509_der(der: &[u8]) -> Result<DbCert> {
@@ -370,10 +392,17 @@ fn run_external_verify(
             .env("COMPOSEFS_SYNC_REF", ref_name)
             .env("COMPOSEFS_SYNC_DIGEST", hex::encode(bundle.digest))
             .env("COMPOSEFS_SYNC_IMAGE", &erofs_path)
-            .env("COMPOSEFS_SYNC_STAGE_DIR", stage_dir.path());
+            .env("COMPOSEFS_SYNC_STAGE_DIR", stage_dir.path())
+            .env("CFS_SYNC_REF", ref_name)
+            .env("CFS_SYNC_DIGEST", hex::encode(bundle.digest))
+            .env("CFS_SYNC_IMAGE", &erofs_path)
+            .env("CFS_SYNC_STAGE_DIR", stage_dir.path());
         set_optional_env(&mut command, "COMPOSEFS_SYNC_SIG", sig_path.as_deref());
         set_optional_env(&mut command, "COMPOSEFS_SYNC_DB_SIG", db_sig_path.as_deref());
         set_optional_env(&mut command, "COMPOSEFS_SYNC_BASEDIR", basedir_path.as_deref());
+        set_optional_env(&mut command, "CFS_SYNC_SIG", sig_path.as_deref());
+        set_optional_env(&mut command, "CFS_SYNC_DB_SIG", db_sig_path.as_deref());
+        set_optional_env(&mut command, "CFS_SYNC_BASEDIR", basedir_path.as_deref());
         run_checked(command, &format!("verification command {cmd:?}"))?;
     }
 

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use composefs::erofs::reader::collect_objects;
 use composefs::fsverity::{FsVerityHashValue, Sha256HashValue};
-use nix_composefs::build::{build, BuildOptions};
+use nix_composefs::build::{build, build_source_dir, BuildMode, BuildOptions};
 use nix_composefs::gc::{gc, GcOptions};
 use nix_composefs::store::StorePath;
 
@@ -69,6 +69,8 @@ fn gc_keeps_referenced_and_removes_unreferenced_single_link_objects() {
             cas: cas.clone(),
             image: "image-a".into(),
             threads: 1,
+            mode: BuildMode::Copy,
+            native_redirects: false,
         },
     )
     .unwrap();
@@ -80,6 +82,8 @@ fn gc_keeps_referenced_and_removes_unreferenced_single_link_objects() {
             cas: cas.clone(),
             image: "image-b".into(),
             threads: 1,
+            mode: BuildMode::Copy,
+            native_redirects: false,
         },
     )
     .unwrap();
@@ -141,6 +145,8 @@ fn gc_preserves_hardlinked_checked_out_files_until_unlinked() {
             cas: cas.clone(),
             image: "system.composefs".into(),
             threads: 1,
+            mode: BuildMode::Copy,
+            native_redirects: false,
         },
     )
     .unwrap();
@@ -205,6 +211,8 @@ fn gc_tolerates_sig_sidecars_and_optional_meta_json() {
             cas: cas.clone(),
             image: "fw.composefs".into(),
             threads: 1,
+            mode: BuildMode::Copy,
+            native_redirects: false,
         },
     )
     .unwrap();
@@ -216,6 +224,8 @@ fn gc_tolerates_sig_sidecars_and_optional_meta_json() {
             cas: cas.clone(),
             image: "old.composefs".into(),
             threads: 1,
+            mode: BuildMode::Copy,
+            native_redirects: false,
         },
     )
     .unwrap();
@@ -259,4 +269,70 @@ fn gc_tolerates_sig_sidecars_and_optional_meta_json() {
     )
     .unwrap();
     assert!(gc(&GcOptions { cas, dry_run: true }).is_err());
+}
+
+#[test]
+fn gc_prunes_unanchored_direct_native_images() {
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path();
+    let cas = root.join("cas");
+    let src_a = root.join("src-a");
+    let src_b = root.join("src-b");
+
+    write(&src_a.join("bin/a"), &[0x11; 4096]);
+    write(&src_b.join("bin/b"), &[0x22; 4096]);
+
+    build_source_dir(
+        &src_a,
+        &BuildOptions {
+            store: "/nix/store".into(),
+            cas: cas.clone(),
+            image: "native-a.cfs".into(),
+            threads: 1,
+            mode: BuildMode::Direct,
+            native_redirects: true,
+        },
+    )
+    .unwrap();
+    build_source_dir(
+        &src_b,
+        &BuildOptions {
+            store: "/nix/store".into(),
+            cas: cas.clone(),
+            image: "native-b.cfs".into(),
+            threads: 1,
+            mode: BuildMode::Direct,
+            native_redirects: true,
+        },
+    )
+    .unwrap();
+
+    assert!(list_object_files(&cas).is_empty());
+    let id_a = image_object_id(&cas, "native-a.cfs");
+    let id_b = image_object_id(&cas, "native-b.cfs");
+    let img_a = cas.join("images").join(id_a.to_hex());
+    let img_b = cas.join("images").join(id_b.to_hex());
+    assert!(img_a.is_file() && !std::fs::symlink_metadata(&img_a).unwrap().file_type().is_symlink());
+    assert!(img_b.is_file() && !std::fs::symlink_metadata(&img_b).unwrap().file_type().is_symlink());
+
+    std::fs::remove_file(cas.join("images/refs/native-b.cfs")).unwrap();
+    let dry = gc(&GcOptions {
+        cas: cas.clone(),
+        dry_run: true,
+    })
+    .unwrap();
+    assert_eq!(dry.images_pruned, 1);
+    assert_eq!(dry.objects_removed, 0);
+    assert!(img_a.exists());
+    assert!(img_b.exists());
+
+    let real = gc(&GcOptions {
+        cas: cas.clone(),
+        dry_run: false,
+    })
+    .unwrap();
+    assert_eq!(real, dry);
+    assert!(img_a.exists());
+    assert!(!img_b.exists());
+    assert!(list_object_files(&cas).is_empty());
 }

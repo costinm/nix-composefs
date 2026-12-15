@@ -9,7 +9,7 @@ use anyhow::{ensure, Context, Result};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
 use rustix::io::{fcntl_getfd, fcntl_setfd, read, write, Errno, FdFlags};
-use rustix::net::{accept_with, sockopt, SocketFlags, SocketType};
+use rustix::net::{accept_with, getsockname, sockopt, AddressFamily, SocketFlags, SocketType};
 
 use super::{serve_stream, ServeOptions};
 
@@ -115,6 +115,12 @@ pub fn prepare_listener_fd(fd: OwnedFd) -> Result<OwnedFd> {
             .context("setting O_NONBLOCK on listener")?;
     }
     Ok(fd)
+}
+
+/// Return true if `fd` is an AF_UNIX socket descriptor.
+pub fn listener_is_unix(fd: &OwnedFd) -> Result<bool> {
+    let addr = getsockname(fd).context("inspecting activated listener address family")?;
+    Ok(addr.address_family() == AddressFamily::UNIX)
 }
 
 struct ActiveState {

@@ -1,0 +1,12 @@
+[Unit]
+Description=Verified composefs mount for %i
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/cfs-sync mount --restricted -- %i
+ExecStop=/usr/bin/cfs-sync umount --restricted -- %i
+
+[Install]
+WantedBy=multi-user.target

@@ -25,18 +25,18 @@ deps() {
 }
 
 check() {
-    cargo check --manifest-path "${ROOT}/Cargo.toml" --all-targets \
+    cargo check --workspace --manifest-path "${ROOT}/Cargo.toml" --all-targets \
         --target ${MUSL_TARGET}
 }
 
 build() {
-    cargo build --release --manifest-path "${ROOT}/Cargo.toml" \
+    cargo build --release --workspace --manifest-path "${ROOT}/Cargo.toml" \
         --target ${MUSL_TARGET}
-    echo "Binary: ${NCP_TARGET}/cargo/${MUSL_TARGET}/release/nix-composefs"
+    echo "Binaries: ${NCP_TARGET}/cargo/${MUSL_TARGET}/release/{nix-cfs,cfs-sync}"
 }
 
 test() {
-    cargo test --manifest-path "${ROOT}/Cargo.toml" --target ${MUSL_TARGET}
+    cargo test --workspace --manifest-path "${ROOT}/Cargo.toml" --target ${MUSL_TARGET}
 }
 
 all() {

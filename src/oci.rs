@@ -12,7 +12,9 @@ use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use axum::extract::{Request, State};
@@ -21,6 +23,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use composefs::fsverity::Algorithm;
 use composefs::repository::read_repo_algorithm;
+use composefs_sync::activate::{listener_is_unix, take_activated_listeners};
 use rustix::fs::{flock, FlockOperation};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -34,16 +37,58 @@ const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const BLOB: &str = "application/octet-stream";
 const DIGEST_HEADER: &str = "docker-content-digest";
 
+pub(super) struct IdleTracker {
+    active: AtomicUsize,
+    last_idle: StdMutex<Instant>,
+}
+
+impl Default for IdleTracker {
+    fn default() -> Self {
+        Self {
+            active: AtomicUsize::new(0),
+            last_idle: StdMutex::new(Instant::now()),
+        }
+    }
+}
+
+pub(super) struct RequestGuard {
+    registry: Arc<Registry>,
+}
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        if self.registry.idle.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            *self.registry.idle.last_idle.lock().unwrap() = Instant::now();
+        }
+    }
+}
+
 struct Registry {
     cas: PathBuf,
     cache: PathBuf,
     generation: StdMutex<HashMap<PathBuf, Weak<Mutex<()>>>>,
     manifest_work: Arc<Semaphore>,
     streams: Arc<Semaphore>,
+    idle: IdleTracker,
     _cache_lock: File,
 }
 
 impl Registry {
+    pub(super) fn begin_request(self: &Arc<Self>) -> RequestGuard {
+        self.idle.active.fetch_add(1, Ordering::AcqRel);
+        RequestGuard {
+            registry: Arc::clone(self),
+        }
+    }
+
+    fn is_idle_for(&self, timeout: Duration) -> bool {
+        if self.idle.active.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        let elapsed = self.idle.last_idle.lock().unwrap().elapsed();
+        self.idle.active.load(Ordering::Acquire) == 0 && elapsed >= timeout
+    }
+
     fn publication_lock(&self, path: &Path) -> Arc<Mutex<()>> {
         let mut locks = self.generation.lock().unwrap();
         if let Some(lock) = locks.get(path).and_then(Weak::upgrade) {
@@ -85,7 +130,12 @@ impl TagSelector {
     }
 }
 
-pub fn serve(cas: PathBuf, cache: PathBuf, listen: SocketAddr) -> Result<()> {
+pub fn serve(
+    cas: PathBuf,
+    cache: PathBuf,
+    listen: Option<SocketAddr>,
+    idle_timeout: Option<u64>,
+) -> Result<()> {
     let cas = cas
         .canonicalize()
         .context("resolving composefs repository")?;
@@ -104,6 +154,15 @@ pub fn serve(cas: PathBuf, cache: PathBuf, listen: SocketAddr) -> Result<()> {
     );
     fs::create_dir_all(cache.join("configs"))?;
     fs::create_dir_all(cache.join("recipes"))?;
+    let activated = if listen.is_some() {
+        Vec::new()
+    } else {
+        take_activated_listeners()?
+    };
+    let effective_idle = idle_timeout
+        .unwrap_or(if activated.is_empty() { 0 } else { 30 });
+    let idle_dur = (effective_idle > 0).then(|| Duration::from_secs(effective_idle));
+
     let registry = Arc::new(Registry {
         _cache_lock: lock_cache(&cache)?,
         cas,
@@ -111,20 +170,62 @@ pub fn serve(cas: PathBuf, cache: PathBuf, listen: SocketAddr) -> Result<()> {
         generation: Default::default(),
         manifest_work: Arc::new(Semaphore::new(8)),
         streams: Arc::new(Semaphore::new(32)),
+        idle: IdleTracker::default(),
     });
+    let app = Router::new().fallback(pull).with_state(Arc::clone(&registry));
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(async {
-            let listener = tokio::net::TcpListener::bind(listen).await?;
+            if let Some(fd) = activated.into_iter().next() {
+                if listener_is_unix(&fd)? {
+                    let std_listener = std::os::unix::net::UnixListener::from(fd);
+                    let listener = tokio::net::UnixListener::from_std(std_listener)?;
+                    return serve_listener(listener, app, registry, idle_dur).await;
+                }
+                let std_listener = std::net::TcpListener::from(fd);
+                let listener = tokio::net::TcpListener::from_std(std_listener)?;
+                return serve_listener(listener, app, registry, idle_dur).await;
+            }
+
+            let addr = listen.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 5000)));
+            let listener = tokio::net::TcpListener::bind(addr).await?;
             eprintln!(
                 "OCI registry listening on http://{}",
                 listener.local_addr()?
             );
-            axum::serve(listener, Router::new().fallback(pull).with_state(registry)).await?;
-            Ok(())
+            serve_listener(listener, app, registry, idle_dur).await
         })
+}
+
+async fn serve_listener<L>(
+    listener: L,
+    app: Router,
+    registry: Arc<Registry>,
+    idle_dur: Option<Duration>,
+) -> Result<()>
+where
+    L: axum::serve::Listener,
+    L::Addr: std::fmt::Debug,
+{
+    match idle_dur {
+        Some(dur) => axum::serve(listener, app)
+            .with_graceful_shutdown(idle_shutdown(registry, dur))
+            .await?,
+        None => axum::serve(listener, app).await?,
+    }
+    Ok(())
+}
+
+async fn idle_shutdown(registry: Arc<Registry>, timeout: Duration) {
+    let step = (timeout / 4).clamp(Duration::from_millis(20), Duration::from_millis(200));
+    loop {
+        tokio::time::sleep(step).await;
+        if registry.is_idle_for(timeout) {
+            return;
+        }
+    }
 }
 
 fn lock_cache(cache: &Path) -> Result<File> {
@@ -139,6 +240,7 @@ fn lock_cache(cache: &Path) -> Result<File> {
 }
 
 async fn pull(State(registry): State<Arc<Registry>>, request: Request) -> Response {
+    let _req_guard = registry.begin_request();
     let head = request.method() == Method::HEAD;
     let mut response = if !head && request.method() != Method::GET {
         let mut denied = error(
@@ -180,6 +282,7 @@ async fn resolve(registry: Arc<Registry>, mut request: Request) -> Result<Respon
     }
     let Some((repo, endpoint, reference)) = path
         .strip_prefix("/v2/composefs/")
+        .or_else(|| path.strip_prefix("/v2/cfs/"))
         .and_then(|path| path.rsplit_once('/'))
         .and_then(|(path, reference)| {
             path.rsplit_once('/')

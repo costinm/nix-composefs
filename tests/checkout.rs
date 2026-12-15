@@ -5,7 +5,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
 
-use nix_composefs::build::{build, build_source_dir, BuildOptions};
+use nix_composefs::build::{build, build_source_dir, BuildMode, BuildOptions};
 use nix_composefs::checkout::{checkout, CheckoutOptions};
 use nix_composefs::gc::{gc, GcOptions};
 use nix_composefs::store::StorePath;
@@ -41,6 +41,8 @@ fn checkout_arbitrary_directory_hardlinks_and_gc_protects() {
             cas: cas.clone(),
             image: "rootfs.composefs".into(),
             threads: 1,
+            mode: BuildMode::Copy,
+            native_redirects: false,
         },
     )
     .unwrap();
@@ -120,6 +122,8 @@ fn checkout_subpath_extracts_single_dir_or_leaf() {
             cas: cas.clone(),
             image: "bundle.composefs".into(),
             threads: 1,
+            mode: BuildMode::Copy,
+            native_redirects: false,
         },
     )
     .unwrap();
@@ -208,6 +212,8 @@ fn checkout_nix_closure_generates_exact_nar_registration_and_loads_nix_db() {
             cas: cas.clone(),
             image: "nix-closure.composefs".into(),
             threads: 1,
+            mode: BuildMode::Copy,
+            native_redirects: false,
         },
     )
     .unwrap();
@@ -284,7 +290,7 @@ fn checkout_nix_closure_generates_exact_nar_registration_and_loads_nix_db() {
         let cli_store = cli_root.join("nix/store");
         let nix_cfg = format!("store = local?root={}", cli_root.display());
 
-        let cli_out = Command::new(env!("CARGO_BIN_EXE_nix-composefs"))
+        let cli_out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
             .args([
                 "checkout",
                 "--cas",
@@ -299,7 +305,7 @@ fn checkout_nix_closure_generates_exact_nar_registration_and_loads_nix_db() {
             .unwrap();
         assert!(
             cli_out.status.success(),
-            "nix-composefs checkout --import failed: {}",
+            "nix-cfs checkout --import failed: {}",
             String::from_utf8_lossy(&cli_out.stderr)
         );
         let stdout = String::from_utf8_lossy(&cli_out.stdout);
@@ -372,8 +378,8 @@ fn import_directory_tree_creates_mountable_composefs_and_verity_objects() {
     .unwrap();
     std::os::unix::fs::symlink("../bin/app1", src.join("etc/link")).unwrap();
 
-    // Run `nix-composefs import --cas <cas> <dir>/my-tree` (default ref: `my-tree.composefs`).
-    let out = Command::new(env!("CARGO_BIN_EXE_nix-composefs"))
+    // Run `nix-cfs import --cas <cas> <dir>/my-tree` (default ref: `my-tree.cfs`).
+    let out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
         .args([
             "import",
             "--cas",
@@ -384,11 +390,11 @@ fn import_directory_tree_creates_mountable_composefs_and_verity_objects() {
         .unwrap();
     assert!(
         out.status.success(),
-        "nix-composefs import failed: {}",
+        "nix-cfs import failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let img_ref = cas.join("images/refs/my-tree.composefs");
+    let img_ref = cas.join("images/refs/my-tree.cfs");
     assert!(img_ref.is_symlink() && img_ref.exists());
 
     // Every object under `cas/objects/xx/<62-hex>` must already have write bits stripped.
@@ -482,7 +488,7 @@ fn import_directory_tree_creates_mountable_composefs_and_verity_objects() {
     let roundtrip = root.join("roundtrip");
     let ck = checkout(&CheckoutOptions {
         cas: cas.clone(),
-        image: "my-tree.composefs".into(),
+        image: "my-tree.cfs".into(),
         dest: roundtrip.clone(),
         subpath: None,
         require_verity: any_verity,

@@ -29,8 +29,8 @@
       # Build for musl like initos does: crane runs on the glibc (host)
       # stdenv, but cargo is pointed at the musl target and the musl gcc from
       # pkgsStatic is put on PATH (as musl-gcc) and set as both the cargo
-      # linker and CC for the target triple, so vendored openssl compiles
-      # for musl too.
+      # linker and CC for the target triple, so native C crates (e.g. zstd-sys)
+      # compile for musl too.
       muslLinker = "${pkgs.pkgsStatic.stdenv.cc}/bin/x86_64-unknown-linux-musl-gcc";
       muslArgs = {
         CARGO_BUILD_TARGET = muslTarget;
@@ -44,17 +44,24 @@
         '';
       };
 
-      # Everything the binary needs at build time comes from Nix:
-      # - perl + gnumake + cc (stdenv): the composefs crate depends on the
-      #   openssl crate for its hashers; it is built vendored (from source)
-      #   so the resulting binary has no dynamic libssl dependency.
-      nativeBuildInputs = with pkgs; [ gnumake perl ];
-
+      # All Rust crates are OpenSSL-free (pure-Rust sha2 via crates/composefs);
+      # only cc (stdenv) + musl-gcc are needed for static musl linking and zstd-sys.
       nixComposefs = craneLib.buildPackage ({
-        inherit src nativeBuildInputs;
+        inherit src;
         pname = "nix-composefs";
+        cargoExtraArgs = "--workspace";
         strictDeps = true;
         doCheck = true;
+        postInstall = ''
+          ln -s nix-cfs "$out/bin/nix-composefs"
+          ln -s cfs-sync "$out/bin/composefs-sync"
+          install -Dm644 ${./lib/systemd/system/cfs-mount@.service} "$out/lib/systemd/system/cfs-mount@.service"
+          substituteInPlace "$out/lib/systemd/system/cfs-mount@.service" \
+            --replace-fail '/usr/bin/cfs-sync' "$out/bin/cfs-sync"
+          install -Dm644 ${./etc/mesh-init/cfs-mount.toml} "$out/etc/mesh-init/cfs-mount.toml"
+          install -Dm644 ${./etc/mesh-init/cfs-oci.toml} "$out/etc/mesh-init/cfs-oci.toml"
+          install -Dm644 ${./etc/mesh-init/cfs-sync.toml} "$out/etc/mesh-init/cfs-sync.toml"
+        '';
       } // muslArgs);
 
       # Runtime tooling used by external transport and InitOS verification.
@@ -83,7 +90,7 @@
           muslCc
           nixComposefsFull
           pkgs.cargo
-        ] ++ nativeBuildInputs;
+        ];
         shellHook = ''
           export CARGO_TARGET_DIR="$PWD/target/cargo"
           export CARGO_BUILD_TARGET=${muslTarget}

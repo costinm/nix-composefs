@@ -7,6 +7,7 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use anyhow::{bail, ensure, Context, Result};
 use rustix::fs::{
@@ -16,6 +17,7 @@ use rustix::fs::{
 use rustix::io::Errno;
 use tempfile::NamedTempFile;
 
+use super::index::{ObjectIndex, SourcesIndex};
 use super::proto::{
     self, is_valid_sidecar_suffix, RefPayload, Sidecar, MAX_CONTROL_FRAME, MAX_SIDECARS,
     MAX_SIDECAR_SIZE,
@@ -32,6 +34,7 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct CasStore {
     root: PathBuf,
     root_fd: OwnedFd,
+    sources_index: OnceLock<SourcesIndex>,
 }
 
 /// Resolved EROFS image plus its optional signature/metadata sidecars.
@@ -147,7 +150,11 @@ impl CasStore {
         )
         .with_context(|| format!("opening composefs repository {:?}", root))?;
         check_repo_metadata(&root_fd)?;
-        Ok(Self { root, root_fd })
+        Ok(Self {
+            root,
+            root_fd,
+            sources_index: OnceLock::new(),
+        })
     }
 
     /// Open or initialize a composefs repository for receiving objects and refs.
@@ -179,13 +186,16 @@ impl CasStore {
         Ok(file)
     }
 
-    /// Read an image ref and any sidecars (`*.sig`, `*.db.sig`, `*.<key-id>.db.sig`, `*.basedir`).
-    pub fn read_ref_bundle(&self, ref_name: &str) -> Result<Option<RefBundle>> {
-        let parts = validate_ref_name(ref_name)?;
+    fn load_sources_index(&self) -> &SourcesIndex {
+        self.sources_index
+            .get_or_init(|| SourcesIndex::open(&self.root))
+    }
+
+    fn resolve_ref_source(&self, ref_name: &str) -> Result<Option<PathBuf>> {
+        validate_ref_name(ref_name)?;
         if ref_name.ends_with(".sig") || ref_name.ends_with(".basedir") {
             return Ok(None);
         }
-
         let ref_path = self.root.join("images/refs").join(ref_name);
         let source = match ref_path.canonicalize() {
             Ok(p) => p,
@@ -194,12 +204,53 @@ impl CasStore {
             }
             Err(e) => return Err(e).with_context(|| format!("resolving ref {:?}", ref_name)),
         };
-
         ensure!(
             source.starts_with(self.root.join("images"))
                 || source.starts_with(self.root.join("objects")),
             "composefs ref {ref_name} resolves outside the image and object stores"
         );
+        Ok(Some(source))
+    }
+
+    /// Resolve a user-supplied image name (`app`, `app.cfs`, or `app.composefs`) to
+    /// the stored ref name under `<cas>/images/refs/`.
+    pub fn resolve_ref_name(&self, ref_name: &str) -> Result<Option<String>> {
+        validate_ref_name(ref_name)?;
+        if ref_name.ends_with(".sig") || ref_name.ends_with(".basedir") {
+            return Ok(None);
+        }
+        let mut candidates = vec![ref_name.to_owned()];
+        if !ref_name.ends_with(".cfs")
+            && !ref_name.ends_with(".composefs")
+            && !ref_name.ends_with(".erofs")
+        {
+            candidates.push(format!("{ref_name}.cfs"));
+            candidates.push(format!("{ref_name}.composefs"));
+        } else if let Some(stem) = ref_name.strip_suffix(".cfs") {
+            candidates.push(format!("{stem}.composefs"));
+        }
+        for candidate in candidates {
+            if self.resolve_ref_source(&candidate)?.is_some() {
+                return Ok(Some(candidate));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Open an image ref once, read its EROFS bytes and sidecars, and return
+    /// `(resolved_ref_name, resolved_backing_path, rewound_file, RefBundle)`.
+    pub fn open_ref_bundle(
+        &self,
+        ref_name: &str,
+    ) -> Result<Option<(String, PathBuf, File, RefBundle)>> {
+        let Some(resolved) = self.resolve_ref_name(ref_name)? else {
+            return Ok(None);
+        };
+        let parts = validate_ref_name(&resolved)?;
+        let Some(source) = self.resolve_ref_source(&resolved)? else {
+            return Ok(None);
+        };
+        let ref_path = self.root.join("images/refs").join(&resolved);
 
         let Some(mut file) = open_regular_optional(&source)? else {
             return Ok(None);
@@ -208,13 +259,15 @@ impl CasStore {
         ensure!(
             len <= MAX_CONTROL_FRAME as u64,
             "EROFS image {:?} size {} exceeds maximum {}",
-            ref_name,
+            resolved,
             len,
             MAX_CONTROL_FRAME
         );
         let mut erofs = Vec::with_capacity(len as usize);
         file.read_to_end(&mut erofs)
-            .with_context(|| format!("reading EROFS image for ref {:?}", ref_name))?;
+            .with_context(|| format!("reading EROFS image for ref {:?}", resolved))?;
+        io::Seek::rewind(&mut file)
+            .with_context(|| format!("rewinding EROFS image {:?} after read", source))?;
         let digest = compute_verity(&erofs);
         let hex = hex::encode(digest);
 
@@ -235,24 +288,35 @@ impl CasStore {
         ensure!(
             sidecars.len() <= MAX_SIDECARS,
             "ref {:?} has {} sidecars (max {MAX_SIDECARS})",
-            ref_name,
+            resolved,
             sidecars.len()
         );
 
-        Ok(Some(RefBundle {
-            digest,
-            erofs,
-            sidecars,
-        }))
+        Ok(Some((
+            resolved,
+            source,
+            file,
+            RefBundle {
+                digest,
+                erofs,
+                sidecars,
+            },
+        )))
+    }
+
+    /// Read an image ref and any sidecars (`*.sig`, `*.db.sig`, `*.<key-id>.db.sig`, `*.basedir`).
+    pub fn read_ref_bundle(&self, ref_name: &str) -> Result<Option<RefBundle>> {
+        Ok(self.open_ref_bundle(ref_name)?.map(|(_, _, _, b)| b))
     }
 
     /// Return the subset of `required` digests missing from `<cas>/objects`,
-    /// verifying existing objects (and enabling verity opportunistically).
+    /// verifying existing objects (and enabling verity opportunistically unless `insecure`).
     pub fn find_missing_objects(
         &self,
         required: &BTreeSet<[u8; 32]>,
         require_verity: bool,
         verify_existing: bool,
+        insecure: bool,
     ) -> Result<Vec<[u8; 32]>> {
         let objects_fd = match openat(
             &self.root_fd,
@@ -287,42 +351,48 @@ impl CasStore {
                 FileType::from_raw_mode(st.st_mode) == FileType::RegularFile,
                 "CAS entry {rel} is not a regular file"
             );
-            verify_existing_object(&fd, &rel, raw, st.st_mode, require_verity, verify_existing)?;
+            verify_existing_object(&fd, &rel, raw, st.st_mode, require_verity, verify_existing, insecure)?;
         }
         Ok(missing)
     }
 
-    /// Open a local CAS object for streaming over the wire.
+    /// Open a local CAS object for streaming over the wire (checking `<cas>/objects`
+    /// first, then `<cas>/sources.fval` / `sources.log` / legacy `sources.tsv` for
+    /// `--no-copy` builder indexes).
     pub fn open_object_for_send(&self, digest: &[u8; 32]) -> Result<Option<(File, u64)>> {
-        let objects_fd = match openat(
+        if let Ok(objects_fd) = openat(
             &self.root_fd,
             "objects",
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         ) {
-            Ok(fd) => fd,
-            Err(Errno::NOENT) => return Ok(None),
-            Err(e) => return Err(e).context("opening objects/ directory"),
-        };
+            let rel = digest_to_object_pathname(digest);
+            match openat(
+                &objects_fd,
+                &rel,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => {
+                    let st = fstat(&fd).with_context(|| format!("statting CAS object {rel}"))?;
+                    ensure!(
+                        FileType::from_raw_mode(st.st_mode) == FileType::RegularFile,
+                        "CAS entry {rel} is not a regular file"
+                    );
+                    let size = u64::try_from(st.st_size).context("negative CAS object size")?;
+                    return Ok(Some((File::from(fd), size)));
+                }
+                Err(Errno::NOENT) => {}
+                Err(e) => return Err(e).with_context(|| format!("opening CAS object {rel}")),
+            }
+        }
 
-        let rel = digest_to_object_pathname(digest);
-        let fd = match openat(
-            &objects_fd,
-            &rel,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(Errno::NOENT) => return Ok(None),
-            Err(e) => return Err(e).with_context(|| format!("opening CAS object {rel}")),
-        };
-        let st = fstat(&fd).with_context(|| format!("statting CAS object {rel}"))?;
-        ensure!(
-            FileType::from_raw_mode(st.st_mode) == FileType::RegularFile,
-            "CAS entry {rel} is not a regular file"
-        );
-        let size = u64::try_from(st.st_size).context("negative CAS object size")?;
-        Ok(Some((File::from(fd), size)))
+        for path in self.load_sources_index().paths_for_digest(digest)? {
+            if let Some(found) = open_source_regular_verified(&path, digest)? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
     }
 
     /// Stream an object from the wire into a temporary file, verify its
@@ -338,9 +408,25 @@ impl CasStore {
         encoding: u8,
         reader: &mut impl Read,
         require_verity: bool,
+        insecure: bool,
     ) -> Result<bool> {
-        self.write_verified_object_with(expected, require_verity, |writer| {
+        self.write_verified_object_with(expected, require_verity, insecure, |writer| {
             proto::recv_object_payload(reader, encoding, size, writer)
+        })
+    }
+
+    /// Stream an uncompressed payload from `reader` (e.g. an OCI tar entry) into `<cas>/objects`,
+    /// verifying its `fsverity-sha256-12` digest matches `expected`.
+    pub fn write_verified_object_from_reader(
+        &self,
+        expected: &[u8; 32],
+        reader: &mut (impl Read + ?Sized),
+        require_verity: bool,
+        insecure: bool,
+    ) -> Result<bool> {
+        self.write_verified_object_with(expected, require_verity, insecure, |writer| {
+            io::copy(reader, writer)?;
+            Ok(())
         })
     }
 
@@ -348,6 +434,7 @@ impl CasStore {
         &self,
         expected: &[u8; 32],
         require_verity: bool,
+        insecure: bool,
         fill: impl FnOnce(&mut HashingWriter) -> Result<()>,
     ) -> Result<bool> {
         let rel = digest_to_object_pathname(expected);
@@ -436,10 +523,19 @@ impl CasStore {
             hex::encode(actual)
         );
 
-        writer
-            .file
-            .sync_all()
-            .with_context(|| format!("syncing temporary CAS object {rel}"))?;
+        // Skipping `sync_all()` + kernel `FS_IOC_ENABLE_VERITY` in `--insecure` mode
+        // dramatically cuts small-object write overhead while still verifying wire digests
+        // and keeping 0444 read-only objects. Measured on host6 (/ws/remote-unlock, 1,902
+        // objects / ~37 MB over ~4.5 MB/s SSH to ext4):
+        //   - cold push:        11.310s (verity+fsync) vs 2.916s (--insecure) vs 2.155s (rsync)
+        //   - incremental push:  0.348s (verity+verify-db) vs 0.265s (--insecure) vs 1.589s (nix rsync)
+        // A future fully-insecure dev mode could also skip userspace hashing if needed.
+        if !insecure {
+            writer
+                .file
+                .sync_all()
+                .with_context(|| format!("syncing temporary CAS object {rel}"))?;
+        }
         fchmod(&writer.file, Mode::from_raw_mode(0o444))
             .with_context(|| format!("chmod 0444 on temporary CAS object {rel}"))?;
 
@@ -460,25 +556,29 @@ impl CasStore {
         // Drop writable FD before enabling kernel fs-verity (kernel requires no open writers).
         drop(writer);
 
-        match enable_verity_fd_with_retry(&ro_fd) {
-            Ok(()) | Err(EnableError::AlreadyEnabled) => {
-                let measured = measure_verity_fd(&ro_fd)
-                    .with_context(|| format!("measuring fs-verity after enable on {rel}"))?;
-                ensure!(
-                    measured == *expected,
-                    "kernel fs-verity mismatch on {rel}: expected {}, got {}",
-                    expected_hex,
-                    hex::encode(measured)
-                );
-            }
-            Err(EnableError::Unsupported) => {
-                if require_verity {
-                    bail!("filesystem does not support fs-verity for {rel} (--require-verity set)");
+        if !insecure {
+            match enable_verity_fd_with_retry(&ro_fd) {
+                Ok(()) | Err(EnableError::AlreadyEnabled) => {
+                    let measured = measure_verity_fd(&ro_fd)
+                        .with_context(|| format!("measuring fs-verity after enable on {rel}"))?;
+                    ensure!(
+                        measured == *expected,
+                        "kernel fs-verity mismatch on {rel}: expected {}, got {}",
+                        expected_hex,
+                        hex::encode(measured)
+                    );
                 }
-            }
-            Err(EnableError::Io(e)) => {
-                return Err(anyhow::Error::new(e))
-                    .with_context(|| format!("enabling fs-verity on {rel}"));
+                Err(EnableError::Unsupported) => {
+                    if require_verity {
+                        bail!(
+                            "filesystem does not support fs-verity for {rel} (--require-verity set)"
+                        );
+                    }
+                }
+                Err(EnableError::Io(e)) => {
+                    return Err(anyhow::Error::new(e))
+                        .with_context(|| format!("enabling fs-verity on {rel}"));
+                }
             }
         }
 
@@ -506,9 +606,11 @@ impl CasStore {
                 }
                 drop(cleanup);
                 drop(ro_fd);
-                File::from(subdir_fd)
-                    .sync_all()
-                    .with_context(|| format!("syncing objects/{dir_name}"))?;
+                if !insecure {
+                    File::from(subdir_fd)
+                        .sync_all()
+                        .with_context(|| format!("syncing objects/{dir_name}"))?;
+                }
                 Ok(true)
             }
             Err(Errno::EXIST) => {
@@ -526,20 +628,31 @@ impl CasStore {
                     FileType::from_raw_mode(st.st_mode) == FileType::RegularFile,
                     "existing CAS entry {rel} is not a regular file"
                 );
-                verify_existing_object(&existing, &rel, expected, st.st_mode, require_verity, true)?;
+                verify_existing_object(
+                    &existing,
+                    &rel,
+                    expected,
+                    st.st_mode,
+                    require_verity,
+                    !insecure,
+                    insecure,
+                )?;
                 Ok(false)
             }
             Err(e) => Err(e).with_context(|| format!("linking CAS object {rel}")),
         }
     }
 
-    /// Store the verified EROFS blob, `images/<digest>`, sidecars, and atomically
-    /// update `images/refs/<ref_name>`.
-    pub fn commit_ref_and_sidecars(
+    /// Store the verified EROFS blob directly in `<cas>/images/<digest>` (without writing into
+    /// `objects/xx/`), persist remote signature sidecars, write the local `<ref>.basedir`
+    /// sidecar pointing to `native_dir`, and atomically update `images/refs/<ref_name>`.
+    pub fn commit_ref_native(
         &self,
         ref_name: &str,
         bundle: &RefBundle,
+        native_dir: &Path,
         require_verity: bool,
+        insecure: bool,
     ) -> Result<()> {
         let parts = validate_ref_name(ref_name)?;
         let actual = compute_verity(&bundle.erofs);
@@ -550,7 +663,177 @@ impl CasStore {
             hex::encode(actual)
         );
 
-        self.write_verified_object_with(&bundle.digest, require_verity, |writer| {
+        let hex = hex::encode(bundle.digest);
+        let images_fd = openat(
+            &self.root_fd,
+            "images",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .context("opening images/ directory")?;
+
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".img-tmp.{}.{}", std::process::id(), seq);
+        struct ImgTmpCleanup<'a> {
+            dirfd: &'a OwnedFd,
+            name: Option<String>,
+        }
+        impl Drop for ImgTmpCleanup<'_> {
+            fn drop(&mut self) {
+                if let Some(name) = self.name.take() {
+                    let _ = unlinkat(self.dirfd, &name, AtFlags::empty());
+                }
+            }
+        }
+        let mut cleanup = ImgTmpCleanup {
+            dirfd: &images_fd,
+            name: Some(tmp_name.clone()),
+        };
+
+        let tmp_fd = openat(
+            &images_fd,
+            &tmp_name,
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .with_context(|| format!("creating temporary image file images/{tmp_name}"))?;
+        let mut file = File::from(tmp_fd);
+        file.write_all(&bundle.erofs)
+            .with_context(|| format!("writing EROFS image images/{hex}"))?;
+        if !insecure {
+            file.sync_all()
+                .with_context(|| format!("syncing temporary EROFS image images/{hex}"))?;
+        }
+        fchmod(&file, Mode::from_raw_mode(0o444))
+            .with_context(|| format!("chmod 0444 on EROFS image images/{hex}"))?;
+
+        let ro_fd = openat(
+            &images_fd,
+            &tmp_name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| format!("re-opening temporary EROFS image images/{hex} read-only"))?;
+        drop(file);
+
+        if !insecure {
+            match enable_verity_fd_with_retry(&ro_fd) {
+                Ok(()) | Err(EnableError::AlreadyEnabled) => {
+                    let measured = measure_verity_fd(&ro_fd)
+                        .with_context(|| format!("measuring fs-verity on images/{hex}"))?;
+                    ensure!(
+                        measured == bundle.digest,
+                        "kernel fs-verity mismatch on images/{hex}: expected {}, got {}",
+                        hex,
+                        hex::encode(measured)
+                    );
+                }
+                Err(EnableError::Unsupported) => {
+                    if require_verity {
+                        bail!(
+                            "filesystem does not support fs-verity for images/{hex} (--require-verity set)"
+                        );
+                    }
+                }
+                Err(EnableError::Io(e)) => {
+                    return Err(anyhow::Error::new(e))
+                        .with_context(|| format!("enabling fs-verity on images/{hex}"));
+                }
+            }
+        }
+        drop(ro_fd);
+
+        renameat(&images_fd, &tmp_name, &images_fd, &hex)
+            .with_context(|| format!("publishing images/{hex}"))?;
+        cleanup.name = None;
+        drop(cleanup);
+
+        let refs_dir = self.root.join("images/refs");
+        let ref_parent_rel = Path::new(ref_name)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty());
+        let parent_dir_path = match ref_parent_rel {
+            Some(parent) => {
+                let p = refs_dir.join(parent);
+                fs::create_dir_all(&p)
+                    .with_context(|| format!("creating images/refs/{}", parent.display()))?;
+                p
+            }
+            None => refs_dir.clone(),
+        };
+        let leaf = Path::new(ref_name)
+            .file_name()
+            .expect("validated ref has leaf name");
+        let leaf_str = leaf
+            .to_str()
+            .context("validated ref leaf is not UTF-8")?;
+
+        let write_sidecar = |suffix: &str, data: &[u8]| -> Result<()> {
+            let target_path = parent_dir_path.join(format!("{leaf_str}{suffix}"));
+            let mut tmp = NamedTempFile::new_in(&parent_dir_path)
+                .with_context(|| format!("staging sidecar {:?}", target_path))?;
+            tmp.write_all(data)?;
+            if !insecure {
+                tmp.as_file().sync_all()?;
+            }
+            fchmod(tmp.as_file(), Mode::from_raw_mode(0o444))?;
+            tmp.persist(&target_path)
+                .with_context(|| format!("persisting sidecar {:?}", target_path))?;
+            Ok(())
+        };
+
+        for sc in &bundle.sidecars {
+            ensure!(
+                is_valid_sidecar_suffix(&sc.suffix),
+                "refusing invalid sidecar suffix {:?}",
+                sc.suffix
+            );
+            // Ignore remote .basedir so the local --native directory owns the sidecar.
+            if sc.suffix == ".basedir" {
+                continue;
+            }
+            write_sidecar(&sc.suffix, &sc.data)?;
+        }
+
+        let basedir_payload = format!("{}\n", native_dir.display());
+        write_sidecar(".basedir", basedir_payload.as_bytes())?;
+
+        let parent_fd = open(
+            &parent_dir_path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| format!("opening {:?}", parent_dir_path))?;
+        let ref_target = format!("{}{hex}", "../".repeat(parts.len()));
+        replace_symlinkat(Path::new(&ref_target), &parent_fd, Path::new(leaf))
+            .with_context(|| format!("linking images/refs/{ref_name}"))?;
+
+        if !insecure {
+            File::from(parent_fd).sync_all()?;
+            File::from(images_fd).sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// Store the verified EROFS blob, `images/<digest>`, sidecars, and atomically
+    /// update `images/refs/<ref_name>`.
+    pub fn commit_ref_and_sidecars(
+        &self,
+        ref_name: &str,
+        bundle: &RefBundle,
+        require_verity: bool,
+        insecure: bool,
+    ) -> Result<()> {
+        let parts = validate_ref_name(ref_name)?;
+        let actual = compute_verity(&bundle.erofs);
+        ensure!(
+            actual == bundle.digest,
+            "EROFS fs-verity mismatch before commit: expected {}, got {}",
+            hex::encode(bundle.digest),
+            hex::encode(actual)
+        );
+
+        self.write_verified_object_with(&bundle.digest, require_verity, insecure, |writer| {
             writer.write_all(&bundle.erofs)?;
             Ok(())
         })?;
@@ -597,7 +880,9 @@ impl CasStore {
             let mut tmp = NamedTempFile::new_in(&parent_dir_path)
                 .with_context(|| format!("staging sidecar {:?}", target_path))?;
             tmp.write_all(&sc.data)?;
-            tmp.as_file().sync_all()?;
+            if !insecure {
+                tmp.as_file().sync_all()?;
+            }
             fchmod(tmp.as_file(), Mode::from_raw_mode(0o444))?;
             tmp.persist(&target_path)
                 .with_context(|| format!("persisting sidecar {:?}", target_path))?;
@@ -663,9 +948,9 @@ fn collect_sidecars_in_dir(
     Ok(())
 }
 
-struct HashingWriter {
-    file: File,
-    hasher: FsVerityHasher,
+pub(crate) struct HashingWriter {
+    pub(crate) file: File,
+    pub(crate) hasher: FsVerityHasher,
 }
 
 impl Write for HashingWriter {
@@ -687,7 +972,14 @@ fn verify_existing_object(
     st_mode: u32,
     require_verity: bool,
     verify_existing: bool,
+    insecure: bool,
 ) -> Result<()> {
+    if insecure {
+        if verify_existing {
+            verify_userspace_fd(fd, rel, expected)?;
+        }
+        return Ok(());
+    }
     let expected_hex = hex::encode(expected);
     match measure_verity_fd(fd) {
         Ok(measured) => {
@@ -789,4 +1081,30 @@ fn open_regular_optional(path: &Path) -> Result<Option<File>> {
         return Ok(None);
     }
     Ok(Some(File::from(fd)))
+}
+
+fn open_source_regular_verified(path: &Path, expected_digest: &[u8; 32]) -> Result<Option<(File, u64)>> {
+    let fd = match open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT | Errno::NOTDIR) => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("opening indexed source {:?}", path)),
+    };
+    let st = fstat(&fd).with_context(|| format!("statting indexed source {:?}", path))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Ok(None);
+    }
+    match measure_verity_fd(&fd) {
+        Ok(actual) if actual != *expected_digest => return Ok(None),
+        Ok(_) | Err(MeasureError::NotEnabled) | Err(MeasureError::Unsupported) => {}
+        Err(MeasureError::Io(e)) => {
+            return Err(anyhow::Error::new(e))
+                .with_context(|| format!("measuring fs-verity on indexed source {:?}", path));
+        }
+    }
+    let size = u64::try_from(st.st_size).context("negative source file size")?;
+    Ok(Some((File::from(fd), size)))
 }

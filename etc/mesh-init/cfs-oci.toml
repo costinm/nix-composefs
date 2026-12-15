@@ -1,0 +1,19 @@
+[Service]
+ExecStart = "nix-cfs serve"
+User = "cfs"
+Group = "cfs"
+Restart = "no"
+NoNewPrivileges = true
+CapabilityBoundingSet = []
+ProtectHome = "true"
+
+[Resources]
+MemoryMax = "256M"
+
+[Socket]
+Accept = false
+
+[[Socket.Listen]]
+Type = "stream"
+Address = "127.0.0.1:5000"
+Name = "oci"

@@ -1,3 +1,4 @@
 /target/
 /result
 AGENTS.md
+.cargo/config.toml

@@ -1,6 +1,6 @@
 use axum::body::{to_bytes, Body};
 use axum::http::HeaderMap;
-use nix_composefs::build::{build_source_dir, BuildOptions};
+use nix_composefs::build::{build_source_dir, BuildMode, BuildOptions};
 use nix_composefs::gc::{gc, GcOptions};
 use serde_json::Value;
 
@@ -18,6 +18,7 @@ fn router(cas: &Path, cache: &Path) -> Router {
         generation: Default::default(),
         manifest_work: Arc::new(Semaphore::new(4)),
         streams: Arc::new(Semaphore::new(4)),
+        idle: IdleTracker::default(),
         _cache_lock: File::open(cache).unwrap(),
     }))
 }
@@ -99,6 +100,8 @@ fn pull_reuses_layers_across_updates_gc_and_restart() {
         cas: tmp.path().canonicalize().unwrap().join("cas"),
         image: REF.into(),
         threads: 1,
+        mode: BuildMode::Copy,
+        native_redirects: false,
     };
     fs::create_dir(&source).unwrap();
     fs::write(source.join("keep"), vec![1; 4096]).unwrap();
@@ -248,6 +251,8 @@ fn historical_tags_consolidate_changes_against_the_selected_manifest() {
         cas: tmp.path().canonicalize().unwrap().join("cas"),
         image: REF.into(),
         threads: 1,
+        mode: BuildMode::Copy,
+        native_redirects: false,
     };
     fs::create_dir(&source).unwrap();
     fs::write(source.join("keep"), vec![1; 4096]).unwrap();
@@ -394,6 +399,8 @@ fn unservable_refs_and_objects_do_not_publish_broken_manifests() {
         cas: tmp.path().canonicalize().unwrap().join("cas"),
         image: REF.into(),
         threads: 1,
+        mode: BuildMode::Copy,
+        native_redirects: false,
     };
     fs::create_dir(&source).unwrap();
     fs::write(source.join("object"), vec![1; 4096]).unwrap();
@@ -511,6 +518,8 @@ fn chained_historical_pulls_repack_and_cache_pruning_keeps_current_manifests() {
         cas: tmp.path().canonicalize().unwrap().join("cas"),
         image: REF.into(),
         threads: 1,
+        mode: BuildMode::Copy,
+        native_redirects: false,
     };
     fs::create_dir(&source).unwrap();
     fs::write(source.join("object-0"), vec![0; 128]).unwrap();
