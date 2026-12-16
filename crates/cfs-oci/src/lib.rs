@@ -23,11 +23,11 @@ use axum::http::{header, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use cfs_cas::store::CasStore;
+use fs_verity::{is_valid_sha256_hex, parse_sha256_digest};
 use rustix::fs::{flock, FlockOperation};
 use rustix::io::Errno;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tempfile::NamedTempFile;
 use time::{macros::format_description, Date};
 use tokio::sync::{Mutex, Notify, Semaphore};
 use tower::ServiceExt;
@@ -144,7 +144,7 @@ impl TagSelector {
             _ => {
                 if let Some(hex) = tag
                     .strip_prefix("from-")
-                    .filter(|hex| valid_digest_hex(hex))
+                    .filter(|hex| is_valid_sha256_hex(hex))
                 {
                     return Some(Self::From(format!("sha256:{hex}")));
                 }
@@ -329,7 +329,7 @@ async fn resolve(registry: Arc<Registry>, mut request: Request) -> Result<Respon
 
     let selector = TagSelector::from_tag(reference);
     let mutable_tag = endpoint == "manifests" && selector.is_some();
-    let (path, digest, media_type) = match (endpoint, digest_hex(reference), selector) {
+    let (path, digest, media_type) = match (endpoint, parse_sha256_digest(reference), selector) {
         ("blobs", Some(hex), _) => {
             let dir = publication.join("layers").join(hex);
             if let Some(record) = optional(tokio::fs::read(dir.join("recipe.json")).await)? {
@@ -393,7 +393,7 @@ async fn resolve(registry: Arc<Registry>, mut request: Request) -> Result<Respon
             let Some((publication, digest)) = digest else {
                 return Ok(unknown("MANIFEST_UNKNOWN"));
             };
-            let hex = digest_hex(&digest).context("invalid cached OCI tag digest")?;
+            let hex = parse_sha256_digest(&digest).context("invalid cached OCI tag digest")?;
             let path = publication.join("manifests").join(hex);
             (path, digest, MANIFEST)
         }
@@ -455,19 +455,6 @@ fn valid_ref(name: &str) -> bool {
         })
 }
 
-fn digest_hex(digest: &str) -> Option<&str> {
-    digest
-        .strip_prefix("sha256:")
-        .filter(|hex| valid_digest_hex(hex))
-}
-
-fn valid_digest_hex(hex: &str) -> bool {
-    hex.len() == 64
-        && hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 fn unknown(code: &'static str) -> Response {
     error(StatusCode::NOT_FOUND, code, "reference not found")
 }
@@ -486,16 +473,4 @@ fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-
-    let parent = path.parent().unwrap();
-    let mut file = NamedTempFile::new_in(parent)?;
-    file.write_all(bytes)?;
-    file.as_file().sync_all()?;
-    file.persist(path)?;
-    File::open(parent)?.sync_all()?;
-    Ok(())
 }

@@ -1,8 +1,10 @@
 //! Build a Nix32-named closure into a composefs digest store and image ref tree.
 
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use nix_composefs::build::{build, BuildMode, BuildOptions};
+use nix_composefs::build::{build, build_source_dir, BuildMode, BuildOptions};
 use nix_composefs::store::{read_completion, StorePath};
 
 fn write(path: &Path, content: &[u8]) {
@@ -47,6 +49,7 @@ fn build_populates_repository_from_nix32_completion() {
             threads: 1,
             mode: BuildMode::Copy,
             native_redirects: false,
+            verify_existing: false,
         },
     )
     .unwrap();
@@ -81,6 +84,7 @@ fn build_populates_repository_from_nix32_completion() {
             threads: 1,
             mode: BuildMode::Copy,
             native_redirects: false,
+            verify_existing: false,
         },
     )
     .unwrap();
@@ -102,7 +106,119 @@ fn build_populates_repository_from_nix32_completion() {
             threads: 1,
             mode: BuildMode::Copy,
             native_redirects: false,
+            verify_existing: false,
         },
     )
     .is_err());
+}
+
+fn find_object_of_size(cas: &Path, expected_size: u64) -> PathBuf {
+    for shard in std::fs::read_dir(cas.join("objects")).unwrap() {
+        let shard = shard.unwrap().path();
+        if !shard.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(shard).unwrap() {
+            let path = entry.unwrap().path();
+            if let Ok(st) = std::fs::symlink_metadata(&path) {
+                if st.is_file() && st.len() == expected_size {
+                    return path;
+                }
+            }
+        }
+    }
+    panic!("no CAS object of size {expected_size} found in {cas:?}");
+}
+
+#[test]
+fn incremental_build_skips_rehashing_readonly_objects_unless_verify_existing() {
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path();
+    let src = root.join("src");
+    let cas = root.join("cas");
+
+    write(&src.join("bin/payload.bin"), &[0x5a; 8192]);
+    write(&src.join("bin/payload2.bin"), &[0x6b; 12288]);
+
+    let base_opts = BuildOptions {
+        store: "/nix/store".into(),
+        cas: cas.clone(),
+        image: "fast.cfs".into(),
+        threads: 1,
+        mode: BuildMode::Copy,
+        native_redirects: false,
+        verify_existing: false,
+    };
+    let first = build_source_dir(&src, &base_opts).unwrap();
+    assert_eq!(first.objects_added, 2);
+
+    let obj_path = find_object_of_size(&cas, 12288);
+    assert_eq!(
+        std::fs::metadata(&obj_path).unwrap().permissions().mode() & 0o777,
+        0o444
+    );
+
+    // Same-size corruption kept at mode 0444: trusted on default incremental build
+    // (covering both verity check and cached statat fast path), caught when
+    // --verify-existing is set (both library and CLI).
+    std::fs::set_permissions(&obj_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(&obj_path, [0x1b; 12288]).unwrap();
+    std::fs::set_permissions(&obj_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    let fast = build_source_dir(&src, &base_opts).unwrap();
+    assert_eq!(fast.objects_added, 0);
+    assert_eq!(fast.objects_reused, 2);
+
+    let strict_err = build_source_dir(
+        &src,
+        &BuildOptions {
+            verify_existing: true,
+            ..base_opts.clone()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        format!("{strict_err:#}").contains("digest mismatch"),
+        "expected digest mismatch with verify_existing=true, got: {strict_err:#}"
+    );
+
+    let cli_out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+        .args(["build", "--copy", "--verify-existing", "--no-sign", "--cas"])
+        .arg(&cas)
+        .args(["--image", "fast-cli.cfs", "--source"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(!cli_out.status.success());
+    let cli_stderr = String::from_utf8_lossy(&cli_out.stderr);
+    assert!(
+        cli_stderr.contains("digest mismatch"),
+        "expected CLI --verify-existing digest mismatch, got: {cli_stderr}"
+    );
+
+    // Writable mode (0644) must trigger verification even with verify_existing=false.
+    std::fs::set_permissions(&obj_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let writable_err = build_source_dir(&src, &base_opts).unwrap_err();
+    assert!(
+        format!("{writable_err:#}").contains("digest mismatch"),
+        "writable object must be re-hashed even when verify_existing=false, got: {writable_err:#}"
+    );
+
+    // Wrong size at mode 0444 must be rejected even with verify_existing=false.
+    std::fs::write(&obj_path, [0x1b; 12287]).unwrap();
+    std::fs::set_permissions(&obj_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let size_err = build_source_dir(&src, &base_opts).unwrap_err();
+    assert!(
+        format!("{size_err:#}").contains("size mismatch"),
+        "expected size mismatch, got: {size_err:#}"
+    );
+
+    // Symlink in objects/ must be rejected even with verify_existing=false.
+    std::fs::remove_file(&obj_path).unwrap();
+    std::os::unix::fs::symlink(src.join("bin/payload.bin"), &obj_path).unwrap();
+    let symlink_err = build_source_dir(&src, &base_opts).unwrap_err();
+    assert!(
+        format!("{symlink_err:#}").contains("not a regular file"),
+        "expected symlink rejection, got: {symlink_err:#}"
+    );
 }

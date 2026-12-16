@@ -71,6 +71,7 @@ fn gc_keeps_referenced_and_removes_unreferenced_single_link_objects() {
             threads: 1,
             mode: BuildMode::Copy,
             native_redirects: false,
+            verify_existing: false,
         },
     )
     .unwrap();
@@ -84,6 +85,7 @@ fn gc_keeps_referenced_and_removes_unreferenced_single_link_objects() {
             threads: 1,
             mode: BuildMode::Copy,
             native_redirects: false,
+            verify_existing: false,
         },
     )
     .unwrap();
@@ -147,6 +149,7 @@ fn gc_preserves_hardlinked_checked_out_files_until_unlinked() {
             threads: 1,
             mode: BuildMode::Copy,
             native_redirects: false,
+            verify_existing: false,
         },
     )
     .unwrap();
@@ -213,6 +216,7 @@ fn gc_tolerates_sig_sidecars_and_optional_meta_json() {
             threads: 1,
             mode: BuildMode::Copy,
             native_redirects: false,
+            verify_existing: false,
         },
     )
     .unwrap();
@@ -226,6 +230,7 @@ fn gc_tolerates_sig_sidecars_and_optional_meta_json() {
             threads: 1,
             mode: BuildMode::Copy,
             native_redirects: false,
+            verify_existing: false,
         },
     )
     .unwrap();
@@ -291,6 +296,7 @@ fn gc_prunes_unanchored_direct_native_images() {
             threads: 1,
             mode: BuildMode::Direct,
             native_redirects: true,
+            verify_existing: false,
         },
     )
     .unwrap();
@@ -303,6 +309,7 @@ fn gc_prunes_unanchored_direct_native_images() {
             threads: 1,
             mode: BuildMode::Direct,
             native_redirects: true,
+            verify_existing: false,
         },
     )
     .unwrap();

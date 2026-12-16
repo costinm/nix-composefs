@@ -9,7 +9,7 @@
 pub mod proto;
 
 pub use cfs_cas::{
-    config, erofs, index, mount, native, sign, store, verify, verity, PullOptions, SyncReport,
+    config, erofs, index, mount, native, sign, store, verify, PullOptions, SyncReport,
 };
 #[cfg(feature = "oci")]
 pub use cfs_oci_pull as oci_pull;
@@ -110,18 +110,6 @@ impl RemoteTarget {
             ensure!(!addr.is_empty(), "empty tcp:// address");
             return Ok(Self::Tcp(addr.to_owned()));
         }
-        if remote.starts_with("ocidir://")
-            || remote.starts_with("http://")
-            || remote.starts_with("https://")
-            || remote.starts_with("oci://")
-            || remote.starts_with("oci+http://")
-            || remote.starts_with("oci+https://")
-            || remote.starts_with("docker://")
-        {
-            return Ok(Self::Oci {
-                base: remote.trim_end_matches('/').to_owned(),
-            });
-        }
         if let Some(spec) = remote.strip_prefix("ssh://") {
             ensure!(!spec.is_empty(), "empty ssh:// target");
             ensure!(
@@ -137,7 +125,7 @@ impl RemoteTarget {
                 ssh_opts,
             });
         }
-        if config::is_bare_oci_base(remote) {
+        if config::is_oci_remote(remote) {
             return Ok(Self::Oci {
                 base: remote.trim_end_matches('/').to_owned(),
             });
@@ -775,6 +763,12 @@ pub fn serve_stream(
                         continue;
                     }
                 };
+                if opts.verify.is_enabled() {
+                    if let Err(e) = verify::verify_bundle(&opts.verify, &bundle) {
+                        proto::write_error(&mut w, ERR_VERIFY_FAILED, &format!("{e:#}"))?;
+                        continue;
+                    }
+                }
                 let required = match collect_objects(&bundle.erofs) {
                     Ok(reqs) => reqs,
                     Err(e) => {
@@ -782,12 +776,6 @@ pub fn serve_stream(
                         continue;
                     }
                 };
-                if opts.verify.is_enabled() {
-                    if let Err(e) = verify::verify_bundle(&opts.verify, &bundle) {
-                        proto::write_error(&mut w, ERR_VERIFY_FAILED, &format!("{e:#}"))?;
-                        continue;
-                    }
-                }
                 let store = CasStore::open_or_create(&opts.cas)?;
                 let repo_lock = store.lock_shared()?;
                 let missing = match store.find_missing_objects(

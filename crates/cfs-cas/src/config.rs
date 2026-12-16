@@ -5,7 +5,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use base64::Engine;
 
 pub const DEFAULT_CAS_DIR: &str = "/nix/var/cfs";
@@ -64,9 +64,24 @@ pub fn ref_stem(name: &str) -> &str {
         .unwrap_or(name)
 }
 
+/// Return `true` when `spec` starts with an explicit OCI transport scheme.
+pub fn has_oci_scheme(spec: &str) -> bool {
+    spec.starts_with("ocidir://")
+        || spec.starts_with("http://")
+        || spec.starts_with("https://")
+        || spec.starts_with("oci://")
+        || spec.starts_with("oci+http://")
+        || spec.starts_with("oci+https://")
+        || spec.starts_with("docker://")
+}
+
 /// Return `true` when `spec` looks like `<host.domain[:port]>/<path>` or `<host:port>/<path>`.
 pub fn is_bare_oci_base(spec: &str) -> bool {
-    if spec.starts_with('/') || spec.starts_with("./") || spec.starts_with("../") {
+    if spec.starts_with('/')
+        || spec.starts_with("./")
+        || spec.starts_with("../")
+        || spec.contains("://")
+    {
         return false;
     }
     let Some((head, tail)) = spec.split_once('/') else {
@@ -75,7 +90,56 @@ pub fn is_bare_oci_base(spec: &str) -> bool {
     !head.is_empty()
         && !tail.is_empty()
         && !head.contains('@')
+        && !head.ends_with(':')
         && (head.contains('.') || head.contains(':'))
+}
+
+/// Return `true` when `spec` is an OCI remote base (explicit scheme or bare host/prefix).
+pub fn is_oci_remote(spec: &str) -> bool {
+    has_oci_scheme(spec) || is_bare_oci_base(spec)
+}
+
+/// Normalize an OCI `<image>[:tag]` ref name, preserving the `:tag` suffix.
+pub fn normalize_oci_image_spec(spec: &str) -> String {
+    if let Some((name, tag)) = spec.rsplit_once(':') {
+        if !tag.is_empty() && !tag.contains('/') {
+            return format!("{}:{tag}", normalize_ref_name(name));
+        }
+    }
+    normalize_ref_name(spec)
+}
+
+/// Split an OCI pull target `<base>/<image>[:tag]` into `(base, normalized_image)`.
+///
+/// When `allow_root_bare_host` is `false`, a bare two-segment spec such as
+/// `host.example/app` returns `Ok(None)` so `cfs-sync` can treat it as SSH
+/// while three-or-more-segment bare specs (`ghcr.io/org/app`) and explicit
+/// OCI schemes (`ocidir://`, `oci://`, `http(s)://`, `docker://`) still parse as OCI.
+pub fn split_oci_target(
+    spec: &str,
+    allow_root_bare_host: bool,
+) -> Result<Option<(String, String)>> {
+    if has_oci_scheme(spec) {
+        let (base, ref_part) = spec.rsplit_once('/').with_context(|| {
+            format!("OCI target {spec:?} must include an image name (`<base>/<image>[:tag]`)")
+        })?;
+        ensure!(
+            !ref_part.is_empty() && !base.ends_with(":/") && base != "ocidir://",
+            "OCI target {spec:?} must include an image name (`<base>/<image>[:tag]`)"
+        );
+        return Ok(Some((base.to_owned(), normalize_oci_image_spec(ref_part))));
+    }
+    if is_bare_oci_base(spec) {
+        let (base, ref_part) = spec.rsplit_once('/').expect("checked `/`");
+        if allow_root_bare_host || is_bare_oci_base(base) {
+            ensure!(
+                !ref_part.is_empty(),
+                "OCI target {spec:?} must include an image name (`<base>/<image>[:tag]`)"
+            );
+            return Ok(Some((base.to_owned(), normalize_oci_image_spec(ref_part))));
+        }
+    }
+    Ok(None)
 }
 
 pub fn env_string(names: &[&str]) -> Option<String> {
@@ -359,4 +423,43 @@ fn split_words(input: &str) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oci_target_splitting_handles_schemes_and_bare_hosts() {
+        assert_eq!(
+            split_oci_target("ocidir:///srv/layout/app", false).unwrap(),
+            Some(("ocidir:///srv/layout".into(), "app.cfs".into()))
+        );
+        assert_eq!(
+            split_oci_target("ocidir:///srv/layout/app.cfs:v2", true).unwrap(),
+            Some(("ocidir:///srv/layout".into(), "app.cfs:v2".into()))
+        );
+        assert!(split_oci_target("ocidir:///app", true).is_err());
+        assert!(split_oci_target("https://example.com/", false).is_err());
+
+        assert_eq!(
+            split_oci_target("ghcr.io/org/app", false).unwrap(),
+            Some(("ghcr.io/org".into(), "app.cfs".into()))
+        );
+        assert_eq!(split_oci_target("builder.example/app", false).unwrap(), None);
+        assert_eq!(
+            split_oci_target("builder.example/app", true).unwrap(),
+            Some(("builder.example".into(), "app.cfs".into()))
+        );
+        for non_oci in [
+            "ssh://host",
+            "ssh://host/app",
+            "tcp://127.0.0.1:4567/app",
+            "unix:///run/cfs.sock",
+        ] {
+            assert!(!is_oci_remote(non_oci), "{non_oci}");
+            assert_eq!(split_oci_target(non_oci, false).unwrap(), None, "{non_oci}");
+            assert_eq!(split_oci_target(non_oci, true).unwrap(), None, "{non_oci}");
+        }
+    }
 }

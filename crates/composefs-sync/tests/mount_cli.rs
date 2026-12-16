@@ -3,7 +3,7 @@ use std::process::Command;
 
 use base64::Engine;
 use composefs_sync::sign::{sign_ref_in_cas, SignOptions};
-use composefs_sync::verity::compute_verity;
+use fs_verity::compute_verity_sha256 as compute_verity;
 use ed25519_dalek::SigningKey;
 use rand::rngs::OsRng;
 

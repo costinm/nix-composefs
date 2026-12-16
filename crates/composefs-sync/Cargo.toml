@@ -19,6 +19,8 @@ anyhow = { version = "1", default-features = false }
 clap = { version = "4", features = ["derive"] }
 cfs-cas = { path = "../cfs-cas", features = ["mount"] }
 cfs-oci-pull = { path = "../cfs-oci-pull", optional = true }
+cfs-sig = { path = "../cfs-sig" }
+fs-verity = { path = "../fs-verity", features = ["merkle", "ioctl"] }
 hex = "0.4"
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 zstd = { version = "0.13", default-features = false }

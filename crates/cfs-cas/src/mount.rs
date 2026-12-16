@@ -246,7 +246,7 @@ mod tests {
     use super::*;
     use crate::sign::{sign_ref_in_cas, SignOptions};
     use crate::store::Sidecar;
-    use crate::verity::compute_verity;
+    use fs_verity::compute_verity_sha256 as compute_verity;
     use ed25519_dalek::SigningKey;
     use rand::rngs::OsRng;
     use std::fs;

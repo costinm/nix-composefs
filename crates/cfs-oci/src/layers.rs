@@ -9,8 +9,10 @@ use std::time::Duration;
 use anyhow::{ensure, Context, Result};
 use cfs_cas::erofs::collect_objects;
 use cfs_cas::store::{is_valid_sidecar_suffix, CasStore};
-use cfs_cas::verity::{
-    compute_verity, digest_to_object_pathname, measure_verity_with_fallback, parse_object_pathname,
+use cfs_sig::sign::write_atomic_mode;
+use fs_verity::{
+    compute_verity_sha256 as compute_verity, digest_to_object_pathname,
+    measure_verity_with_fallback, parse_object_pathname, parse_sha256_digest, Sha256HashValue,
 };
 use rustix::fs::{flock, open, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
@@ -19,7 +21,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
-use super::{digest_hex, optional, write_atomic, Registry, TagSelector, MANIFEST};
+use super::{optional, Registry, TagSelector, MANIFEST};
 
 const TAR: &str = "application/vnd.oci.image.layer.v1.tar";
 const CONFIG: &str = "application/vnd.oci.image.config.v1+json";
@@ -125,10 +127,27 @@ fn record_release(
     });
     // The history also holds the current state of each tag, so it
     // changes atomically with the record used for future date lookups.
-    write_atomic(path, &serde_json::to_vec(&history)?)
+    write_atomic_mode(path, &serde_json::to_vec(&history)?, 0o644)
 }
 
 impl Registry {
+    fn resolve_ref_file(&self, name: &str) -> Result<Option<(PathBuf, File)>> {
+        let Some(source) =
+            optional_path(self.cas.join("images/refs").join(name).canonicalize())?
+        else {
+            return Ok(None);
+        };
+        ensure!(
+            source.starts_with(self.cas.join("images"))
+                || source.starts_with(self.cas.join("objects")),
+            "composefs ref {name} resolves outside the image and object stores"
+        );
+        let Some(file) = open_regular_if_present(&source)? else {
+            return Ok(None);
+        };
+        Ok(Some((source, file)))
+    }
+
     pub(super) fn publish(
         &self,
         name: &str,
@@ -137,6 +156,18 @@ impl Registry {
         publication: &Path,
     ) -> Result<Option<String>> {
         if name.ends_with(".sig") || name.ends_with(".basedir") {
+            return Ok(None);
+        }
+        {
+            let repo = File::open(&self.cas)?;
+            flock(&repo, FlockOperation::LockShared)?;
+            if self.resolve_ref_file(name)?.is_none() {
+                return Ok(None);
+            }
+        }
+        if matches!(selector, TagSelector::From(_) | TagSelector::Since(_))
+            && !publication.try_exists()?
+        {
             return Ok(None);
         }
         let _locks = super::acquire_publish_locks(&self.cache, publication, Duration::from_secs(30))?;
@@ -157,7 +188,7 @@ impl Registry {
             _ => None,
         };
         let tag = if let Some(baseline) = baseline {
-            let hex = digest_hex(baseline).context("invalid OCI baseline digest")?;
+            let hex = parse_sha256_digest(baseline).context("invalid OCI baseline digest")?;
             if !publication.join("manifests").join(hex).try_exists()? {
                 return Ok(None);
             }
@@ -173,16 +204,7 @@ impl Registry {
         // available while calculating the new descriptors.
         let repo = File::open(&self.cas)?;
         flock(&repo, FlockOperation::LockShared)?;
-        let Some(source) = optional_path(self.cas.join("images/refs").join(name).canonicalize())?
-        else {
-            return Ok(None);
-        };
-        ensure!(
-            source.starts_with(self.cas.join("images"))
-                || source.starts_with(self.cas.join("objects")),
-            "composefs ref {name} resolves outside the image and object stores"
-        );
-        let Some(mut file) = open_regular_if_present(&source)? else {
+        let Some((source, mut file)) = self.resolve_ref_file(name)? else {
             return Ok(None);
         };
         let mut image = Vec::new();
@@ -312,13 +334,14 @@ impl Registry {
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err.into()),
         }
-        let hex = digest_hex(&manifest_digest).unwrap();
+        let hex = parse_sha256_digest(&manifest_digest).unwrap();
         File::open(config_dir)?.sync_all()?;
-        write_atomic(
+        write_atomic_mode(
             &manifest_dir.join(format!("{hex}.source")),
             &serde_json::to_vec(&source)?,
+            0o644,
         )?;
-        write_atomic(&manifest_dir.join(hex), &manifest_bytes)?;
+        write_atomic_mode(&manifest_dir.join(hex), &manifest_bytes, 0o644)?;
         let state = Tag {
             policy_version: TAG_POLICY_VERSION,
             source: source.digest.clone(),
@@ -397,7 +420,7 @@ impl Registry {
                         cached.digest
                     );
                 } else {
-                    write_atomic(&recipe_path, &serde_json::to_vec(&descriptor)?)?;
+                    write_atomic_mode(&recipe_path, &serde_json::to_vec(&descriptor)?, 0o644)?;
                 }
                 descriptor
             }
@@ -427,9 +450,9 @@ impl Registry {
                     sizes.extend_from_slice(&size.to_le_bytes());
                 }
                 if existing.is_none() {
-                    write_atomic(&dir.join(index.to_string()), &ids)?;
+                    write_atomic_mode(&dir.join(index.to_string()), &ids, 0o644)?;
                 }
-                write_atomic(&dir.join(format!("sizes-{index}")), &sizes)?;
+                write_atomic_mode(&dir.join(format!("sizes-{index}")), &sizes, 0o644)?;
             }
             File::open(layer_dir)?.sync_all()?;
         }
@@ -444,7 +467,7 @@ impl Registry {
                 objects: objects.len(),
                 erofs,
             };
-            write_atomic(&record, &serde_json::to_vec(&recipe)?)?;
+            write_atomic_mode(&record, &serde_json::to_vec(&recipe)?, 0o644)?;
         }
         Ok(descriptor)
     }
@@ -512,7 +535,7 @@ impl Registry {
         digest: &str,
         max_layers: usize,
     ) -> Result<bool> {
-        let hex = digest_hex(digest).context("invalid OCI manifest digest")?;
+        let hex = parse_sha256_digest(digest).context("invalid OCI manifest digest")?;
         let Some(image): Option<Source> =
             read_cache_json(&publication.join("manifests").join(format!("{hex}.source")))?
         else {
@@ -542,7 +565,7 @@ impl Registry {
         let hex = format!("{:x}", Sha256::digest(bytes));
         let path = self.cache.join("configs").join(&hex);
         if !path.try_exists()? {
-            write_atomic(&path, bytes)?;
+            write_atomic_mode(&path, bytes, 0o644)?;
         }
         Ok(Descriptor {
             media_type: media_type.into(),
@@ -560,12 +583,12 @@ pub(super) struct PublishedManifest {
 
 impl Descriptor {
     pub(super) fn hex(&self) -> Result<&str> {
-        digest_hex(&self.digest).context("invalid cached OCI descriptor")
+        parse_sha256_digest(&self.digest).context("invalid cached OCI descriptor")
     }
 }
 
 fn manifest_layers(publication: &Path, digest: &str) -> Result<Option<Vec<Descriptor>>> {
-    let hex = digest_hex(digest).context("invalid cached OCI manifest digest")?;
+    let hex = parse_sha256_digest(digest).context("invalid cached OCI manifest digest")?;
     let path = publication.join("manifests").join(hex);
     Ok(read_cache_json::<PublishedManifest>(&path)?.map(|manifest| manifest.layers))
 }
@@ -595,13 +618,16 @@ impl Source {
         let Some(mut file) = open_regular_if_present(&path)? else {
             return Ok(false);
         };
-        Ok(measure_verity_with_fallback(&mut file)? == id)
+        file.rewind()?;
+        Ok(measure_verity_with_fallback::<Sha256HashValue>(&file)? == Sha256HashValue::from(id))
     }
 
     fn open(&self, registry: &Registry) -> Result<File> {
         let mut file = open_regular(&registry.cas.join(&self.path))?;
+        file.rewind()?;
+        let actual: [u8; 32] = measure_verity_with_fallback::<Sha256HashValue>(&file)?.into();
         ensure!(
-            hex::encode(measure_verity_with_fallback(&mut file)?) == self.digest,
+            hex::encode(actual) == self.digest,
             "composefs snapshot {} changed",
             self.digest
         );

@@ -1867,7 +1867,7 @@ mod tests {
         let img = Image::open(&bytes).unwrap().validate_erofs().unwrap();
         assert!(img.composefs_header().is_none());
         assert_eq!(img.uuid(), uuid);
-        assert_eq!(img.volume_name(), b"pure-erofs");
+        assert_eq!(&img.superblock().volume_name[..10], b"pure-erofs");
         assert_eq!(img.sb.build_time.get(), 2000);
         assert_eq!(img.sb.build_time_nsec.get(), 42);
         assert_eq!(img.sb.feature_incompat.get(), 0);

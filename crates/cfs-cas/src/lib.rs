@@ -15,7 +15,6 @@ pub mod native;
 pub mod sign;
 pub mod store;
 pub mod verify;
-pub mod verity;
 
 use self::verify::VerifyConfig;
 

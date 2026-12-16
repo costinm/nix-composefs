@@ -6,10 +6,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
 
-pub use cfs_sig::verify::{
-    default_efi_db_exists, parse_esl_certs, parse_x509_der_or_pem, read_efi_db,
-    verify_ed25519_digest, verify_rsa_digest_with_certs, DbCert, DEFAULT_EFI_PATH,
-    EFI_IMAGE_SECURITY_DB_GUID,
+use cfs_sig::verify::{
+    default_efi_db_exists, parse_x509_der_or_pem, read_efi_db, verify_ed25519_digest,
+    verify_rsa_digest_with_certs, DbCert, DEFAULT_EFI_PATH,
 };
 
 use crate::config::{env_bool, env_list, env_path, resolve_pub_key_b64, CfsConfig};
@@ -175,7 +174,8 @@ pub fn verify_ed25519(digest: &[u8; 32], bundle: &RefBundle, pub_key_b64: &str) 
         .iter()
         .find(|sc| sc.suffix == ".sig")
         .context("missing `.sig` sidecar for Ed25519 verification")?;
-    verify_ed25519_digest(digest, &sig_sc.data, pub_key_b64)
+    verify_ed25519_digest(digest, &sig_sc.data, pub_key_b64)?;
+    Ok(())
 }
 
 /// Verify `.<key-id>.db.sig` (or `.db.sig` when `allow_generic_db_sig`) using
@@ -193,5 +193,6 @@ pub fn verify_rsa_certs(
             .filter(|sc| sc.suffix == suffix)
             .map(|sc| sc.data.clone())
             .collect())
-    })
+    })?;
+    Ok(())
 }

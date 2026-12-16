@@ -25,11 +25,11 @@ use rustix::io::Errno;
 use crate::erofs::collect_external_files;
 use crate::index::{IndexedSource, ObjectIndex, SourceRecord, SourcesIndex};
 use crate::store::{CasStore, HashingWriter};
-use crate::verity::{
+use fs_verity::{
     digest_to_object_pathname, enable_verity_with_retry, enable_verity_with_temp_write,
     is_verity_unsupported_enable, is_verity_unsupported_measure, measure_verity,
-    measure_verity_with_fallback, parse_object_pathname, EnableVerityError, MeasureVerityError,
-    Sha256HashValue, Sha256VerityHasher,
+    measure_verity_with_fallback, parse_object_pathname, EnableVerityError, FsVerityHasher,
+    MeasureVerityError, Sha256HashValue,
 };
 
 static NATIVE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -379,8 +379,11 @@ fn check_existing_native_target(
             .try_clone()
             .with_context(|| format!("cloning fd for {:?}", rel))?;
         let mut file = File::from(cloned);
-        let actual = measure_verity_with_fallback(&mut file)
-            .with_context(|| format!("hashing existing native file {:?}", rel))?;
+        std::io::Seek::rewind(&mut file)
+            .with_context(|| format!("rewinding native file {:?}", rel))?;
+        let actual: [u8; 32] = measure_verity_with_fallback::<Sha256HashValue>(&file)
+            .with_context(|| format!("hashing existing native file {:?}", rel))?
+            .into();
         Ok(actual == *expected)
     };
 
@@ -503,23 +506,19 @@ fn try_reuse_local_digest(
         let (digest_ok, has_verity) = match measure_verity::<Sha256HashValue>(&cand_fd) {
             Ok(measured) if measured == Sha256HashValue::from(*digest) => (true, true),
             Ok(_) => (false, true),
-            Err(MeasureVerityError::VerityMissing) => {
+            Err(ref e)
+                if matches!(e, MeasureVerityError::VerityMissing)
+                    || is_verity_unsupported_measure(e) =>
+            {
                 let Ok(cloned) = cand_fd.try_clone() else {
                     continue;
                 };
                 let mut f = File::from(cloned);
-                match measure_verity_with_fallback(&mut f) {
-                    Ok(actual) if actual == *digest => (true, false),
-                    _ => (false, false),
+                if std::io::Seek::rewind(&mut f).is_err() {
+                    continue;
                 }
-            }
-            Err(ref e) if is_verity_unsupported_measure(e) => {
-                let Ok(cloned) = cand_fd.try_clone() else {
-                    continue;
-                };
-                let mut f = File::from(cloned);
-                match measure_verity_with_fallback(&mut f) {
-                    Ok(actual) if actual == *digest => (true, false),
+                match measure_verity_with_fallback::<Sha256HashValue>(&f) {
+                    Ok(actual) if actual == Sha256HashValue::from(*digest) => (true, false),
                     _ => (false, false),
                 }
             }
@@ -669,7 +668,7 @@ pub fn write_verified_native_object_with(
 
     let mut writer = HashingWriter {
         file: File::from(tmp_fd),
-        hasher: Sha256VerityHasher::new(),
+        hasher: FsVerityHasher::<Sha256HashValue>::new(),
     };
     fill(&mut writer)
         .with_context(|| format!("receiving native object {:?}", target.canonical_rel))?;

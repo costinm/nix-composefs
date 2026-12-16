@@ -43,6 +43,7 @@ fn checkout_arbitrary_directory_hardlinks_and_gc_protects() {
             threads: 1,
             mode: BuildMode::Copy,
             native_redirects: false,
+            verify_existing: false,
         },
     )
     .unwrap();
@@ -124,6 +125,7 @@ fn checkout_subpath_extracts_single_dir_or_leaf() {
             threads: 1,
             mode: BuildMode::Copy,
             native_redirects: false,
+            verify_existing: false,
         },
     )
     .unwrap();
@@ -214,6 +216,7 @@ fn checkout_nix_closure_generates_exact_nar_registration_and_loads_nix_db() {
             threads: 1,
             mode: BuildMode::Copy,
             native_redirects: false,
+            verify_existing: false,
         },
     )
     .unwrap();
@@ -397,10 +400,8 @@ fn import_directory_tree_creates_mountable_composefs_and_verity_objects() {
     let img_ref = cas.join("images/refs/my-tree.cfs");
     assert!(img_ref.is_symlink() && img_ref.exists());
 
-    // Every object under `cas/objects/xx/<62-hex>` must already have write bits stripped.
+    // Every object under `cas/objects/xx/<62-hex>` is linked read-only (`0444`).
     let mut obj_count = 0usize;
-    let mut has_exec = false;
-    let mut has_ro_data = false;
     let mut any_verity = false;
     for dir_entry in std::fs::read_dir(cas.join("objects")).unwrap() {
         let dir_entry = dir_entry.unwrap();
@@ -411,12 +412,7 @@ fn import_directory_tree_creates_mountable_composefs_and_verity_objects() {
             let file_entry = file_entry.unwrap();
             let path = file_entry.path();
             let mode = std::fs::metadata(&path).unwrap().mode() & 0o777;
-            assert_eq!(mode & 0o222, 0, "object {:?} remained writable: {:o}", path, mode);
-            if mode == 0o555 {
-                has_exec = true;
-            } else if mode == 0o444 {
-                has_ro_data = true;
-            }
+            assert_eq!(mode, 0o444, "object {:?} mode should be 0444, got {:o}", path, mode);
             if let Ok(Some(_)) =
                 fs_verity::measure_verity_opt::<nix_composefs::Sha256HashValue>(
                     std::fs::File::open(&path).unwrap(),
@@ -429,7 +425,6 @@ fn import_directory_tree_creates_mountable_composefs_and_verity_objects() {
     }
     // app1/app2 deduplicated + blob.dat + EROFS image object = 3 objects.
     assert_eq!(obj_count, 3);
-    assert!(has_exec && has_ro_data);
 
     if Command::new("fsck.erofs").arg("--version").output().is_ok() {
         let fsck = Command::new("fsck.erofs")
@@ -506,8 +501,51 @@ fn import_directory_tree_creates_mountable_composefs_and_verity_objects() {
     }
     assert_eq!(std::fs::read(roundtrip.join("etc/inline.txt")).unwrap(), b"inline cfg\n");
     assert_eq!(std::fs::read(roundtrip.join("share/blob.dat")).unwrap(), &[0x7eu8; 4096]);
+    assert_eq!(std::fs::metadata(roundtrip.join("bin/app1")).unwrap().mode() & 0o777, 0o555);
+    assert_eq!(std::fs::metadata(roundtrip.join("share/blob.dat")).unwrap().mode() & 0o777, 0o444);
     assert_eq!(
         std::fs::read_link(roundtrip.join("etc/link")).unwrap(),
         Path::new("../bin/app1")
     );
+}
+
+#[test]
+fn checkout_preserves_existing_dest_root_mode() {
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path();
+    let src = root.join("src");
+    let cas = root.join("cas");
+    let dest = root.join("store");
+
+    write_file_mode(&src.join("file.txt"), b"hello", 0o644);
+    build_source_dir(
+        &src,
+        &BuildOptions {
+            store: Path::new("/unused").to_path_buf(),
+            cas: cas.clone(),
+            image: "mode-test.cfs".into(),
+            threads: 1,
+            mode: BuildMode::Copy,
+            native_redirects: false,
+            verify_existing: false,
+        },
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o1775)).unwrap();
+
+    checkout(&CheckoutOptions {
+        cas,
+        image: "mode-test.cfs".into(),
+        dest: dest.clone(),
+        subpath: None,
+        require_verity: false,
+        register_nix_db: false,
+        print_nix_db: false,
+        nix_store_prefix: "/nix/store".into(),
+    })
+    .unwrap();
+
+    assert_eq!(std::fs::metadata(&dest).unwrap().mode() & 0o7777, 0o1775);
 }

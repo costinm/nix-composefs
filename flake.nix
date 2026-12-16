@@ -52,7 +52,7 @@
         postInstall = ''
           ln -s nix-cfs "$out/bin/nix-composefs"
           ln -s cfs-sync "$out/bin/composefs-sync"
-          install -Dm644 ${./lib/systemd/system/cfs-mount@.service} "$out/lib/systemd/system/cfs-mount@.service"
+          install -Dm644 "${./lib/systemd/system}/cfs-mount@.service" "$out/lib/systemd/system/cfs-mount@.service"
           substituteInPlace "$out/lib/systemd/system/cfs-mount@.service" \
             --replace-fail '/usr/bin/cfs-sync' "$out/bin/cfs-sync"
           install -Dm644 ${./etc/mesh-init/cfs-mount.toml} "$out/etc/mesh-init/cfs-mount.toml"

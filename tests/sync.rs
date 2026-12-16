@@ -17,7 +17,7 @@ use composefs_sync::config::CfsConfig;
 use composefs_sync::erofs::{collect_external_files, collect_objects as sync_collect_objects};
 use composefs_sync::sign::{ensure_builder_keypair, sign_ref_in_cas, SignOptions};
 use composefs_sync::verify::VerifyConfig;
-use composefs_sync::verity::{compute_verity as sync_compute_verity, digest_to_object_pathname};
+use fs_verity::{compute_verity_sha256 as sync_compute_verity, digest_to_object_pathname};
 use composefs_sync::{pull, push, serve_stream, PullOptions, PushOptions, RemoteTarget, ServeOptions};
 use ed25519_dalek::{Signer, SigningKey};
 use nix_composefs::build::{build_source_dir, BuildMode, BuildOptions};
@@ -107,6 +107,7 @@ fn build_fixture(source: &Path, cas: &Path, image: &str) {
             threads: 1,
             mode: BuildMode::Copy,
             native_redirects: false,
+            verify_existing: false,
         },
     )
     .unwrap();
@@ -677,6 +678,7 @@ fn direct_no_copy_stat_cache_invalidation_and_multipath_fallback() {
         threads: 2,
         mode: BuildMode::Direct,
         native_redirects: false,
+        verify_existing: false,
     };
     let report1 = build_source_dir(&tree_a, &opts_a).unwrap();
     assert_eq!(report1.direct_indexed, 2);
@@ -702,6 +704,7 @@ fn direct_no_copy_stat_cache_invalidation_and_multipath_fallback() {
         threads: 1,
         mode: BuildMode::Direct,
         native_redirects: false,
+        verify_existing: false,
     };
     let report_b = build_source_dir(&tree_b, &opts_b).unwrap();
     assert_eq!(report_b.direct_indexed, 1);
@@ -758,6 +761,7 @@ fn direct_no_copy_stat_cache_invalidation_and_multipath_fallback() {
         threads: 2,
         mode: BuildMode::Direct,
         native_redirects: false,
+        verify_existing: false,
     };
     let report3 = build_source_dir(&tree_a, &opts_a2).unwrap();
     assert_eq!(report3.direct_indexed, 2);
@@ -838,6 +842,7 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
             threads: 2,
             mode: BuildMode::Direct,
             native_redirects: true,
+            verify_existing: false,
         },
     )
     .unwrap();
@@ -867,6 +872,7 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
             threads: 1,
             mode: BuildMode::Direct,
             native_redirects: true,
+            verify_existing: false,
         },
     )
     .unwrap();
@@ -969,6 +975,7 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
             threads: 2,
             mode: BuildMode::Direct,
             native_redirects: true,
+            verify_existing: false,
         },
     )
     .unwrap();

@@ -177,17 +177,18 @@ pub fn digest_to_object_pathname(digest: &[u8; 32]) -> String {
     Sha256HashValue::from(*digest).to_object_pathname()
 }
 
-/// Parse a trailing lowercase `xx/<62-hex>` CAS object pathname into a 32-byte digest.
+/// Parse a trailing lowercase `<xx>/<rest>` object pathname into a digest `H`.
 ///
-/// Requires `path` either to be exactly 65 bytes (`xx/<62-hex>`) or to have `'/'`
-/// immediately before the `xx/<62-hex>` suffix, with strictly lowercase hex digits.
-pub fn parse_object_pathname(path: &[u8]) -> Option<[u8; 32]> {
-    const MIN_LEN: usize = 65; // 2 + 1 + 62
-    if path.len() < MIN_LEN {
+/// Requires `path` either to be the exact pathname length (`2 * size_of::<H>() + 1`)
+/// or to have `'/'` immediately before the trailing pathname, with strictly lowercase
+/// hex digits (`0-9a-f`) and `'/'` at index 2.
+pub fn parse_strict_object_pathname<H: FsVerityHashValue>(path: &[u8]) -> Option<H> {
+    let min_len = 2 * core::mem::size_of::<H>() + 1;
+    if path.len() < min_len {
         return None;
     }
-    let tail = &path[path.len() - MIN_LEN..];
-    if path.len() > MIN_LEN && path[path.len() - MIN_LEN - 1] != b'/' {
+    let tail = &path[path.len() - min_len..];
+    if path.len() > min_len && path[path.len() - min_len - 1] != b'/' {
         return None;
     }
     if tail[2] != b'/'
@@ -198,10 +199,30 @@ pub fn parse_object_pathname(path: &[u8]) -> Option<[u8; 32]> {
     {
         return None;
     }
-    let mut out = [0u8; 32];
-    hex::decode_to_slice(&tail[..2], &mut out[..1]).ok()?;
-    hex::decode_to_slice(&tail[3..], &mut out[1..]).ok()?;
-    Some(out)
+    H::from_object_pathname(tail).ok()
+}
+
+/// Parse a trailing lowercase `xx/<62-hex>` CAS object pathname into a 32-byte digest.
+///
+/// Requires `path` either to be exactly 65 bytes (`xx/<62-hex>`) or to have `'/'`
+/// immediately before the `xx/<62-hex>` suffix, with strictly lowercase hex digits.
+pub fn parse_object_pathname(path: &[u8]) -> Option<[u8; 32]> {
+    parse_strict_object_pathname::<Sha256HashValue>(path).map(Into::into)
+}
+
+/// Return `true` when `hex` is a 64-character lowercase hexadecimal SHA-256 digest.
+pub fn is_valid_sha256_hex(hex: &str) -> bool {
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Strip a `"sha256:"` prefix and return the validated 64-character lowercase hex digest.
+pub fn parse_sha256_digest(digest: &str) -> Option<&str> {
+    digest
+        .strip_prefix("sha256:")
+        .filter(|hex| is_valid_sha256_hex(hex))
 }
 
 /// Default log2 block size for fs-verity (4096 bytes).
@@ -524,5 +545,38 @@ mod test {
         let a: Algorithm = "fsverity-sha512-12".parse().unwrap();
         let b = Algorithm::for_hash::<Sha512HashValue>();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn test_sha256_hex_and_strict_object_pathname() {
+        let hex256 = "ab".to_owned() + &"0123456789abcdef".repeat(3) + &"01".repeat(7);
+        assert_eq!(hex256.len(), 64);
+        assert!(is_valid_sha256_hex(&hex256));
+        assert!(!is_valid_sha256_hex(&hex256.to_ascii_uppercase()));
+        assert!(!is_valid_sha256_hex("short"));
+
+        let prefixed = format!("sha256:{hex256}");
+        assert_eq!(parse_sha256_digest(&prefixed), Some(hex256.as_str()));
+        assert_eq!(parse_sha256_digest(&prefixed.to_ascii_uppercase()), None);
+        assert_eq!(parse_sha256_digest("sha512:00"), None);
+
+        let obj256 = format!("/objects/{}/{}", &hex256[..2], &hex256[2..]);
+        let parsed256 = parse_strict_object_pathname::<Sha256HashValue>(obj256.as_bytes()).unwrap();
+        assert_eq!(parsed256.to_hex(), hex256);
+        assert_eq!(
+            parse_object_pathname(obj256.as_bytes()),
+            Some(<[u8; 32]>::from(parsed256))
+        );
+        assert_eq!(
+            parse_strict_object_pathname::<Sha256HashValue>(
+                obj256.to_ascii_uppercase().as_bytes()
+            ),
+            None
+        );
+
+        let hex512 = "cd".to_owned() + &"01".repeat(63);
+        let obj512 = format!("{}/{}", &hex512[..2], &hex512[2..]);
+        let parsed512 = parse_strict_object_pathname::<Sha512HashValue>(obj512.as_bytes()).unwrap();
+        assert_eq!(parsed512.to_hex(), hex512);
     }
 }

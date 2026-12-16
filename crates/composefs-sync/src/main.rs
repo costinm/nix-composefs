@@ -11,19 +11,19 @@ use anyhow::{bail, ensure, Context, Result};
 use clap::{ArgAction, Args, Parser, Subcommand};
 
 use cfs_cas::config::{
-    ensure_default_config, env_bool, env_path, env_string, normalize_ref_name, resolve_cas_dir,
-    CfsConfig, InitConfigOverrides, DEFAULT_CAS_DIR,
+    ensure_default_config, env_bool, env_path, env_string, normalize_oci_image_spec,
+    normalize_ref_name, resolve_cas_dir, split_oci_target, CfsConfig, InitConfigOverrides,
+    DEFAULT_CAS_DIR,
 };
 use cfs_cas::mount::{mount_image, umount_image, validate_mount_name, MountOptions};
 use cfs_cas::sign::{sign_ref_in_cas, SignOptions};
 use cfs_cas::store::{is_valid_sidecar_suffix, CasStore, RefBundle, Sidecar, MAX_SIDECAR_SIZE};
-use cfs_cas::verify::{
-    default_efi_db_exists, resolve_verify_config, verify_bundle, VerifyConfig, VerifyInput,
-};
-use cfs_cas::verity::compute_verity;
+use cfs_cas::verify::{resolve_verify_config, verify_bundle, VerifyConfig, VerifyInput};
+use cfs_sig::verify::default_efi_db_exists;
 use composefs_sync::{
     pull, pull_multi, push, serve_stdio, PullOptions, PushOptions, RemoteTarget, ServeOptions,
 };
+use fs_verity::compute_verity_sha256 as compute_verity;
 
 #[derive(Parser)]
 #[command(
@@ -356,13 +356,10 @@ fn run_serve(cas: PathBuf, args: ServeArgs) -> Result<()> {
 
 fn normalize_pull_image(spec: &str, is_oci: bool) -> String {
     if is_oci {
-        if let Some((name, tag)) = spec.rsplit_once(':') {
-            if !tag.is_empty() && !tag.contains('/') {
-                return format!("{}:{tag}", normalize_ref_name(name));
-            }
-        }
+        normalize_oci_image_spec(spec)
+    } else {
+        normalize_ref_name(spec)
     }
-    normalize_ref_name(spec)
 }
 
 fn split_target_spec(
@@ -379,22 +376,9 @@ fn split_target_spec(
         return Ok((target, normalize_pull_image(spec, is_oci)));
     }
 
-    if spec.starts_with("http://")
-        || spec.starts_with("https://")
-        || spec.starts_with("oci://")
-        || spec.starts_with("oci+http://")
-        || spec.starts_with("oci+https://")
-        || spec.starts_with("docker://")
-    {
-        let (base, ref_part) = spec.rsplit_once('/').with_context(|| {
-            format!("OCI target {spec:?} must include an image name (`<base>/<image>[:tag]`)")
-        })?;
-        ensure!(
-            !ref_part.is_empty() && !base.ends_with(":/"),
-            "OCI target {spec:?} must include an image name (`<base>/<image>[:tag]`)"
-        );
-        let target = RemoteTarget::parse(Some(base), remote_cas, remote_cmd, ssh_opts)?;
-        return Ok((target, normalize_pull_image(ref_part, true)));
+    if let Some((base, image)) = split_oci_target(spec, false)? {
+        let target = RemoteTarget::parse(Some(&base), remote_cas, remote_cmd, ssh_opts)?;
+        return Ok((target, image));
     }
 
     if let Some(after) = spec.strip_prefix("ssh://") {
@@ -417,11 +401,6 @@ fn split_target_spec(
 
     if let Some((head, tail)) = spec.split_once('/') {
         ensure!(!head.is_empty() && !tail.is_empty(), "invalid target {spec:?}");
-        if (head.contains('.') || head.contains(':')) && !head.contains('@') && tail.contains('/') {
-            let (base, ref_part) = spec.rsplit_once('/').expect("checked `/`");
-            let target = RemoteTarget::parse(Some(base), remote_cas, remote_cmd, ssh_opts)?;
-            return Ok((target, normalize_pull_image(ref_part, true)));
-        }
         let target = RemoteTarget::parse(Some(head), remote_cas, remote_cmd, ssh_opts)?;
         return Ok((target, normalize_pull_image(tail, false)));
     }
@@ -796,4 +775,61 @@ fn read_file_bundle(image_path: &Path) -> Result<RefBundle> {
         erofs,
         sidecars,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_target_spec_handles_oci_and_peer_targets() {
+        assert_eq!(
+            split_target_spec("ocidir:///srv/layout/app", None, None, None, None, vec![]).unwrap(),
+            (
+                RemoteTarget::Oci {
+                    base: "ocidir:///srv/layout".into(),
+                },
+                "app.cfs".into(),
+            )
+        );
+        assert_eq!(
+            split_target_spec("ghcr.io/org/app", None, None, None, None, vec![]).unwrap(),
+            (
+                RemoteTarget::Oci {
+                    base: "ghcr.io/org".into(),
+                },
+                "app.cfs".into(),
+            )
+        );
+        assert_eq!(
+            split_target_spec("ssh://host/app", None, None, None, None, vec![]).unwrap(),
+            (
+                RemoteTarget::Ssh {
+                    destination: "host".into(),
+                    port: None,
+                    remote_cas: None,
+                    remote_cmd: None,
+                    ssh_opts: vec![],
+                },
+                "app.cfs".into(),
+            )
+        );
+        assert_eq!(
+            split_target_spec("tcp://127.0.0.1:4567/app", None, None, None, None, vec![]).unwrap(),
+            (RemoteTarget::Tcp("127.0.0.1:4567".into()), "app.cfs".into())
+        );
+        assert_eq!(
+            split_target_spec("builder.example/app", None, None, None, None, vec![]).unwrap(),
+            (
+                RemoteTarget::Ssh {
+                    destination: "builder.example".into(),
+                    port: None,
+                    remote_cas: None,
+                    remote_cmd: None,
+                    ssh_opts: vec![],
+                },
+                "app.cfs".into(),
+            )
+        );
+    }
 }

@@ -2,11 +2,12 @@
 //! SHA-256 `.<key-id>.db.sig`, X.509 DER/PEM, and UEFI `db` ESL parsing).
 
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use base64::Engine;
 use ed25519_dalek::{Signature, VerifyingKey};
 use rsa::pkcs1::DecodeRsaPublicKey;
@@ -42,6 +43,56 @@ pub struct DbCert {
     pub cn: String,
     /// Formatted Subject Alternative Name entries (`DNS:...`, `IP:...`, etc.).
     pub sans: Vec<String>,
+}
+
+impl fmt::Display for DbCert {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} CN={}", self.key_id, self.cn)?;
+        if !self.sans.is_empty() {
+            write!(f, " SAN={}", self.sans.join(","))?;
+        }
+        Ok(())
+    }
+}
+
+/// Error returned by signature verification primitives, separating malformed
+/// inputs from cryptographic verification mismatches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyError {
+    /// Input key, signature, certificate, or digest encoding/length is malformed.
+    InvalidInput(String),
+    /// Inputs were well-formed, but signature verification failed.
+    InvalidSignature(String),
+}
+
+impl fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(msg) | Self::InvalidSignature(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for VerifyError {}
+
+/// Diagnostic for an X.509 entry inside an EFI Signature List that failed
+/// DER parsing and was skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedEslCert {
+    /// Byte offset of the signature entry within the ESL payload (after the 4-byte efivars header).
+    pub offset: usize,
+    /// X.509 DER parse error description.
+    pub error: String,
+}
+
+/// Parsed EFI Signature List result containing valid certificates and any
+/// skipped X.509 entries that failed DER parsing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EslParseReport {
+    /// Successfully parsed X.509 certificates.
+    pub certs: Vec<DbCert>,
+    /// X.509 entries skipped due to DER parse errors.
+    pub skipped: Vec<SkippedEslCert>,
 }
 
 /// Decode a named PEM block (`-----BEGIN <label>-----` ... `-----END <label>-----`)
@@ -176,9 +227,9 @@ fn extract_sans(tbs: &x509_cert::TbsCertificate) -> Vec<String> {
 }
 
 /// Parse an EFI Signature List (`db` payload without the 4-byte efivars attribute
-/// header) into X.509 [`DbCert`] entries.
-pub fn parse_esl_certs(data: &[u8]) -> Result<Vec<DbCert>> {
-    let mut certs = Vec::new();
+/// header) into X.509 [`DbCert`] entries, recording any unparseable X.509 entries.
+pub fn parse_esl_certs_with_diagnostics(data: &[u8]) -> Result<EslParseReport> {
+    let mut report = EslParseReport::default();
     let mut offset = 0usize;
 
     while offset + 28 <= data.len() {
@@ -226,20 +277,30 @@ pub fn parse_esl_certs(data: &[u8]) -> Result<Vec<DbCert>> {
                 break;
             }
             let der = &data[sig_off + 16..next_off];
-            if let Ok(cert) = parse_x509_der(der) {
-                certs.push(cert);
+            match parse_x509_der(der) {
+                Ok(cert) => report.certs.push(cert),
+                Err(e) => report.skipped.push(SkippedEslCert {
+                    offset: sig_off,
+                    error: e.to_string(),
+                }),
             }
             sig_off = next_off;
         }
         offset = sigs_end;
     }
 
-    Ok(certs)
+    Ok(report)
+}
+
+/// Parse an EFI Signature List (`db` payload without the 4-byte efivars attribute
+/// header) into X.509 [`DbCert`] entries.
+pub fn parse_esl_certs(data: &[u8]) -> Result<Vec<DbCert>> {
+    Ok(parse_esl_certs_with_diagnostics(data)?.certs)
 }
 
 /// Read and parse X.509 certificates from the UEFI `db` efivars file under
-/// `efi_path` (or [`DEFAULT_EFI_PATH`]).
-pub fn read_efi_db(efi_path: Option<&Path>) -> Result<Vec<DbCert>> {
+/// `efi_path` (or [`DEFAULT_EFI_PATH`]), recording any skipped unparseable entries.
+pub fn read_efi_db_with_diagnostics(efi_path: Option<&Path>) -> Result<EslParseReport> {
     let efi_dir = efi_path.unwrap_or_else(|| Path::new(DEFAULT_EFI_PATH));
     let db_path = efi_dir.join(format!("db-{EFI_IMAGE_SECURITY_DB_GUID}"));
     let data = fs::read(&db_path)
@@ -250,7 +311,13 @@ pub fn read_efi_db(efi_path: Option<&Path>) -> Result<Vec<DbCert>> {
         db_path,
         data.len()
     );
-    parse_esl_certs(&data[4..])
+    parse_esl_certs_with_diagnostics(&data[4..])
+}
+
+/// Read and parse X.509 certificates from the UEFI `db` efivars file under
+/// `efi_path` (or [`DEFAULT_EFI_PATH`]).
+pub fn read_efi_db(efi_path: Option<&Path>) -> Result<Vec<DbCert>> {
+    Ok(read_efi_db_with_diagnostics(efi_path)?.certs)
 }
 
 /// Verify an Ed25519 signature over raw 32-byte digest bytes using strict verification.
@@ -258,26 +325,29 @@ pub fn verify_ed25519_digest(
     digest: &[u8; 32],
     sig_bytes: &[u8],
     pub_key_b64: &str,
-) -> Result<()> {
+) -> std::result::Result<(), VerifyError> {
     let pub_key_bytes = base64::engine::general_purpose::STANDARD
         .decode(pub_key_b64.trim())
-        .context("decoding base64 Ed25519 public key")?;
+        .map_err(|e| VerifyError::InvalidInput(format!("decoding base64 Ed25519 public key: {e}")))?;
     let key_arr: [u8; 32] = pub_key_bytes.try_into().map_err(|v: Vec<u8>| {
-        anyhow::anyhow!("Ed25519 public key must be 32 bytes, got {}", v.len())
+        VerifyError::InvalidInput(format!(
+            "Ed25519 public key must be 32 bytes, got {}",
+            v.len()
+        ))
     })?;
-    let verifying_key =
-        VerifyingKey::from_bytes(&key_arr).context("invalid Ed25519 public key")?;
+    let verifying_key = VerifyingKey::from_bytes(&key_arr)
+        .map_err(|e| VerifyError::InvalidInput(format!("invalid Ed25519 public key: {e}")))?;
 
     let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| {
-        anyhow::anyhow!(
+        VerifyError::InvalidInput(format!(
             "Ed25519 `.sig` signature must be 64 bytes, got {}",
             sig_bytes.len()
-        )
+        ))
     })?;
     let sig = Signature::from_bytes(&sig_arr);
-    verifying_key
-        .verify_strict(digest, &sig)
-        .context("Ed25519 signature verification failed")
+    verifying_key.verify_strict(digest, &sig).map_err(|e| {
+        VerifyError::InvalidSignature(format!("Ed25519 signature verification failed: {e}"))
+    })
 }
 
 /// Verify a single PKCS#1 v1.5 RSA / SHA-256 signature over `SHA256(digest)`
@@ -286,28 +356,36 @@ pub fn verify_rsa_digest_with_cert(
     digest: &[u8; 32],
     sig_bytes: &[u8],
     cert: &DbCert,
-) -> Result<()> {
-    ensure!(
-        !cert.rsa_pkcs1_der.is_empty(),
-        "X.509 certificate key_id={} does not contain an RSA public key",
-        cert.key_id
-    );
-    let rsa_pub = RsaPublicKey::from_pkcs1_der(&cert.rsa_pkcs1_der)
-        .map_err(|e| anyhow::anyhow!("invalid RSA PKCS#1 public key {}: {e}", cert.key_id))?;
+) -> std::result::Result<(), VerifyError> {
+    if cert.rsa_pkcs1_der.is_empty() {
+        return Err(VerifyError::InvalidInput(format!(
+            "X.509 certificate key_id={} does not contain an RSA public key",
+            cert.key_id
+        )));
+    }
+    let rsa_pub = RsaPublicKey::from_pkcs1_der(&cert.rsa_pkcs1_der).map_err(|e| {
+        VerifyError::InvalidInput(format!(
+            "invalid RSA PKCS#1 public key {}: {e}",
+            cert.key_id
+        ))
+    })?;
     let signed_digest = Sha256::digest(digest);
     rsa_pub
         .verify(Pkcs1v15Sign::new::<Sha256>(), &signed_digest, sig_bytes)
-        .map_err(|e| anyhow::anyhow!("RSA signature verification failed: {e}"))
+        .map_err(|e| {
+            VerifyError::InvalidSignature(format!("RSA signature verification failed: {e}"))
+        })
 }
 
 /// Verify a 32-byte digest against `certs` by querying `lookup_sigs` with each
-/// candidate suffix (`".<key-id>.db.sig"` and optionally `".db.sig"`).
+/// candidate suffix (`".<key-id>.db.sig"` and optionally `".db.sig"`), returning
+/// the matching [`DbCert`].
 pub fn verify_rsa_digest_with_certs<F>(
     digest: &[u8; 32],
     certs: &[DbCert],
     allow_generic_db_sig: bool,
     mut lookup_sigs: F,
-) -> Result<()>
+) -> Result<DbCert>
 where
     F: FnMut(&str) -> Result<Vec<Vec<u8>>>,
 {
@@ -332,15 +410,21 @@ where
                 .verify(Pkcs1v15Sign::new::<Sha256>(), &signed_digest, &sig)
                 .is_ok()
             {
-                return Ok(());
+                return Ok(cert.clone());
             }
         }
     }
 
     if tried == 0 {
-        bail!("no matching `.<key-id>.db.sig` signature found for trusted X.509 certificates");
+        return Err(VerifyError::InvalidSignature(
+            "no matching `.<key-id>.db.sig` signature found for trusted X.509 certificates".into(),
+        )
+        .into());
     }
-    bail!("RSA signature verification failed against all matching `db.sig` signatures");
+    Err(VerifyError::InvalidSignature(
+        "RSA signature verification failed against all matching `db.sig` signatures".into(),
+    )
+    .into())
 }
 
 /// Construct a detached sidecar path `<path><suffix>` without altering filename extensions.
@@ -359,25 +443,28 @@ pub fn verify_sidecar_ed25519(
     let sig_path = sidecar_path_for(image_path, ".sig");
     let sig_bytes = fs::read(&sig_path)
         .with_context(|| format!("reading signature file {:?}", sig_path))?;
-    verify_ed25519_digest(digest, &sig_bytes, pub_key_b64)
+    verify_ed25519_digest(digest, &sig_bytes, pub_key_b64)?;
+    Ok(())
 }
 
 /// Verify `<image_path>.<key-id>.db.sig` against X.509 RSA certificates in UEFI `db`
-/// using pre-computed `digest`.
+/// using pre-computed `digest`, returning the matching [`DbCert`].
 pub fn verify_sidecar_db(
     digest: &[u8; 32],
     image_path: &Path,
     efi_path: Option<&Path>,
-) -> Result<()> {
+) -> Result<DbCert> {
     let certs = read_efi_db(efi_path)?;
     let rsa_certs: Vec<DbCert> = certs
         .into_iter()
         .filter(|c| !c.rsa_pkcs1_der.is_empty())
         .collect();
-    ensure!(
-        !rsa_certs.is_empty(),
-        "no X.509 RSA certificates found in UEFI db"
-    );
+    if rsa_certs.is_empty() {
+        return Err(VerifyError::InvalidSignature(
+            "no X.509 RSA certificates found in UEFI db".into(),
+        )
+        .into());
+    }
 
     verify_rsa_digest_with_certs(digest, &rsa_certs, false, |suffix| {
         let sig_path = sidecar_path_for(image_path, suffix);
@@ -398,19 +485,24 @@ pub fn verify_sidecar_db(
 /// against `.<key-id>.db.sig` is enforced. When `require_verified` is `false` and
 /// no `pub_key_b64` is given, `measure_digest` is not called and the file is opened
 /// without signature checks.
-pub fn open_and_verify(
+pub fn open_and_verify<F, E>(
     image_path: &Path,
     pub_key_b64: Option<&str>,
     require_verified: bool,
     efi_path: Option<&Path>,
-    measure_digest: impl FnOnce(&File) -> Result<[u8; 32]>,
-) -> Result<File> {
+    measure_digest: F,
+) -> Result<File>
+where
+    F: FnOnce(&File) -> std::result::Result<[u8; 32], E>,
+    E: Into<anyhow::Error>,
+{
     let file = File::open(image_path)
         .with_context(|| format!("opening image {:?}", image_path))?;
 
     let key = pub_key_b64.map(str::trim).filter(|k| !k.is_empty());
     if key.is_some() || require_verified {
         let digest = measure_digest(&file)
+            .map_err(Into::into)
             .with_context(|| format!("measuring digest on {:?}", image_path))?;
         if let Some(key) = key {
             verify_sidecar_ed25519(&digest, image_path, key)?;
@@ -439,14 +531,26 @@ mod tests {
 
         let mut bad_sig = sig;
         bad_sig[0] ^= 0xff;
-        assert!(verify_ed25519_digest(&digest, &bad_sig, &pub_b64).is_err());
+        assert!(matches!(
+            verify_ed25519_digest(&digest, &bad_sig, &pub_b64),
+            Err(VerifyError::InvalidSignature(_))
+        ));
 
         let other = SigningKey::generate(&mut OsRng);
         let other_b64 =
             base64::engine::general_purpose::STANDARD.encode(other.verifying_key().as_bytes());
-        assert!(verify_ed25519_digest(&digest, &sig, &other_b64).is_err());
-        assert!(verify_ed25519_digest(&digest, &[0u8; 32], &pub_b64).is_err());
-        assert!(verify_ed25519_digest(&digest, &sig, "!!!not-base64!!!").is_err());
+        assert!(matches!(
+            verify_ed25519_digest(&digest, &sig, &other_b64),
+            Err(VerifyError::InvalidSignature(_))
+        ));
+        assert!(matches!(
+            verify_ed25519_digest(&digest, &[0u8; 32], &pub_b64),
+            Err(VerifyError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            verify_ed25519_digest(&digest, &sig, "!!!not-base64!!!"),
+            Err(VerifyError::InvalidInput(_))
+        ));
     }
 
     #[test]
@@ -460,10 +564,37 @@ mod tests {
         let pub_b64 = base64::engine::general_purpose::STANDARD.encode(sk.verifying_key().as_bytes());
         std::fs::write(sidecar_path_for(&img, ".sig"), sk.sign(&digest).to_bytes()).unwrap();
 
-        let f = open_and_verify(&img, Some(&pub_b64), true, None, |_| Ok(digest)).unwrap();
+        let f = open_and_verify(&img, Some(&pub_b64), true, None, |_| Ok::<_, io::Error>(digest)).unwrap();
         assert!(f.metadata().unwrap().is_file());
 
-        assert!(open_and_verify(&img, Some(&pub_b64), true, None, |_| Ok([0x99u8; 32])).is_err());
+        assert!(open_and_verify(&img, Some(&pub_b64), true, None, |_| Ok::<_, io::Error>([0x99u8; 32])).is_err());
+    }
+
+    #[test]
+    fn esl_parser_reports_skipped_unparseable_certs_and_db_cert_displays() {
+        // X.509 list at offset 0: header=28, owner=16 + 4 invalid DER bytes => sig_size=20, list_size=48.
+        let mut esl = vec![0u8; 48];
+        esl[..16].copy_from_slice(&EFI_CERT_X509_GUID);
+        esl[16..20].copy_from_slice(&48u32.to_le_bytes());
+        esl[24..28].copy_from_slice(&20u32.to_le_bytes());
+        esl[44..48].copy_from_slice(&[0xff, 0x01, 0x02, 0x03]);
+
+        let report = parse_esl_certs_with_diagnostics(&esl).unwrap();
+        assert!(report.certs.is_empty());
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(report.skipped[0].offset, 28);
+        assert!(!report.skipped[0].error.is_empty());
+
+        let cert = DbCert {
+            key_id: "0123456789abcdef".into(),
+            rsa_pkcs1_der: Vec::new(),
+            cn: "Test CN".into(),
+            sans: vec!["DNS:example.com".into()],
+        };
+        assert_eq!(
+            cert.to_string(),
+            "0123456789abcdef CN=Test CN SAN=DNS:example.com"
+        );
     }
 
     #[test]

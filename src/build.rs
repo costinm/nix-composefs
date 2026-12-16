@@ -19,7 +19,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -35,8 +35,8 @@ use composefs::generic_tree::{Directory, Inode, Leaf, LeafContent, LeafId, Stat}
 use composefs::repository::read_repo_algorithm;
 use composefs::tree::{FileSystem, RegularFile};
 use fs_verity::{
-    compute_verity, compute_verity_from_fd, measure_verity_opt, Algorithm, FsVerityHashValue,
-    Sha256HashValue,
+    compute_verity, compute_verity_from_fd, is_verity_unsupported_measure, measure_verity,
+    measure_verity_opt, Algorithm, FsVerityHashValue, MeasureVerityError, Sha256HashValue,
 };
 use rustix::fs::{
     fchmod, flock, fstat, ioctl_ficlone, linkat, mkdirat, open, openat, renameat, statat, unlinkat,
@@ -85,6 +85,8 @@ pub struct BuildOptions {
     /// Emit native tree-relative `trusted.overlay.redirect` paths (`/<path>`) and store the
     /// EROFS image directly under `<cas>/images/<64-hex>` without populating `<cas>/objects/`.
     pub native_redirects: bool,
+    /// Re-hash existing CAS objects in userspace when kernel fs-verity is not enabled.
+    pub verify_existing: bool,
 }
 
 /// Build result summary.
@@ -221,16 +223,20 @@ struct TreeStats {
 struct ReflinkObjectStore {
     root: Arc<OwnedFd>,
     semaphore: Arc<Semaphore>,
+    verify_existing: bool,
+    verity_unsupported: AtomicBool,
     objects_added: AtomicUsize,
     objects_reused: AtomicUsize,
     reflinked: AtomicUsize,
 }
 
 impl ReflinkObjectStore {
-    fn open(objects_fd: OwnedFd, concurrency: usize) -> Self {
+    fn open(objects_fd: OwnedFd, concurrency: usize, verify_existing: bool) -> Self {
         Self {
             root: Arc::new(objects_fd),
             semaphore: Arc::new(Semaphore::new(concurrency.max(1))),
+            verify_existing,
+            verity_unsupported: AtomicBool::new(false),
             objects_added: AtomicUsize::new(0),
             objects_reused: AtomicUsize::new(0),
             reflinked: AtomicUsize::new(0),
@@ -267,6 +273,96 @@ impl ReflinkObjectStore {
         );
         Ok(())
     }
+
+    fn verify_existing_if_present(
+        &self,
+        obj_path: &str,
+        expected: &Sha256HashValue,
+        size: u64,
+    ) -> Result<bool> {
+        if !self.verify_existing && self.verity_unsupported.load(Ordering::Relaxed) {
+            match statat(self.root.as_fd(), obj_path, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(Errno::NOENT) => return Ok(false),
+                Err(e) => {
+                    return Err(e).with_context(|| format!("statting existing object {obj_path:?}"));
+                }
+                Ok(st) => {
+                    ensure!(
+                        FileType::from_raw_mode(st.st_mode) == FileType::RegularFile,
+                        "existing CAS entry {obj_path:?} is not a regular file"
+                    );
+                    let actual_size = u64::try_from(st.st_size)
+                        .with_context(|| format!("negative size on existing CAS object {obj_path:?}"))?;
+                    ensure!(
+                        actual_size == size,
+                        "existing CAS object {obj_path:?} size mismatch: expected {size}, got {actual_size}"
+                    );
+                    let mode = (st.st_mode as u32) & 0o7777;
+                    if matches!(mode, 0o444 | 0o555) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+
+        let fd = match openat(
+            self.root.as_fd(),
+            obj_path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(false),
+            Err(Errno::LOOP) => {
+                bail!("existing CAS entry {obj_path:?} is not a regular file (symlink)")
+            }
+            Err(e) => return Err(e).with_context(|| format!("opening existing object {obj_path:?}")),
+        };
+        let st = fstat(&fd).with_context(|| format!("statting existing object {obj_path:?}"))?;
+        ensure!(
+            FileType::from_raw_mode(st.st_mode) == FileType::RegularFile,
+            "existing CAS entry {obj_path:?} is not a regular file"
+        );
+        let actual_size = u64::try_from(st.st_size)
+            .with_context(|| format!("negative size on existing CAS object {obj_path:?}"))?;
+        ensure!(
+            actual_size == size,
+            "existing CAS object {obj_path:?} size mismatch: expected {size}, got {actual_size}"
+        );
+        match measure_verity::<Sha256HashValue>(&fd) {
+            Ok(actual_id) => {
+                ensure!(
+                    &actual_id == expected,
+                    "existing CAS object {obj_path:?} digest mismatch: expected {}, got {}",
+                    expected.to_hex(),
+                    actual_id.to_hex()
+                );
+                return Ok(true);
+            }
+            Err(MeasureVerityError::VerityMissing) => {}
+            Err(ref e) if is_verity_unsupported_measure(e) => {
+                self.verity_unsupported.store(true, Ordering::Relaxed);
+            }
+            Err(e) => {
+                return Err(anyhow::Error::new(e)).with_context(|| {
+                    format!("measuring fs-verity on existing CAS object {obj_path:?}")
+                });
+            }
+        }
+        let mode = (st.st_mode as u32) & 0o7777;
+        if !self.verify_existing && matches!(mode, 0o444 | 0o555) {
+            return Ok(true);
+        }
+        let actual_id = compute_verity_from_fd::<Sha256HashValue>(&fd, Some(size))
+            .with_context(|| format!("hashing existing CAS object {obj_path:?}"))?;
+        ensure!(
+            &actual_id == expected,
+            "existing CAS object {obj_path:?} digest mismatch: expected {}, got {}",
+            expected.to_hex(),
+            actual_id.to_hex()
+        );
+        Ok(true)
+    }
 }
 
 impl ObjectStore<Sha256HashValue> for ReflinkObjectStore {
@@ -278,7 +374,7 @@ impl ObjectStore<Sha256HashValue> for ReflinkObjectStore {
         };
 
         let obj_path = id.to_object_pathname();
-        if statat(self.root.as_fd(), &obj_path, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+        if self.verify_existing_if_present(&obj_path, &id, size)? {
             self.objects_reused.fetch_add(1, Ordering::Relaxed);
             return Ok(id);
         }
@@ -287,10 +383,19 @@ impl ObjectStore<Sha256HashValue> for ReflinkObjectStore {
             self.root.as_fd(),
             ".",
             OFlags::RDWR | OFlags::TMPFILE | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o644),
+            Mode::from_raw_mode(0o600),
         ) {
             Ok(tmpfile_fd) => {
                 self.clone_or_copy_into(&tmpfile_fd, fd, size)?;
+                File::from(
+                    tmpfile_fd
+                        .try_clone()
+                        .context("cloning tmpfile fd for sync")?,
+                )
+                .sync_all()
+                .context("syncing object tmpfile before link")?;
+                fchmod(&tmpfile_fd, Mode::from_raw_mode(0o444))
+                    .context("chmod 0444 on object tmpfile")?;
                 let proc_path = format!("/proc/self/fd/{}", tmpfile_fd.as_raw_fd());
                 let ro = open(&proc_path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
                     .context("reopening reflink tmpfile read-only")?;
@@ -305,11 +410,22 @@ impl ObjectStore<Sha256HashValue> for ReflinkObjectStore {
                     self.root.as_fd(),
                     &tmp_name,
                     OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
-                    Mode::from_raw_mode(0o644),
+                    Mode::from_raw_mode(0o600),
                 )
                 .with_context(|| format!("creating temporary object file {}", tmp_name))?;
 
-                let clone_or_copy = self.clone_or_copy_into(&tmpfile_fd, fd, size);
+                let prep = self.clone_or_copy_into(&tmpfile_fd, fd, size).and_then(|()| {
+                    File::from(
+                        tmpfile_fd
+                            .try_clone()
+                            .context("cloning tmpfile fd for sync")?,
+                    )
+                    .sync_all()
+                    .context("syncing object tmpfile before link")?;
+                    fchmod(&tmpfile_fd, Mode::from_raw_mode(0o444))
+                        .context("chmod 0444 on object tmpfile")?;
+                    Ok(())
+                });
                 let ro = openat(
                     self.root.as_fd(),
                     &tmp_name,
@@ -318,7 +434,7 @@ impl ObjectStore<Sha256HashValue> for ReflinkObjectStore {
                 );
                 let _ = unlinkat(self.root.as_fd(), &tmp_name, AtFlags::empty());
                 drop(tmpfile_fd);
-                clone_or_copy?;
+                prep?;
                 ro.context("reopening temporary object read-only")?
             }
             Err(e) => return Err(e).context("creating O_TMPFILE in digest store"),
@@ -356,6 +472,10 @@ impl ObjectStore<Sha256HashValue> for ReflinkObjectStore {
                 self.objects_added.fetch_add(1, Ordering::Relaxed);
             }
             Err(Errno::EXIST) => {
+                ensure!(
+                    self.verify_existing_if_present(&obj_path, &id, size)?,
+                    "existing CAS object {obj_path:?} vanished during concurrent link"
+                );
                 self.objects_reused.fetch_add(1, Ordering::Relaxed);
             }
             Err(e) => {
@@ -410,11 +530,13 @@ fn select_copy_object_store(
     objects_fd: &OwnedFd,
     flat_store: &Arc<FlatDigestStore>,
     threads: usize,
+    verify_existing: bool,
 ) -> Result<(Arc<dyn ObjectStore<Sha256HashValue>>, Option<Arc<ReflinkObjectStore>>)> {
     if fstat(src_fd)?.st_dev == fstat(objects_fd)?.st_dev {
         let reflink_store = Arc::new(ReflinkObjectStore::open(
             objects_fd.try_clone().context("cloning objects fd")?,
             threads,
+            verify_existing,
         ));
         Ok((
             Arc::clone(&reflink_store) as Arc<dyn ObjectStore<Sha256HashValue>>,
@@ -432,7 +554,8 @@ fn select_copy_object_store(
 /// from a Nix store closure.
 pub fn build(completion: &[StorePath], opts: &BuildOptions) -> Result<BuildReport> {
     let started = Instant::now();
-    let (cas_fd, cas, mut rt) = prepare_cas_and_runtime(&opts.cas, &opts.image, opts.threads)?;
+    let (cas_fd, cas, mut rt) =
+        prepare_cas_and_runtime(&opts.cas, &opts.image, opts.threads, opts.verify_existing)?;
 
     let store_fd = open(
         &opts.store,
@@ -464,8 +587,13 @@ pub fn build(completion: &[StorePath], opts: &BuildOptions) -> Result<BuildRepor
         let (tree, symlinks) = scan_completion(completion, &opts.store, &store_fd, &obj_store, &mut rt)?;
         (tree, symlinks, InPlaceStats::default(), None, Some(ds))
     } else {
-        let (obj_store, reflink_store) =
-            select_copy_object_store(&store_fd, &objects_fd, &cas, opts.threads)?;
+        let (obj_store, reflink_store) = select_copy_object_store(
+            &store_fd,
+            &objects_fd,
+            &cas,
+            opts.threads,
+            opts.verify_existing,
+        )?;
         let (tree, symlinks) = scan_completion(completion, &opts.store, &store_fd, &obj_store, &mut rt)?;
         (tree, symlinks, InPlaceStats::default(), reflink_store, None)
     };
@@ -492,7 +620,6 @@ pub fn build(completion: &[StorePath], opts: &BuildOptions) -> Result<BuildRepor
         reflinked,
         direct_indexed,
         direct_cache_hits,
-        !use_in_place && !use_direct,
         opts.native_redirects,
         &opts.cas,
         &cas_fd,
@@ -507,7 +634,8 @@ pub fn build(completion: &[StorePath], opts: &BuildOptions) -> Result<BuildRepor
 /// from an arbitrary source directory (not tied to `/nix/store`).
 pub fn build_source_dir(source: &Path, opts: &BuildOptions) -> Result<BuildReport> {
     let started = Instant::now();
-    let (cas_fd, cas, rt) = prepare_cas_and_runtime(&opts.cas, &opts.image, opts.threads)?;
+    let (cas_fd, cas, rt) =
+        prepare_cas_and_runtime(&opts.cas, &opts.image, opts.threads, opts.verify_existing)?;
 
     let source_fd = open(
         source,
@@ -552,8 +680,13 @@ pub fn build_source_dir(source: &Path, opts: &BuildOptions) -> Result<BuildRepor
             .with_context(|| format!("scanning source directory {:?}", source))?;
         (tree, InPlaceStats::default(), None, Some(ds))
     } else {
-        let (obj_store, reflink_store) =
-            select_copy_object_store(&source_fd, &objects_fd, &cas, opts.threads)?;
+        let (obj_store, reflink_store) = select_copy_object_store(
+            &source_fd,
+            &objects_fd,
+            &cas,
+            opts.threads,
+            opts.verify_existing,
+        )?;
         let tree = rt
             .block_on(read_filesystem_with_opts(
                 source_fd,
@@ -591,7 +724,6 @@ pub fn build_source_dir(source: &Path, opts: &BuildOptions) -> Result<BuildRepor
         reflinked,
         direct_indexed,
         direct_cache_hits,
-        !use_in_place && !use_direct,
         opts.native_redirects,
         &opts.cas,
         &cas_fd,
@@ -606,6 +738,7 @@ fn prepare_cas_and_runtime(
     cas_path: &Path,
     image_name: &str,
     threads: usize,
+    verify_existing: bool,
 ) -> Result<(OwnedFd, Arc<FlatDigestStore>, tokio::runtime::Runtime)> {
     validate_ref_name(image_name)?;
 
@@ -640,7 +773,8 @@ fn prepare_cas_and_runtime(
     // digests and enable kernel fs-verity on import/checkout.
     let cas = Arc::new(
         FlatDigestStore::open(&objects_dir, threads.max(1))
-            .with_context(|| format!("opening digest store {:?}", objects_dir))?,
+            .with_context(|| format!("opening digest store {:?}", objects_dir))?
+            .with_verify_existing(verify_existing),
     );
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -663,27 +797,12 @@ fn publish_tree(
     reflinked: usize,
     direct_indexed: usize,
     direct_cache_hits: usize,
-    finalize_external: bool,
     native_redirects: bool,
     cas_path: &Path,
     cas_fd: &OwnedFd,
     cas: &FlatDigestStore,
     image_name: &str,
 ) -> Result<BuildReport> {
-    let external_modes: Vec<(Sha256HashValue, u32)> = if finalize_external {
-        tree.leaves
-            .iter()
-            .filter_map(|leaf| match &leaf.content {
-                LeafContent::Regular(
-                    RegularFile::External(id, _) | RegularFile::ExternalNoVerity(id, _),
-                ) => Some((id.clone(), (leaf.stat.st_mode & 0o7777) & !0o222)),
-                _ => None,
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-
     let validated = ValidatedFileSystem::new(tree).context("validating merged tree")?;
     let redirect = if native_redirects {
         RedirectMode::Native
@@ -694,13 +813,9 @@ fn publish_tree(
     if native_redirects {
         write_image_direct(cas_path, cas_fd, image_name, &image)
             .context("recording native image in composefs repository")?;
-        if !external_modes.is_empty() {
-            finalize_object_permissions(cas_fd, &external_modes, None)?;
-        }
     } else {
-        let image_id = write_image_to_cas(cas_path, cas_fd, cas, image_name, &image)
+        write_image_to_cas(cas_path, cas_fd, cas, image_name, &image)
             .context("recording image in composefs repository")?;
-        finalize_object_permissions(cas_fd, &external_modes, Some(&image_id))?;
     }
 
     Ok(BuildReport {
@@ -725,55 +840,6 @@ fn publish_tree(
         direct_cache_hits,
         elapsed_ms: 0,
     })
-}
-
-fn finalize_object_permissions(
-    cas_fd: &OwnedFd,
-    external_modes: &[(Sha256HashValue, u32)],
-    image_id: Option<&Sha256HashValue>,
-) -> Result<()> {
-    let objects_fd = openat(
-        cas_fd,
-        "objects",
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .context("opening objects/ to finalize object permissions")?;
-
-    for (id, target_mode) in external_modes {
-        set_object_readonly_mode(&objects_fd, id, *target_mode)?;
-    }
-    if let Some(id) = image_id {
-        set_object_readonly_mode(&objects_fd, id, 0o444)?;
-    }
-    Ok(())
-}
-
-fn set_object_readonly_mode(
-    objects_fd: &OwnedFd,
-    id: &Sha256HashValue,
-    target_mode: u32,
-) -> Result<()> {
-    let rel = id.to_object_pathname();
-    let fd = openat(
-        objects_fd,
-        &rel,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .with_context(|| format!("opening CAS object {} for chmod", rel))?;
-    let st = fstat(&fd).with_context(|| format!("stat CAS object {}", rel))?;
-    if st.st_nlink > 1 && (st.st_mode & 0o222) == 0 {
-        return Ok(());
-    }
-    if (st.st_mode & 0o7777) != target_mode {
-        if let Err(e) = fchmod(&fd, Mode::from_raw_mode(target_mode)) {
-            if !matches!(e, Errno::PERM | Errno::ACCESS | Errno::ROFS) {
-                return Err(e).with_context(|| format!("chmod CAS object {}", rel));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn count_tree_stats(
@@ -861,6 +927,8 @@ fn write_image_direct(
     let mut file = std::fs::File::from(tmp_fd);
     file.write_all(image)
         .context("writing native EROFS image to tempfile")?;
+    file.sync_all()
+        .context("syncing native EROFS image tempfile")?;
     fchmod(&file, Mode::from_raw_mode(0o444))
         .context("chmod 0444 on native EROFS image tempfile")?;
     drop(file);
@@ -894,7 +962,7 @@ fn write_image_to_cas(
         &objects_fd,
         ".",
         OFlags::RDWR | OFlags::TMPFILE | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o644),
+        Mode::from_raw_mode(0o600),
     ) {
         Ok(tmp) => {
             let mut file = std::fs::File::from(tmp);
@@ -917,7 +985,7 @@ fn write_image_to_cas(
                 &objects_fd,
                 &tmp_name,
                 OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
-                Mode::from_raw_mode(0o644),
+                Mode::from_raw_mode(0o600),
             )
             .with_context(|| format!("creating temporary image file {:?}", objects_dir.join(&tmp_name)))?;
             let mut file = std::fs::File::from(fd);

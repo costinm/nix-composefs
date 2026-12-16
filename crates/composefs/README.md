@@ -1,53 +1,62 @@
-# composefs (OpenSSL-free fork)
+# composefs (Pure-Rust, OpenSSL-free Fork)
 
-This crate is a fork of the `composefs` crate from
+This crate is a pure-Rust fork of the `composefs` crate from
 [`containers/composefs-rs`](https://github.com/containers/composefs-rs)
-(`crates/composefs`), forked at tag **`v0.9.2`**, commit
+(`crates/composefs`), forked from upstream tag **`v0.9.2`**, commit
 **`f720d6c79ac6b082fb1e182eed3b291f88e2a7f4`**.
+
+> Re-syncing bug fixes or upstream improvements from `composefs-rs` is manual;
+> this fork has intentionally diverged in API, layout, and crate split and does
+> not aim to be a drop-in API replacement.
 
 ## Why this fork exists & direction
 
-- **Zero OpenSSL:** Upstream `composefs` (>= `0.8.0`) replaced `sha2` with `openssl`
-  for SHA-256/384/512 digest computation. This fork switches `src/digest.rs` back to
-  pure-Rust `sha2`, removing `openssl`, `openssl-sys`, `openssl-src`, `perl`, and
-  `make` from both build-time and static-linking dependencies.
-- **API compatibility:** We aim to keep the core Rust API compatible so users of
-  this crate can easily switch between this fork and upstream `composefs`.
-- **Stable format & independent implementations:** The EROFS format is stable,
-  and having multiple implementations of the specification is healthy for the
-  ecosystem.
-- **Focused scope:** Going forward, we may drop OCI-specific code and parts of
-  `splitstream` to keep the crate lean and focused on low-level use of EROFS as a
-  content-addressed filesystem index.
+- **Zero OpenSSL & pure Rust:** Uses pure-Rust hashing via workspace sibling
+  [`fs-verity`](../fs-verity) (`sha2`), eliminating `openssl`, `openssl-sys`,
+  `openssl-src`, `perl`, and `make` from build and static musl linking.
+- **No kernel ioctls or mount syscalls in this crate:** Userspace EROFS parsing,
+  tree building, and scanning live here; kernel `FS_IOC_*` verity operations live
+  in [`fs-verity`](../fs-verity) (`ioctl` feature) and Linux `>= 6.15` new-mount
+  syscalls live in [`mnt-rt`](../mnt-rt).
+- **Kernel EROFS as an index:** Exposes standard kernel EROFS features (`ErofsOptions`
+  for UUID, volume name, build time, superblock CRC32C checksum, compact/extended
+  inodes, arbitrary-size inline/flat regular files, and optional native redirects
+  without requiring a `ComposefsHeader`).
 
-## Changes from upstream `v0.9.2`
+## Divergences from upstream `v0.9.2` (`f720d6c`)
 
-- Replaced `openssl` in `src/digest.rs` with pure-Rust `sha2` (`0.10`).
-- Removed `splitstream` (`zstd` / `zstd-sys`), `Repository` (retaining only
-  `read_repo_algorithm` for optional `meta.json` reading), `progress`, and
-  `filesystem_ops` — making `crates/composefs` 100% pure Rust (zero C
-  dependencies, zero OpenSSL).
-- Dropped `fn-error-context`, `once_cell`, `log`, and `rand` from
-  `crates/composefs` (`std::sync::LazyLock` + explicit `.context(...)` /
-  small test PRNGs).
-- Dropped the unused `varlink` (`zlink-core`) feature and `src/varlink.rs`.
-- Removed heavy external test-only dev-dependencies (`cap-std`, `proptest`,
-  `insta`, `similar-asserts`, `test-with`, `tokio-test`) while keeping core unit
-  tests running with `std` / `tempfile` / `tokio`.
-- Dropped `dumpfile`, `dumpfile_parse`, `erofs_format`, and `serde_repr`.
-- Removed C `mkcomposefs` V0/V1/V2 epoch split, 256-entry whiteout stub table,
-  and V1 whiteout escaping.
-- Exposed Linux kernel EROFS features via `ErofsOptions` (`uuid`, `volume_name`,
-  `build_time`, CRC32C `SB_CHKSUM`, compact/extended inodes, arbitrary-size
-  `FlatPlain`/`FlatInline` files, optional `ComposefsHeader`) and generalized
-  `erofs::reader::Image` to read arbitrary uncompressed kernel EROFS images.
+- **Crate split (`fs-verity`, `mnt-rt`, `cfs-sig`):** Moved `fsverity` hashing and
+  digest types out to [`fs-verity`](../fs-verity) (`pub use fs_verity as fsverity;`
+  here), and omitted kernel ioctl/mount modules (`filesystem_ops`, `fsverity::ioctl`).
+- **Removed OCI / splitstream / CLI-format layers:** Dropped `splitstream` (`zstd`),
+  `Repository` write/gc paths (keeping only `read_repo_algorithm` for optional
+  `meta.json` inspection), `progress`, `dumpfile` / `dumpfile_parse` / `erofs_format`,
+  `varlink` (`zlink-core`), `erofs::debug`, `util`, and the `test` feature / helper module.
+- **Dependency cleanup:** Dropped `openssl`, `fn-error-context`, `once_cell`, `log`,
+  `rand`, `serde_repr`, and external test crates (`cap-std`, `proptest`, `insta`,
+  `similar-asserts`, `test-with`, `tokio-test`).
+- **Removed C `mkcomposefs` legacy compat:** Dropped V0/V1/V2 epoch split, 256-entry
+  whiteout stub generation, V1 whiteout escaping on write, and OCI container xattr
+  transform helpers (`CONTAINER_XATTR_ALLOWLIST`, `transform_for_oci`).
+- **Generalized & hardened EROFS reader (`src/erofs/reader.rs`):**
+  - `Image::open` + `validate_erofs` reads both composefs images and standard
+    uncompressed kernel EROFS images without requiring a `ComposefsHeader`.
+  - Added `collect_external_files` for CAS and `--native` redirect extraction.
+  - Unconditionally rejects unsafe directory entry names (empty, `> 255` bytes,
+    containing `/` or `\0`, duplicate `.`/`..`), hardlinked/cyclic directories
+    (`DirectoryHardlinks`), non-`ChunkBased` inodes whose size exceeds the image,
+    and malformed or mismatched `trusted.overlay.metacopy` / `trusted.overlay.redirect`
+    xattrs across `collect_objects`, `collect_external_files`, and `erofs_to_filesystem`.
+- **Hardened `FlatDigestStore` & scanner (`src/fs.rs`):**
+  - Syncs (`sync_all`) and sets `0444` via `fchmod` on `O_TMPFILE` objects before
+    `linkat`, verifies existing files on `EEXIST` against expected size and fs-verity
+    digest, and uses `read_exact` (instead of a single `read`) for small inline files.
 
 ## TODO
 
 - `mtree` text inspect / export (paths, POSIX metadata, inode/nlink, kernel
   xattrs, fs-verity digest — without file SHA-256) and supplemental metadata
-  overlay (`uid`/`gid`/`mode`/`security.capability`/`security.selinux`/ACLs)
-  for rootless builds.
+  overlay for rootless builds.
 
 ## License
 

@@ -262,6 +262,8 @@ fn materialize_directory_root(
     opts: &CheckoutOptions,
     report: &mut CheckoutReport,
 ) -> Result<()> {
+    // Preserve permissions on pre-existing destination roots such as `/nix/store` (`1775`).
+    let existed = dest.exists();
     std::fs::create_dir_all(dest)
         .with_context(|| format!("creating destination directory {:?}", dest))?;
     let dest_fd = open(
@@ -272,7 +274,33 @@ fn materialize_directory_root(
     .with_context(|| format!("opening destination directory {:?}", dest))?;
     report.directories += 1;
     materialize_dir_contents(dir, leaves, objects_fd, &dest_fd, opts, report)?;
-    apply_dir_mode(&dest_fd, dir.stat.st_mode)?;
+    if !existed {
+        apply_dir_mode(&dest_fd, dir.stat.st_mode)?;
+    }
+    Ok(())
+}
+
+fn validate_checkout_entry_name(name: &OsStr) -> Result<()> {
+    let bytes = name.as_bytes();
+    anyhow::ensure!(
+        !bytes.is_empty(),
+        "refusing checkout of empty directory entry name"
+    );
+    anyhow::ensure!(
+        bytes.len() <= 255,
+        "refusing checkout of overlong directory entry name ({} bytes)",
+        bytes.len()
+    );
+    anyhow::ensure!(
+        bytes != b"." && bytes != b"..",
+        "refusing checkout of special directory entry {:?}",
+        name
+    );
+    anyhow::ensure!(
+        !bytes.contains(&b'/') && !bytes.contains(&0),
+        "refusing checkout of unsafe directory entry name {:?}",
+        name
+    );
     Ok(())
 }
 
@@ -285,6 +313,7 @@ fn materialize_dir_contents(
     report: &mut CheckoutReport,
 ) -> Result<()> {
     for (name, inode) in dir.sorted_entries() {
+        validate_checkout_entry_name(name)?;
         match inode {
             Inode::Directory(sub) => {
                 let initial_mode = Mode::from_raw_mode((sub.stat.st_mode & 0o7777) | 0o700);
@@ -747,24 +776,61 @@ fn topo_sort_records(records: Vec<StoreRecord>) -> Result<Vec<StoreRecord>> {
         .collect())
 }
 
-fn load_nix_db(registration: &str) -> Result<()> {
-    let mut child = Command::new("nix-store")
-        .arg("--load-db")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("spawning `nix-store --load-db`")?;
+fn nix_config_sets_store() -> bool {
+    let Ok(cfg) = std::env::var("NIX_CONFIG") else {
+        return false;
+    };
+    cfg.lines().any(|line| {
+        let stripped = line.split('#').next().unwrap_or("").trim();
+        stripped
+            .split_once('=')
+            .is_some_and(|(key, _)| key.trim() == "store")
+    })
+}
 
-    {
+fn spawn_nix_store_load_db(args: &[&str]) -> Result<std::process::Child> {
+    let setup = |bin: &str| {
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd.spawn()
+    };
+    match setup("nix-store") {
+        Ok(child) => Ok(child),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            setup("/nix/var/nix/profiles/default/bin/nix-store").context(
+                "spawning `nix-store --load-db` (`nix-store` not found in PATH or /nix/var/nix/profiles/default/bin)",
+            )
+        }
+        Err(e) => Err(e).context("spawning `nix-store --load-db`"),
+    }
+}
+
+fn load_nix_db(registration: &str) -> Result<()> {
+    let env_remote = std::env::var("NIX_REMOTE").ok();
+    let custom_store = env_remote
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "daemon" && *s != "auto");
+    let args: Vec<&str> = if nix_config_sets_store() {
+        vec!["--load-db"]
+    } else {
+        // Modern Nix (`nix-store --load-db`) rejects daemon/auto stores when
+        // `/nix/var/nix/daemon-socket/socket` exists even with `NIX_REMOTE=local`.
+        vec!["--store", custom_store.unwrap_or("local"), "--load-db"]
+    };
+
+    let mut child = spawn_nix_store_load_db(&args)?;
+
+    let write_res = {
         let mut stdin = child
             .stdin
             .take()
             .context("opening stdin of `nix-store --load-db`")?;
-        stdin
-            .write_all(registration.as_bytes())
-            .context("writing registration records to `nix-store --load-db`")?;
-    }
+        stdin.write_all(registration.as_bytes())
+    };
 
     let output = child
         .wait_with_output()
@@ -772,11 +838,13 @@ fn load_nix_db(registration: &str) -> Result<()> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!(
-            "`nix-store --load-db` exited with {}: {}",
+            "`nix-store {}` exited with {}: {}",
+            args.join(" "),
             output.status,
             stderr.trim()
         );
     }
+    write_res.context("writing registration records to `nix-store --load-db`")?;
     Ok(())
 }
 

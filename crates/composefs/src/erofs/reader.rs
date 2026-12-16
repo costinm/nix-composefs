@@ -165,7 +165,7 @@ impl InodeHeader for CompactInodeHeader {
 
 /// Extended attribute entry with header and variable-length data
 #[repr(C)]
-#[derive(FromBytes, Immutable, KnownLayout)]
+#[derive(Debug, FromBytes, Immutable, KnownLayout)]
 pub struct XAttr {
     /// Extended attribute header
     pub header: XAttrHeader,
@@ -175,7 +175,7 @@ pub struct XAttr {
 
 /// Inode structure with header and variable-length data
 #[repr(C)]
-#[derive(FromBytes, Immutable, KnownLayout)]
+#[derive(Debug, FromBytes, Immutable, KnownLayout)]
 pub struct Inode<Header: InodeHeader> {
     /// Inode header (compact or extended)
     pub header: Header,
@@ -417,8 +417,6 @@ pub struct Image<'i> {
     pub inodes: &'i [u8],
     /// Extended attributes region
     pub xattrs: &'i [u8],
-    /// When true, enforce composefs-specific invariants.
-    composefs_restricted: bool,
 }
 
 /// Default maximum image size (1 GiB). Composefs images are metadata-only
@@ -483,7 +481,6 @@ impl<'img> Image<'img> {
             sb,
             inodes,
             xattrs,
-            composefs_restricted: false,
         })
     }
 
@@ -500,13 +497,6 @@ impl<'img> Image<'img> {
     /// Returns the 16-byte filesystem UUID from the superblock.
     pub fn uuid(&self) -> [u8; 16] {
         self.sb.uuid
-    }
-
-    /// Returns the superblock volume label with trailing NUL bytes stripped.
-    pub fn volume_name(&self) -> &'img [u8] {
-        let raw = &self.sb.volume_name;
-        let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-        &raw[..len]
     }
 
     /// Verifies the superblock CRC32C checksum when `FEATURE_COMPAT_SB_CHKSUM` is set.
@@ -568,12 +558,10 @@ impl<'img> Image<'img> {
         Ok(self)
     }
 
-    /// Enable composefs-specific validation.
-    ///
     /// Validates the composefs header, legacy composefs invariants (`blkszbits == 12`,
     /// `meta_blkaddr == 0`, `extslots == 0`, no unsupported features), and superblock
     /// checksum when present.
-    pub fn restrict_to_composefs(mut self) -> Result<Self, ErofsReaderError> {
+    pub fn restrict_to_composefs(self) -> Result<Self, ErofsReaderError> {
         // Validate composefs header
         if self.header.magic != COMPOSEFS_MAGIC {
             return Err(ErofsReaderError::InvalidImage(format!(
@@ -668,7 +656,6 @@ impl<'img> Image<'img> {
         }
 
         self.verify_superblock_checksum()?;
-        self.composefs_restricted = true;
         Ok(self)
     }
 
@@ -783,20 +770,17 @@ impl<'img> Image<'img> {
     /// This prevents crafted images from producing astronomically large block
     /// ranges that would cause iteration timeouts.
     pub fn inode_blocks(&self, inode: &InodeType) -> Result<Range<u64>, ErofsReaderError> {
-        // In composefs mode, non-ChunkBased inodes store all their data
-        // within the image (inline or in data blocks), so their size
-        // cannot exceed the image size.  ChunkBased (external) files are
-        // exempt — their size reflects the real file on the underlying fs.
-        if self.composefs_restricted {
-            let layout = inode.data_layout()?;
-            if !matches!(layout, DataLayout::ChunkBased) {
-                let size = inode.size();
-                if size > self.image.len() as u64 {
-                    return Err(ErofsReaderError::InvalidImage(format!(
-                        "inode size {size} exceeds image size {}",
-                        self.image.len(),
-                    )));
-                }
+        // Non-ChunkBased inodes store all data within the image (inline or in data blocks),
+        // so their size cannot exceed the image size. ChunkBased (external) files are exempt
+        // because their size reflects the real file on the underlying fs.
+        let layout = inode.data_layout()?;
+        if !matches!(layout, DataLayout::ChunkBased) {
+            let size = inode.size();
+            if size > self.image.len() as u64 {
+                return Err(ErofsReaderError::InvalidImage(format!(
+                    "inode size {size} exceeds image size {}",
+                    self.image.len(),
+                )));
             }
         }
         let range = inode.raw_blocks(self.blkszbits)?;
@@ -1020,28 +1004,6 @@ impl<'img> Image<'img> {
         data.truncate(file_size);
         Ok(data)
     }
-
-    /// Decodes the full xattr name (prefix + suffix) for a raw EROFS xattr entry.
-    pub fn xattr_name(&self, xattr: &XAttr) -> Result<Vec<u8>, ErofsReaderError> {
-        construct_xattr_name(xattr)
-    }
-
-    /// Returns all raw `(name, value)` extended attributes stored on `inode`.
-    pub fn inode_xattrs(&self, inode: &InodeType) -> Result<Vec<(Vec<u8>, Vec<u8>)>, ErofsReaderError> {
-        let mut out = Vec::new();
-        let Some(section) = inode.xattrs()? else {
-            return Ok(out);
-        };
-        for id in section.shared()? {
-            let xattr = self.shared_xattr(id.get())?;
-            out.push((construct_xattr_name(xattr)?, xattr.value()?.to_vec()));
-        }
-        for xattr in section.local()? {
-            let xattr = xattr?;
-            out.push((construct_xattr_name(xattr)?, xattr.value()?.to_vec()));
-        }
-        Ok(out)
-    }
 }
 
 /// Check if an inode is a V1 escaped whiteout (a regular file carrying the
@@ -1136,12 +1098,12 @@ impl<'img> Iterator for XAttrIter<'img> {
 
 /// Data block containing file content
 #[repr(C)]
-#[derive(FromBytes, Immutable, KnownLayout)]
+#[derive(Debug, FromBytes, Immutable, KnownLayout)]
 pub struct DataBlock(pub [u8]);
 
 /// Directory block containing directory entries
 #[repr(C)]
-#[derive(FromBytes, Immutable, KnownLayout)]
+#[derive(Debug, FromBytes, Immutable, KnownLayout)]
 pub struct DirectoryBlock(pub [u8]);
 
 impl DirectoryBlock {
@@ -1217,6 +1179,33 @@ pub struct DirectoryEntries<'d> {
     position: usize,
 }
 
+const MAX_DIRENT_NAME_LEN: usize = 255;
+
+fn validate_dirent_name(name: &[u8]) -> Result<(), ErofsReaderError> {
+    if name.is_empty() {
+        return Err(ErofsReaderError::InvalidImage(
+            "empty directory entry name".into(),
+        ));
+    }
+    if name.len() > MAX_DIRENT_NAME_LEN {
+        return Err(ErofsReaderError::InvalidImage(format!(
+            "directory entry name length {} exceeds maximum {MAX_DIRENT_NAME_LEN}",
+            name.len()
+        )));
+    }
+    if name.contains(&b'/') {
+        return Err(ErofsReaderError::InvalidImage(
+            "directory entry name contains '/'".into(),
+        ));
+    }
+    if name.contains(&0) {
+        return Err(ErofsReaderError::InvalidImage(
+            "directory entry name contains NUL byte".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl<'d> Iterator for DirectoryEntries<'d> {
     type Item = Result<DirectoryEntry<'d>, ErofsReaderError>;
 
@@ -1224,7 +1213,16 @@ impl<'d> Iterator for DirectoryEntries<'d> {
         if self.position < self.length {
             let result = (|| {
                 let header = self.block.get_entry_header(self.position)?;
+                let header_end = self
+                    .length
+                    .checked_mul(size_of::<DirectoryEntryHeader>())
+                    .ok_or(ErofsReaderError::OutOfBounds)?;
                 let name_start = header.name_offset.get() as usize;
+                if name_start < header_end {
+                    return Err(ErofsReaderError::InvalidImage(
+                        "directory entry name overlaps headers".into(),
+                    ));
+                }
                 self.position += 1;
 
                 let name = if self.position == self.length {
@@ -1233,7 +1231,12 @@ impl<'d> Iterator for DirectoryEntries<'d> {
                         .0
                         .get(name_start..)
                         .ok_or(ErofsReaderError::OutOfBounds)?;
-                    let end = with_padding.partition_point(|c| *c != 0);
+                    // Strip only trailing NUL padding so embedded NUL bytes or
+                    // over-long non-NUL runs are preserved and rejected below.
+                    let end = with_padding
+                        .iter()
+                        .rposition(|&c| c != 0)
+                        .map_or(0, |i| i + 1);
                     with_padding
                         .get(..end)
                         .ok_or(ErofsReaderError::OutOfBounds)?
@@ -1246,6 +1249,7 @@ impl<'d> Iterator for DirectoryEntries<'d> {
                         .ok_or(ErofsReaderError::OutOfBounds)?
                 };
 
+                validate_dirent_name(name)?;
                 Ok(DirectoryEntry { header, name })
             })();
 
@@ -1303,35 +1307,6 @@ pub struct ObjectCollector<ObjectID: FsVerityHashValue> {
 }
 
 impl<ObjectID: FsVerityHashValue> ObjectCollector<ObjectID> {
-    fn visit_xattr(&mut self, attr: &XAttr) -> Result<(), ErofsReaderError> {
-        if attr.header.name_index != 4 {
-            return Ok(());
-        }
-        let suffix = attr.suffix()?;
-        if suffix == b"overlay.metacopy" {
-            if let Ok(value) = OverlayMetacopy::read_from_bytes(attr.value()?)
-                && value.valid()
-            {
-                self.objects.insert(value.digest);
-            }
-        } else if suffix == b"overlay.redirect"
-            && let Some(id) = parse_strict_redirect_object_id(attr.value()?)
-        {
-            self.objects.insert(id);
-        }
-        Ok(())
-    }
-
-    fn visit_xattrs(&mut self, img: &Image, xattrs: &InodeXAttrs) -> ReadResult<()> {
-        for id in xattrs.shared()? {
-            self.visit_xattr(img.shared_xattr(id.get())?)?;
-        }
-        for attr in xattrs.local()? {
-            self.visit_xattr(attr?)?;
-        }
-        Ok(())
-    }
-
     fn visit_directory_block(&mut self, block: &DirectoryBlock) -> ReadResult<()> {
         for entry in block.entries()? {
             let entry = entry?;
@@ -1350,9 +1325,9 @@ impl<ObjectID: FsVerityHashValue> ObjectCollector<ObjectID> {
         assert!(first_time); // should not have been added to the "to visit" list otherwise
 
         let inode = img.inode(nid)?;
-
-        if let Some(xattrs) = inode.xattrs()? {
-            self.visit_xattrs(img, xattrs)?;
+        let overlay = inspect_overlay_xattrs::<ObjectID>(img, &inode)?;
+        if let Some(id) = overlay.metacopy_digest.or(overlay.redirect_object_id) {
+            self.objects.insert(id);
         }
 
         if inode.mode().is_dir() {
@@ -1395,7 +1370,13 @@ pub fn collect_objects<ObjectID: FsVerityHashValue>(image: &[u8]) -> ReadResult<
     Ok(this.objects)
 }
 
-const MAX_EXTERNAL_DIR_DEPTH: usize = 256;
+/// Maximum directory nesting depth enforced across EROFS tree readers
+/// (`collect_external_files` and `erofs_to_filesystem`).
+const MAX_DIRECTORY_DEPTH: usize = 256;
+
+/// Maximum path length in bytes (Linux `PATH_MAX`, including NUL terminator;
+/// valid non-NUL paths must be strictly shorter than `PATH_MAX`).
+const PATH_MAX: usize = 4096;
 
 /// External regular-file entry extracted from a composefs EROFS image.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1418,57 +1399,6 @@ struct CachedExternalInode {
     digest: [u8; 32],
     size: u64,
     mode: u16,
-}
-
-#[derive(Default)]
-struct ExternalInodeDetails {
-    digest: Option<[u8; 32]>,
-    cas_redirect_digest: Option<[u8; 32]>,
-    redirect: Option<Vec<u8>>,
-}
-
-fn inspect_external_xattr(
-    xattr: &XAttr,
-    details: &mut ExternalInodeDetails,
-) -> ReadResult<()> {
-    if xattr.header.name_index != 4 {
-        return Ok(());
-    }
-    let suffix = xattr.suffix()?;
-    let value = xattr.value()?;
-    if suffix == b"overlay.metacopy" {
-        if let Ok(meta) = OverlayMetacopy::<Sha256HashValue>::read_from_bytes(value)
-            && meta.valid()
-        {
-            details.digest = Some(meta.digest.into());
-        }
-    } else if suffix == b"overlay.redirect" {
-        details.redirect = Some(value.to_vec());
-        if let Some(id) = parse_strict_redirect_object_id::<Sha256HashValue>(value) {
-            details.cas_redirect_digest = Some(id.into());
-        }
-    }
-    Ok(())
-}
-
-fn collect_external_xattr_details(
-    img: &Image,
-    inode: &InodeType,
-) -> ReadResult<ExternalInodeDetails> {
-    let mut details = ExternalInodeDetails::default();
-    let Some(xattrs) = inode.xattrs()? else {
-        return Ok(details);
-    };
-    for id in xattrs.shared()? {
-        inspect_external_xattr(img.shared_xattr(id.get())?, &mut details)?;
-    }
-    for xattr in xattrs.local()? {
-        inspect_external_xattr(xattr?, &mut details)?;
-    }
-    if details.digest.is_none() {
-        details.digest = details.cas_redirect_digest;
-    }
-    Ok(details)
 }
 
 fn collect_dir_children(img: &Image, inode: &InodeType) -> ReadResult<Vec<(u64, Vec<u8>)>> {
@@ -1509,6 +1439,7 @@ pub fn collect_external_files(image: &[u8]) -> ReadResult<Vec<ErofsExternalFile>
             "EROFS root inode {root_nid} is not a directory"
         )));
     }
+    let _ = inspect_overlay_xattrs::<Sha256HashValue>(&img, &root_inode)?;
 
     let mut visited_dirs: HashSet<u64> = HashSet::new();
     visited_dirs.insert(root_nid);
@@ -1533,7 +1464,14 @@ pub fn collect_external_files(image: &[u8]) -> ReadResult<Vec<ErofsExternalFile>
         }
 
         for (child_nid, name) in collect_dir_children(&img, &dir_inode)? {
-            let mut child_path = Vec::with_capacity(dir_path.len() + 1 + name.len());
+            let child_len = dir_path.len().saturating_add(1).saturating_add(name.len());
+            if child_len >= PATH_MAX {
+                return Err(ErofsReaderError::InvalidImage(format!(
+                    "EROFS path length {child_len} exceeds maximum {}",
+                    PATH_MAX - 1
+                )));
+            }
+            let mut child_path = Vec::with_capacity(child_len);
             child_path.extend_from_slice(&dir_path);
             child_path.push(b'/');
             child_path.extend_from_slice(&name);
@@ -1553,29 +1491,29 @@ pub fn collect_external_files(image: &[u8]) -> ReadResult<Vec<ErofsExternalFile>
 
             let child_inode = img.inode(child_nid)?;
             if child_inode.mode().is_dir() {
-                if depth >= MAX_EXTERNAL_DIR_DEPTH {
-                    return Err(ErofsReaderError::InvalidImage(format!(
-                        "EROFS directory nesting exceeds maximum {MAX_EXTERNAL_DIR_DEPTH}"
-                    )));
+                if depth + 1 >= MAX_DIRECTORY_DEPTH {
+                    return Err(ErofsReaderError::DepthExceeded);
                 }
                 if !visited_dirs.insert(child_nid) {
-                    return Err(ErofsReaderError::InvalidImage(format!(
-                        "hardlinked or cyclic directory nid {child_nid} in EROFS image"
-                    )));
+                    return Err(ErofsReaderError::DirectoryHardlinks);
                 }
+                let _ = inspect_overlay_xattrs::<Sha256HashValue>(&img, &child_inode)?;
                 queue.push_back((child_nid, child_path, depth + 1));
                 continue;
             }
 
+            let overlay = inspect_overlay_xattrs::<Sha256HashValue>(&img, &child_inode)?;
             let mode_raw = child_inode.mode().0.get();
             let cached = if (mode_raw & S_IFMT) == S_IFREG {
-                let details = collect_external_xattr_details(&img, &child_inode)?;
-                details.digest.map(|digest| CachedExternalInode {
-                    redirect: details.redirect,
-                    digest,
-                    size: child_inode.size(),
-                    mode: mode_raw & 0o7777,
-                })
+                overlay
+                    .metacopy_digest
+                    .or(overlay.redirect_object_id)
+                    .map(|digest| CachedExternalInode {
+                        redirect: overlay.redirect_raw,
+                        digest: digest.into(),
+                        size: child_inode.size(),
+                        mode: mode_raw & 0o7777,
+                    })
             } else {
                 None
             };
@@ -1722,147 +1660,143 @@ fn extract_all_file_data(img: &Image, inode: &InodeType) -> anyhow::Result<Vec<u
     Ok(img.read_file_data(inode)?)
 }
 
-/// Try to extract a metacopy digest from an inode's xattrs.
+/// Validated overlayfs backing xattrs extracted from one EROFS inode.
+struct OverlayInodeXattrs<ObjectID: FsVerityHashValue> {
+    metacopy_digest: Option<ObjectID>,
+    redirect_raw: Option<Vec<u8>>,
+    redirect_object_id: Option<ObjectID>,
+}
+
+fn validate_redirect_path(value: &[u8]) -> ReadResult<()> {
+    let rest = value.strip_prefix(b"/").ok_or_else(|| {
+        ErofsReaderError::InvalidImage("trusted.overlay.redirect missing leading '/'".into())
+    })?;
+    if rest.is_empty() {
+        return Err(ErofsReaderError::InvalidImage(
+            "trusted.overlay.redirect cannot be root '/'".into(),
+        ));
+    }
+    if value.contains(&0) {
+        return Err(ErofsReaderError::InvalidImage(
+            "trusted.overlay.redirect contains NUL byte".into(),
+        ));
+    }
+    for comp in rest.split(|&b| b == b'/') {
+        if comp.is_empty() || comp == b"." || comp == b".." || comp.len() > MAX_DIRENT_NAME_LEN {
+            return Err(ErofsReaderError::InvalidImage(
+                "invalid path component in trusted.overlay.redirect".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Inspect and strictly validate `trusted.overlay.metacopy` and `trusted.overlay.redirect`
+/// extended attributes on `inode`.
 ///
-/// When `strict` is true (composefs-restricted mode), a
-/// `trusted.overlay.metacopy` xattr with an invalid format is an error
-/// rather than being silently ignored.
-fn extract_metacopy_digest<ObjectID: FsVerityHashValue>(
+/// Malformed `trusted.overlay.metacopy` headers/digests, invalid/non-CAS redirects without a
+/// verified metacopy digest, duplicate overlay metadata xattrs, or overlay backing xattrs on
+/// non-regular inodes are always rejected.
+fn inspect_overlay_xattrs<ObjectID: FsVerityHashValue>(
     img: &Image,
     inode: &InodeType,
-) -> anyhow::Result<Option<ObjectID>> {
-    let strict = img.composefs_restricted;
+) -> ReadResult<OverlayInodeXattrs<ObjectID>> {
+    let mut metacopy_seen = false;
+    let mut redirect_seen = false;
+    let mut metacopy_digest: Option<ObjectID> = None;
+    let mut redirect_raw: Option<Vec<u8>> = None;
+    let mut redirect_object_id: Option<ObjectID> = None;
+
     let Some(xattrs_section) = inode.xattrs()? else {
-        return Ok(None);
+        return Ok(OverlayInodeXattrs {
+            metacopy_digest,
+            redirect_raw,
+            redirect_object_id,
+        });
+    };
+
+    let mut visit_one = |xattr: &XAttr| -> ReadResult<()> {
+        if xattr.header.name_index != 4 {
+            return Ok(());
+        }
+        let suffix = xattr.suffix()?;
+        let value = xattr.value()?;
+        if suffix == b"overlay.metacopy" {
+            if metacopy_seen {
+                return Err(ErofsReaderError::InvalidImage(
+                    "duplicate trusted.overlay.metacopy xattr".into(),
+                ));
+            }
+            metacopy_seen = true;
+            if !value.is_empty() {
+                let meta = OverlayMetacopy::<ObjectID>::read_from_bytes(value).map_err(|_| {
+                    ErofsReaderError::InvalidImage(format!(
+                        "malformed trusted.overlay.metacopy xattr: expected {} bytes, got {}",
+                        size_of::<OverlayMetacopy<ObjectID>>(),
+                        value.len(),
+                    ))
+                })?;
+                if !meta.valid() {
+                    return Err(ErofsReaderError::InvalidImage(format!(
+                        "invalid trusted.overlay.metacopy: version={}, len={}, flags={}, digest_algo={} (expected version=0, len={}, flags=0, digest_algo={})",
+                        meta.version(),
+                        meta.len(),
+                        meta.flags(),
+                        meta.digest_algo(),
+                        size_of::<OverlayMetacopy<ObjectID>>(),
+                        ObjectID::ALGORITHM.kernel_id(),
+                    )));
+                }
+                metacopy_digest = Some(meta.digest);
+            }
+        } else if suffix == b"overlay.redirect" {
+            if redirect_seen {
+                return Err(ErofsReaderError::InvalidImage(
+                    "duplicate trusted.overlay.redirect xattr".into(),
+                ));
+            }
+            redirect_seen = true;
+            validate_redirect_path(value)?;
+            redirect_raw = Some(value.to_vec());
+            redirect_object_id = crate::fsverity::parse_strict_object_pathname::<ObjectID>(value);
+        }
+        Ok(())
     };
 
     for id in xattrs_section.shared()? {
-        let xattr = img.shared_xattr(id.get())?;
-        if let Some(digest) = check_metacopy_xattr(xattr, strict)? {
-            return Ok(Some(digest));
-        }
+        visit_one(img.shared_xattr(id.get())?)?;
     }
     for xattr in xattrs_section.local()? {
-        let xattr = xattr?;
-        if let Some(digest) = check_metacopy_xattr(xattr, strict)? {
-            return Ok(Some(digest));
+        visit_one(xattr?)?;
+    }
+
+    if metacopy_seen || redirect_seen {
+        if (inode.mode().0.get() & S_IFMT) != S_IFREG {
+            return Err(ErofsReaderError::InvalidImage(
+                "overlay metacopy/redirect xattr on non-regular inode".into(),
+            ));
+        }
+        if let (Some(m), Some(r)) = (&metacopy_digest, &redirect_object_id)
+            && m != r
+        {
+            return Err(ErofsReaderError::InvalidImage(format!(
+                "trusted.overlay.metacopy digest {} disagrees with CAS redirect {}",
+                m.to_hex(),
+                r.to_hex(),
+            )));
+        }
+        if redirect_raw.is_some() && metacopy_digest.is_none() && redirect_object_id.is_none() {
+            return Err(ErofsReaderError::InvalidImage(
+                "trusted.overlay.redirect without valid CAS object path or trusted.overlay.metacopy digest".into(),
+            ));
         }
     }
-    Ok(None)
-}
 
-/// Try to extract the object ID from a redirect xattr (`trusted.overlay.redirect`).
-///
-/// The redirect value is a path like `/55/90e94b...` from which we parse
-/// the object ID.  Returns `None` if no redirect xattr is present.
-fn extract_redirect_object_id<ObjectID: FsVerityHashValue>(
-    img: &Image,
-    inode: &InodeType,
-) -> anyhow::Result<Option<ObjectID>> {
-    let Some(xattrs_section) = inode.xattrs()? else {
-        return Ok(None);
-    };
-
-    for id in xattrs_section.shared()? {
-        let xattr = img.shared_xattr(id.get())?;
-        if let Some(obj) = check_redirect_xattr(xattr)? {
-            return Ok(Some(obj));
-        }
-    }
-    for xattr in xattrs_section.local()? {
-        let xattr = xattr?;
-        if let Some(obj) = check_redirect_xattr(xattr)? {
-            return Ok(Some(obj));
-        }
-    }
-    Ok(None)
-}
-
-fn parse_strict_redirect_object_id<ObjectID: FsVerityHashValue>(
-    value: &[u8],
-) -> Option<ObjectID> {
-    let min_len = 2 * size_of::<ObjectID>() + 1;
-    let path = value.strip_prefix(b"/").unwrap_or(value);
-    if path.len() < min_len {
-        return None;
-    }
-    if path.len() > min_len && path[path.len() - min_len - 1] != b'/' {
-        return None;
-    }
-    let tail = &path[path.len() - min_len..];
-    if tail[2] != b'/'
-        || !tail[..2]
-            .iter()
-            .chain(&tail[3..])
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-    {
-        return None;
-    }
-    ObjectID::from_object_pathname(tail).ok()
-}
-
-fn check_redirect_xattr<ObjectID: FsVerityHashValue>(
-    xattr: &XAttr,
-) -> anyhow::Result<Option<ObjectID>> {
-    if xattr.header.name_index != 4 {
-        return Ok(None);
-    }
-    if xattr.suffix()? != b"overlay.redirect" {
-        return Ok(None);
-    }
-    Ok(parse_strict_redirect_object_id(xattr.value()?))
-}
-
-/// Check if a single xattr is a valid overlay.metacopy and return the digest.
-///
-/// When `strict` is true, a `trusted.overlay.metacopy` xattr that cannot be
-/// parsed or fails validation is an error.  In non-strict mode, such xattrs
-/// are silently ignored (returning `Ok(None)`).
-fn check_metacopy_xattr<ObjectID: FsVerityHashValue>(
-    xattr: &XAttr,
-    strict: bool,
-) -> anyhow::Result<Option<ObjectID>> {
-    // name_index 4 = "trusted.", suffix = "overlay.metacopy"
-    if xattr.header.name_index != 4 {
-        return Ok(None);
-    }
-    if xattr.suffix()? != b"overlay.metacopy" {
-        return Ok(None);
-    }
-    // At this point we know the xattr is named trusted.overlay.metacopy.
-    let value_bytes = xattr.value()?;
-    if value_bytes.is_empty() {
-        return Ok(None);
-    }
-    let value = match OverlayMetacopy::<ObjectID>::read_from_bytes(value_bytes) {
-        Ok(v) => v,
-        Err(_) if strict => {
-            anyhow::bail!(
-                "malformed trusted.overlay.metacopy xattr: \
-                 expected {} bytes, got {}",
-                size_of::<OverlayMetacopy<ObjectID>>(),
-                value_bytes.len(),
-            );
-        }
-        Err(_) => return Ok(None),
-    };
-    if value.valid() {
-        return Ok(Some(value.digest.clone()));
-    }
-    if strict {
-        anyhow::bail!(
-            "invalid trusted.overlay.metacopy: \
-             version={}, len={}, flags={}, digest_algo={} \
-             (expected version=0, len={}, flags=0, digest_algo={})",
-            value.version(),
-            value.len(),
-            value.flags(),
-            value.digest_algo(),
-            size_of::<OverlayMetacopy<ObjectID>>(),
-            ObjectID::ALGORITHM.kernel_id(),
-        );
-    }
-    Ok(None)
+    Ok(OverlayInodeXattrs {
+        metacopy_digest,
+        redirect_raw,
+        redirect_object_id,
+    })
 }
 
 /// Result of scanning a directory's entries, separating '.' and '..' from
@@ -1889,39 +1823,44 @@ fn dir_entries<'a>(
     };
 
     // Closure that processes a single entry
-    let mut process_entry = |entry: DirectoryEntry<'a>| {
+    let mut process_entry = |entry: DirectoryEntry<'a>| -> Result<(), ErofsReaderError> {
         if entry.name == b"." {
-            result.dot_nid = Some(entry.nid());
+            if result.dot_nid.replace(entry.nid()).is_some() {
+                return Err(ErofsReaderError::DuplicateEntry(Box::from(
+                    OsStr::from_bytes(b"."),
+                )));
+            }
         } else if entry.name == b".." {
-            result.dotdot_nid = Some(entry.nid());
+            if result.dotdot_nid.replace(entry.nid()).is_some() {
+                return Err(ErofsReaderError::DuplicateEntry(Box::from(
+                    OsStr::from_bytes(b".."),
+                )));
+            }
         } else {
             result.children.push((entry.name, entry.nid()));
         }
+        Ok(())
     };
 
     // Block-based entries
     for blkid in img.inode_blocks(dir_inode)? {
         let block = img.directory_block(blkid)?;
         for entry in block.entries()? {
-            process_entry(entry?);
+            process_entry(entry?)?;
         }
     }
 
     // Inline entries
-    if let Some(data) = dir_inode.inline()
-        && let Ok(block) = DirectoryBlock::ref_from_bytes(data)
-    {
+    if let Some(data) = dir_inode.inline() {
+        let block =
+            DirectoryBlock::ref_from_bytes(data).map_err(|_| ErofsReaderError::OutOfBounds)?;
         for entry in block.entries()? {
-            process_entry(entry?);
+            process_entry(entry?)?;
         }
     }
 
     Ok(result)
 }
-
-/// Maximum directory nesting depth. PATH_MAX is 4096 on Linux, and directory names
-/// must be at least 2 bytes (1 char + separator), so the theoretical max is PATH_MAX / 2.
-const MAX_DIRECTORY_DEPTH: usize = 4096 / 2;
 
 /// Per-leaf nlink tracking for post-traversal validation.
 struct NlinkEntry {
@@ -1933,6 +1872,8 @@ struct NlinkEntry {
 
 /// Mutable state threaded through the recursive directory traversal.
 struct TreeBuilder<ObjectID: FsVerityHashValue> {
+    /// Set of visited directory nids to prevent hardlinked or cyclic directories.
+    visited_dirs: HashSet<u64>,
     /// Map from nid to first-seen LeafId for hardlink detection.
     hardlinks: HashMap<u64, LeafId>,
     /// Map from nid to nlink tracking entry for post-traversal validation.
@@ -1944,6 +1885,7 @@ struct TreeBuilder<ObjectID: FsVerityHashValue> {
 impl<ObjectID: FsVerityHashValue> TreeBuilder<ObjectID> {
     fn new() -> Self {
         Self {
+            visited_dirs: HashSet::new(),
             hardlinks: HashMap::new(),
             nlink_tracker: HashMap::new(),
             leaves: Vec::new(),
@@ -1970,6 +1912,7 @@ fn populate_directory<ObjectID: FsVerityHashValue>(
     dir: &mut tree::Directory<ObjectID>,
     builder: &mut TreeBuilder<ObjectID>,
     depth: usize,
+    path_len: usize,
 ) -> anyhow::Result<()> {
     if depth >= MAX_DIRECTORY_DEPTH {
         return Err(ErofsReaderError::DepthExceeded.into());
@@ -2000,6 +1943,14 @@ fn populate_directory<ObjectID: FsVerityHashValue>(
     let is_composefs = img.composefs_header().is_some();
     let mut n_subdirs: u32 = 0;
     for (name_bytes, nid) in dir_result.children {
+        let child_path_len = path_len.saturating_add(1).saturating_add(name_bytes.len());
+        if child_path_len >= PATH_MAX {
+            return Err(ErofsReaderError::InvalidImage(format!(
+                "EROFS path length {child_path_len} exceeds maximum {}",
+                PATH_MAX - 1
+            ))
+            .into());
+        }
         let name = OsStr::from_bytes(name_bytes);
         let child_inode = img.inode(nid)?;
 
@@ -2017,6 +1968,10 @@ fn populate_directory<ObjectID: FsVerityHashValue>(
         }
 
         if child_inode.mode().is_dir() {
+            if !builder.visited_dirs.insert(nid) {
+                return Err(ErofsReaderError::DirectoryHardlinks.into());
+            }
+            let _ = inspect_overlay_xattrs::<ObjectID>(img, &child_inode)?;
             n_subdirs = n_subdirs
                 .checked_add(1)
                 .ok_or_else(|| anyhow::anyhow!("too many subdirectories"))?;
@@ -2030,6 +1985,7 @@ fn populate_directory<ObjectID: FsVerityHashValue>(
                 &mut child_dir,
                 builder,
                 depth + 1,
+                child_path_len,
             )
             .with_context(|| format!("reading directory {:?}", name))?;
             if !dir.insert(name, tree::Inode::Directory(Box::new(child_dir))) {
@@ -2049,20 +2005,18 @@ fn populate_directory<ObjectID: FsVerityHashValue>(
             let file_type = mode & S_IFMT;
 
             let content = if is_escaped_whiteout {
+                let _ = inspect_overlay_xattrs::<ObjectID>(img, &child_inode)?;
                 tree::LeafContent::CharacterDevice(0)
             } else {
+                let overlay = inspect_overlay_xattrs::<ObjectID>(img, &child_inode)?;
                 match file_type {
                     S_IFREG => {
-                        if let Some(digest) =
-                            extract_metacopy_digest::<ObjectID>(img, &child_inode)?
-                        {
+                        if let Some(digest) = overlay.metacopy_digest {
                             tree::LeafContent::Regular(tree::RegularFile::External(
                                 digest,
                                 child_inode.size(),
                             ))
-                        } else if let Some(id) =
-                            extract_redirect_object_id::<ObjectID>(img, &child_inode)?
-                        {
+                        } else if let Some(id) = overlay.redirect_object_id {
                             tree::LeafContent::Regular(tree::RegularFile::ExternalNoVerity(
                                 id,
                                 child_inode.size(),
@@ -2155,11 +2109,19 @@ pub fn erofs_to_filesystem<ObjectID: FsVerityHashValue>(
     let is_composefs = img.composefs_header().is_some();
     let root_nid = img.sb.root_nid.get() as u64;
     let root_inode = img.inode(root_nid)?;
+    if !root_inode.mode().is_dir() {
+        return Err(ErofsReaderError::InvalidImage(format!(
+            "EROFS root inode {root_nid} is not a directory"
+        ))
+        .into());
+    }
+    let _ = inspect_overlay_xattrs::<ObjectID>(&img, &root_inode)?;
 
     let root_stat = stat_from_inode_for_tree(&img, &root_inode, is_composefs)?;
     let mut root = tree::Directory::new(root_stat);
 
     let mut builder = TreeBuilder::new();
+    builder.visited_dirs.insert(root_nid);
 
     // Root's '..' points to itself
     populate_directory(
@@ -2169,6 +2131,7 @@ pub fn erofs_to_filesystem<ObjectID: FsVerityHashValue>(
         &root_inode,
         &mut root,
         &mut builder,
+        0,
         0,
     )
     .context("reading root directory")?;
@@ -2202,18 +2165,16 @@ pub fn erofs_to_filesystem<ObjectID: FsVerityHashValue>(
 mod tests {
     use super::*;
     use crate::{
-        erofs::{
-            debug::debug_img,
-            writer::{
-                ErofsOptions, RedirectMode, ValidatedFileSystem, WriterFaults, mkfs_erofs,
-                mkfs_erofs_with_faults, mkfs_erofs_with_options, mkfs_erofs_with_redirect,
-            },
+        erofs::writer::{
+            ErofsOptions, RedirectMode, ValidatedFileSystem, WriterFaults, mkfs_erofs,
+            mkfs_erofs_with_faults, mkfs_erofs_with_options, mkfs_erofs_with_redirect,
         },
         fsverity::Sha256HashValue,
         generic_tree::{Leaf, LeafId, Stat},
         tree::{Directory, FileSystem, Inode, LeafContent, RegularFile},
     };
     use std::{collections::HashMap, path::Path};
+    use zerocopy::IntoBytes;
 
     fn have_fsck_erofs() -> bool {
         static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3287,24 +3248,13 @@ mod tests {
         let img = Image::open(&image).unwrap().validate_erofs().unwrap();
         assert!(img.composefs_header().is_none());
         assert_eq!(img.uuid(), uuid);
-        assert_eq!(img.volume_name(), b"test-vol");
+        assert_eq!(&img.superblock().volume_name[..8], b"test-vol");
 
         for (path, exp) in &expected {
             let nid = img.lookup_path(Path::new(path)).unwrap().unwrap();
             let inode = img.inode(nid).unwrap();
             assert_eq!(img.read_file_data(&inode).unwrap(), *exp, "read {path}");
-            let xattrs = img.inode_xattrs(&inode).unwrap();
-            assert!(
-                xattrs.iter().any(|(k, v)| k == b"lustre.foo" && v == b"bar"),
-                "expected lustre.foo on {path}, got {xattrs:?}"
-            );
         }
-
-        let mut debug_out = Vec::new();
-        debug_img(&mut debug_out, &image).unwrap();
-        let debug_str = String::from_utf8(debug_out).unwrap();
-        assert!(!debug_str.contains("ComposefsHeader"));
-        assert!(debug_str.contains("Superblock"));
 
         let rt = erofs_to_filesystem::<Sha256HashValue>(&image).unwrap();
         assert_fs_eq(&vfs.0, &rt);
@@ -3375,7 +3325,7 @@ mod tests {
         let bytes = std::fs::read(&img_path).unwrap();
         let img = Image::open(&bytes).unwrap().validate_erofs().unwrap();
         assert!(img.composefs_header().is_none());
-        assert_eq!(img.volume_name(), b"mkfs-test");
+        assert_eq!(&img.superblock().volume_name[..9], b"mkfs-test");
         assert_eq!(
             img.uuid(),
             [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
@@ -3399,10 +3349,6 @@ mod tests {
 
         let fs_rt = erofs_to_filesystem::<Sha256HashValue>(&bytes).unwrap();
         assert!(fs_rt.root.leaf_id(OsStr::new("small.txt")).is_ok());
-
-        let mut debug_out = Vec::new();
-        debug_img(&mut debug_out, &bytes).unwrap();
-        assert!(String::from_utf8(debug_out).unwrap().contains("Superblock"));
     }
 
     #[test]
@@ -3481,6 +3427,448 @@ mod tests {
         assert_eq!(
             native_entries[1].redirect.as_deref(),
             Some(b"/bin/app".as_slice())
+        );
+    }
+
+    #[test]
+    fn test_rejects_unsafe_dirent_names() {
+        let assert_all_readers_reject = |case: &str, bad: &[u8]| {
+            assert!(
+                erofs_to_filesystem::<Sha256HashValue>(bad).is_err(),
+                "{case}: erofs_to_filesystem unexpectedly accepted unsafe dirent"
+            );
+            assert!(
+                collect_objects::<Sha256HashValue>(bad).is_err(),
+                "{case}: collect_objects unexpectedly accepted unsafe dirent"
+            );
+            assert!(
+                collect_external_files(bad).is_err(),
+                "{case}: collect_external_files unexpectedly accepted unsafe dirent"
+            );
+        };
+
+        // 1. Valid 255-byte name still succeeds across all readers.
+        let max_valid_name = "k".repeat(255);
+        let mut t_max = TestTree::new();
+        t_max.inline_file(&max_valid_name, b"ok");
+        let valid_img = mkfs_erofs(&t_max.validate());
+        erofs_to_filesystem::<Sha256HashValue>(&valid_img).unwrap();
+        collect_objects::<Sha256HashValue>(&valid_img).unwrap();
+        collect_external_files(&valid_img).unwrap();
+
+        // 2. Slash and non-last embedded NUL, plus empty non-last and empty last names
+        // in an inline root directory.
+        let mut t_small = TestTree::new();
+        t_small.inline_file("aaa_safe", b"1");
+        t_small.inline_file("bbb_safe", b"2");
+        t_small.inline_file("zzz_tail", b"3");
+        let small_img = mkfs_erofs_with_options(
+            &t_small.validate(),
+            &ErofsOptions::default().with_sb_checksum(false),
+        );
+
+        for (case, needle, replacement) in [
+            ("slash in dirent", b"aaa_safe".as_slice(), b"aaa/safe".as_slice()),
+            (
+                "embedded NUL in non-last dirent",
+                b"aaa_safe".as_slice(),
+                b"aaa\0safe".as_slice(),
+            ),
+            (
+                "empty last dirent",
+                b"zzz_tail".as_slice(),
+                b"\0\0\0\0\0\0\0\0".as_slice(),
+            ),
+        ] {
+            let mut bad = small_img.clone();
+            let pos = bad
+                .windows(needle.len())
+                .position(|w| w == needle)
+                .unwrap();
+            bad[pos..pos + replacement.len()].copy_from_slice(replacement);
+            assert_all_readers_reject(case, &bad);
+        }
+
+        // Empty non-last entry by making `bbb_safe` header name_offset == `aaa_safe` name_offset.
+        {
+            let img = Image::open(&small_img).unwrap();
+            let root_nid = img.sb.root_nid.get() as u64;
+            let root_inode = img.inode(root_nid).unwrap();
+            let root_inline = root_inode.inline().unwrap();
+            let inline_off = root_inline.as_ptr() as usize - small_img.as_ptr() as usize;
+            let hdrs = DirectoryBlock::ref_from_bytes(root_inline)
+                .unwrap()
+                .get_entry_headers()
+                .unwrap();
+            let aaa_off = hdrs[2].name_offset.get();
+            drop(img);
+
+            let mut bad = small_img.clone();
+            let bbb_hdr_off = inline_off + 3 * size_of::<DirectoryEntryHeader>();
+            let bbb_hdr = DirectoryEntryHeader::mut_from_bytes(
+                &mut bad[bbb_hdr_off..bbb_hdr_off + size_of::<DirectoryEntryHeader>()],
+            )
+            .unwrap();
+            bbb_hdr.name_offset = zerocopy::little_endian::U16::new(aaa_off);
+            assert_all_readers_reject("empty non-last dirent", &bad);
+        }
+
+        // 3. Full 4 KiB directory block: test embedded NUL in last entry and >255-byte name.
+        let mut t_block = TestTree::new();
+        for i in 0..160usize {
+            t_block.inline_file(&format!("f{i:03}"), b"v");
+        }
+        t_block.inline_file("zzz", b"last");
+        let block_img = mkfs_erofs_with_options(
+            &t_block.validate(),
+            &ErofsOptions::default().with_sb_checksum(false),
+        );
+
+        let img = Image::open(&block_img).unwrap();
+        let root_inode = img.inode(img.sb.root_nid.get() as u64).unwrap();
+        let blocks: Vec<u64> = img.inode_blocks(&root_inode).unwrap().collect();
+        assert_eq!(blocks.len(), 1);
+        let dir_block_bytes = img.block(blocks[0]).unwrap();
+        let block_off = dir_block_bytes.as_ptr() as usize - block_img.as_ptr() as usize;
+        let dir_block = DirectoryBlock::ref_from_bytes(dir_block_bytes).unwrap();
+        let n_entries = dir_block.n_entries().unwrap();
+        let last_name_off = dir_block
+            .get_entry_header(n_entries - 1)
+            .unwrap()
+            .name_offset
+            .get() as usize;
+        assert!(4096 - last_name_off >= 260);
+        drop(img);
+
+        // Embedded NUL in last entry: `z\0zzz` followed by NUL padding.
+        {
+            let mut bad = block_img.clone();
+            let start = block_off + last_name_off;
+            bad[start..start + 5].copy_from_slice(b"z\0zzz");
+            assert_all_readers_reject("embedded NUL in last dirent", &bad);
+        }
+
+        // 256-byte name in last entry (> 255).
+        {
+            let mut bad = block_img.clone();
+            let start = block_off + last_name_off;
+            bad[start..start + 256].fill(b'x');
+            assert_all_readers_reject("256-byte dirent name", &bad);
+        }
+    }
+
+    #[test]
+    fn test_erofs_to_filesystem_rejects_directory_hardlinks() {
+        // Build a depth-20 chain where every level has two subdirectories (`a` continuing
+        // down, `b` sibling). Patching every `b` entry to point to `a` turns the tree into
+        // a 2^20-path DAG with matching `.` and `..` entries.
+        let mut t = TestTree::new();
+        let mut prefix = String::new();
+        for depth in 0..20 {
+            let a_path = if prefix.is_empty() {
+                format!("a{depth:02}")
+            } else {
+                format!("{prefix}/a{depth:02}")
+            };
+            let b_path = if prefix.is_empty() {
+                format!("b{depth:02}")
+            } else {
+                format!("{prefix}/b{depth:02}")
+            };
+            t.mkdir(&a_path);
+            t.mkdir(&b_path);
+            prefix = a_path;
+        }
+        t.inline_file(&format!("{prefix}/leaf"), b"hi");
+
+        let base_image = mkfs_erofs_with_options(
+            &t.validate(),
+            &ErofsOptions::default().with_sb_checksum(false),
+        );
+
+        let mut patch_pairs = Vec::new();
+        {
+            let img = Image::open(&base_image).unwrap();
+            let mut cur_nid = img.sb.root_nid.get() as u64;
+            for depth in 0..20 {
+                let a_name = format!("a{depth:02}");
+                let b_name = format!("b{depth:02}");
+                let a_nid = img.find_child_nid(cur_nid, a_name.as_bytes()).unwrap().unwrap();
+                let cur_inode = img.inode(cur_nid).unwrap();
+                let inline = cur_inode.inline().unwrap();
+                let inline_off = inline.as_ptr() as usize - base_image.as_ptr() as usize;
+                let block = DirectoryBlock::ref_from_bytes(inline).unwrap();
+                for (idx, entry) in block.entries().unwrap().enumerate() {
+                    let entry = entry.unwrap();
+                    if entry.name == b_name.as_bytes() {
+                        patch_pairs.push((
+                            inline_off + idx * size_of::<DirectoryEntryHeader>(),
+                            a_nid,
+                        ));
+                    }
+                }
+                cur_nid = a_nid;
+            }
+        }
+        assert_eq!(patch_pairs.len(), 20);
+
+        let mut bad = base_image;
+        for (hdr_off, target_nid) in patch_pairs {
+            let hdr = DirectoryEntryHeader::mut_from_bytes(
+                &mut bad[hdr_off..hdr_off + size_of::<DirectoryEntryHeader>()],
+            )
+            .unwrap();
+            hdr.inode_offset = zerocopy::little_endian::U64::new(target_nid);
+        }
+
+        let err = erofs_to_filesystem::<Sha256HashValue>(&bad).unwrap_err();
+        assert!(
+            err.chain().any(|cause| {
+                matches!(
+                    cause.downcast_ref::<ErofsReaderError>(),
+                    Some(ErofsReaderError::DirectoryHardlinks)
+                )
+            }),
+            "expected DirectoryHardlinks error, got: {err:#}"
+        );
+        assert!(matches!(
+            collect_external_files(&bad),
+            Err(ErofsReaderError::DirectoryHardlinks)
+        ));
+    }
+
+    #[test]
+    fn test_inode_size_exceeding_image_rejected_without_composefs_header() {
+        let mut t = TestTree::new();
+        t.inline_file("tiny", b"abc");
+        let base_image = mkfs_erofs_with_options(
+            &t.validate(),
+            &ErofsOptions::default().with_sb_checksum(false),
+        );
+        let img = Image::open(&base_image).unwrap().validate_erofs().unwrap();
+        assert!(img.composefs_header().is_none());
+        let nid = img.lookup_path(Path::new("/tiny")).unwrap().unwrap();
+        let is_extended = matches!(img.inode(nid).unwrap(), InodeType::Extended(_));
+        let inodes_start = img.image.len() - img.inodes.len();
+        let inode_slot_start = inodes_start + nid as usize * 32;
+        let oversize = (base_image.len() as u64) + 1;
+        drop(img);
+
+        let mut bad = base_image.clone();
+        let slot = &mut bad[inode_slot_start..];
+        if is_extended {
+            let hdr = ExtendedInodeHeader::mut_from_bytes(
+                &mut slot[..size_of::<ExtendedInodeHeader>()],
+            )
+            .unwrap();
+            hdr.size = zerocopy::little_endian::U64::new(oversize);
+        } else {
+            let hdr =
+                CompactInodeHeader::mut_from_bytes(&mut slot[..size_of::<CompactInodeHeader>()])
+                    .unwrap();
+            hdr.size = zerocopy::little_endian::U32::new(oversize as u32);
+        }
+
+        let img = Image::open(&bad).unwrap().validate_erofs().unwrap();
+        let inode = img.inode(nid).unwrap();
+        assert!(
+            img.inode_blocks(&inode)
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds image")
+        );
+        assert!(erofs_to_filesystem::<Sha256HashValue>(&bad).is_err());
+    }
+
+    #[test]
+    fn test_malformed_overlay_xattrs_always_rejected() {
+        let assert_all_readers_reject = |case: &str, bad: &[u8]| {
+            assert!(
+                collect_objects::<Sha256HashValue>(bad).is_err(),
+                "{case}: collect_objects must reject"
+            );
+            assert!(
+                collect_external_files(bad).is_err(),
+                "{case}: collect_external_files must reject"
+            );
+            assert!(
+                erofs_to_filesystem::<Sha256HashValue>(bad).is_err(),
+                "{case}: erofs_to_filesystem must reject"
+            );
+        };
+
+        let digest_a = Sha256HashValue::from([0x11u8; 32]);
+        let digest_b = Sha256HashValue::from([0x22u8; 32]);
+
+        // (a) Truncated / wrong-length trusted.overlay.metacopy on non-composefs EROFS image.
+        {
+            let mut t = TestTree::new();
+            let mut st = stat_mode(0o644);
+            st.xattrs.insert(
+                Box::from(OsStr::new("trusted.overlay.metacopy")),
+                Box::from(b"short".as_slice()),
+            );
+            t.inline_file_stat("bad_meta", st, b"hi");
+            let img = mkfs_erofs_with_options(
+                &t.validate(),
+                &ErofsOptions::default().with_sb_checksum(false),
+            );
+            assert_all_readers_reject("truncated overlay.metacopy", &img);
+        }
+
+        // (b) Invalid version / algo / flags in 36-byte trusted.overlay.metacopy.
+        {
+            let mut t = TestTree::new();
+            t.external_file("ext", digest_a.clone(), 4096);
+            let base = mkfs_erofs_with_options(
+                &t.validate(),
+                &ErofsOptions::default().with_sb_checksum(false),
+            );
+            let meta_bytes = OverlayMetacopy::new(&digest_a).as_bytes().to_vec();
+            let pos = base
+                .windows(meta_bytes.len())
+                .position(|w| w == meta_bytes.as_slice())
+                .unwrap();
+            let mut bad = base.clone();
+            bad[pos] = 9; // invalid version != 0
+            assert_all_readers_reject("bad metacopy version", &bad);
+        }
+
+        // (c) Non-CAS redirect without metacopy digest (e.g. "/etc/shadow").
+        {
+            let mut t = TestTree::new();
+            let mut st = stat_mode(0o644);
+            st.xattrs.insert(
+                Box::from(OsStr::new("trusted.overlay.redirect")),
+                Box::from(b"/etc/shadow".as_slice()),
+            );
+            t.inline_file_stat("evil_redir", st, b"x");
+            let img = mkfs_erofs_with_options(
+                &t.validate(),
+                &ErofsOptions::default().with_sb_checksum(false),
+            );
+            assert_all_readers_reject("non-CAS redirect without metacopy", &img);
+        }
+
+        // (d) Mismatched metacopy digest vs CAS redirect object pathname.
+        {
+            let mut t = TestTree::new();
+            let mut st = stat_mode(0o644);
+            st.xattrs.insert(
+                Box::from(OsStr::new("trusted.overlay.metacopy")),
+                Box::from(OverlayMetacopy::new(&digest_a).as_bytes()),
+            );
+            let bad_cas = format!("/{}", digest_b.to_object_pathname());
+            st.xattrs.insert(
+                Box::from(OsStr::new("trusted.overlay.redirect")),
+                Box::from(bad_cas.as_bytes()),
+            );
+            t.inline_file_stat("mismatch", st, b"x");
+            let img = mkfs_erofs_with_options(
+                &t.validate(),
+                &ErofsOptions::default().with_sb_checksum(false),
+            );
+            assert_all_readers_reject("metacopy/redirect digest mismatch", &img);
+        }
+
+        // (e) Redirect containing traversal segment `..`.
+        {
+            let mut t = TestTree::new();
+            let mut st = stat_mode(0o644);
+            st.xattrs.insert(
+                Box::from(OsStr::new("trusted.overlay.metacopy")),
+                Box::from(OverlayMetacopy::new(&digest_a).as_bytes()),
+            );
+            st.xattrs.insert(
+                Box::from(OsStr::new("trusted.overlay.redirect")),
+                Box::from(b"/bin/../etc/passwd".as_slice()),
+            );
+            t.inline_file_stat("dotdot_redir", st, b"x");
+            let img = mkfs_erofs_with_options(
+                &t.validate(),
+                &ErofsOptions::default().with_sb_checksum(false),
+            );
+            assert_all_readers_reject("redirect with .. component", &img);
+        }
+
+        // (f) Overlay redirect attached to a directory inode.
+        {
+            let mut t = TestTree::new();
+            let mut dstat = stat_mode(0o755);
+            let cas_redir = format!("/{}", digest_a.to_object_pathname());
+            dstat.xattrs.insert(
+                Box::from(OsStr::new("trusted.overlay.redirect")),
+                Box::from(cas_redir.as_bytes()),
+            );
+            t.mkdir_stat("evil_dir", dstat);
+            let img = mkfs_erofs_with_options(
+                &t.validate(),
+                &ErofsOptions::default().with_sb_checksum(false),
+            );
+            assert_all_readers_reject("overlay xattr on directory", &img);
+        }
+    }
+
+    #[test]
+    fn test_path_length_capped_at_path_max() {
+        let prefix = (0..16)
+            .map(|i| format!("d{i:02}_{}", "x".repeat(246)))
+            .collect::<Vec<_>>()
+            .join("/");
+        // 16 dirs * (1 + 250) = 4016 bytes.
+        assert_eq!(prefix.len() + 1, 4016);
+
+        // Leaf of 78 bytes -> 4016 + 1 + 78 = 4095 == PATH_MAX - 1 -> allowed.
+        let ok_leaf = "a".repeat(78);
+        let mut t_ok = TestTree::new();
+        t_ok.external_file(&format!("{prefix}/{ok_leaf}"), Sha256HashValue::EMPTY, 128);
+        let ok_img = mkfs_erofs(&t_ok.validate());
+        let ok_entries = collect_external_files(&ok_img).unwrap();
+        assert_eq!(ok_entries.len(), 1);
+        assert_eq!(ok_entries[0].path.len(), PATH_MAX - 1);
+        erofs_to_filesystem::<Sha256HashValue>(&ok_img).unwrap();
+
+        // Leaf of 79 bytes -> 4016 + 1 + 79 = 4096 == PATH_MAX -> rejected.
+        let bad_leaf = "b".repeat(79);
+        let mut t_bad = TestTree::new();
+        t_bad.external_file(&format!("{prefix}/{bad_leaf}"), Sha256HashValue::EMPTY, 128);
+        let bad_img = mkfs_erofs(&t_bad.validate());
+        assert!(matches!(
+            collect_external_files(&bad_img),
+            Err(ErofsReaderError::InvalidImage(_))
+        ));
+        let fs_err = erofs_to_filesystem::<Sha256HashValue>(&bad_img).unwrap_err();
+        assert!(
+            format!("{fs_err:#}").contains("path length"),
+            "expected path length error, got: {fs_err:#}"
+        );
+    }
+
+    #[test]
+    fn test_directory_depth_capped_at_256() {
+        // 255 nested single-char dirs + leaf -> max directory depth 255 < 256 -> allowed.
+        let ok_prefix = vec!["a"; 255].join("/");
+        let mut t_ok = TestTree::new();
+        t_ok.external_file(&format!("{ok_prefix}/leaf"), Sha256HashValue::EMPTY, 128);
+        let ok_img = mkfs_erofs(&t_ok.validate());
+        assert_eq!(collect_external_files(&ok_img).unwrap().len(), 1);
+        erofs_to_filesystem::<Sha256HashValue>(&ok_img).unwrap();
+
+        // 256 nested single-char dirs -> directory at depth 256 >= 256 -> rejected.
+        let bad_prefix = vec!["a"; 256].join("/");
+        let mut t_bad = TestTree::new();
+        t_bad.mkdir(&bad_prefix);
+        let bad_img = mkfs_erofs(&t_bad.validate());
+        assert!(matches!(
+            collect_external_files(&bad_img),
+            Err(ErofsReaderError::DepthExceeded)
+        ));
+        let fs_err = erofs_to_filesystem::<Sha256HashValue>(&bad_img).unwrap_err();
+        assert!(
+            fs_err
+                .chain()
+                .any(|c| matches!(c.downcast_ref::<ErofsReaderError>(), Some(ErofsReaderError::DepthExceeded))),
+            "expected DepthExceeded, got: {fs_err:#}"
         );
     }
 }

@@ -23,8 +23,9 @@ mod merkle;
 pub mod store;
 
 pub use hashvalue::{
-    digest_to_object_pathname, parse_object_pathname, Algorithm, AlgorithmParseError,
-    FsVerityHashValue, Sha256HashValue, Sha512HashValue, DEFAULT_LG_BLOCKSIZE,
+    digest_to_object_pathname, is_valid_sha256_hex, parse_object_pathname, parse_sha256_digest,
+    parse_strict_object_pathname, Algorithm, AlgorithmParseError, FsVerityHashValue,
+    Sha256HashValue, Sha512HashValue, DEFAULT_LG_BLOCKSIZE,
 };
 #[cfg(feature = "merkle")]
 pub use hashvalue::FsVerityDigest;

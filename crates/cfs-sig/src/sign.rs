@@ -302,6 +302,9 @@ pub fn write_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
         .with_context(|| format!("setting permissions {:#o} on {:?}", mode, path))?;
     tmp.persist(path)
         .with_context(|| format!("persisting {:?}", path))?;
+    fs::File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .with_context(|| format!("syncing directory {:?}", parent))?;
     Ok(())
 }
 

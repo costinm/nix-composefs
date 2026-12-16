@@ -31,11 +31,8 @@ pub mod fs;
 #[cfg(feature = "repository")]
 pub mod repository;
 pub mod tree;
-pub mod util;
 
 pub mod generic_tree;
-#[cfg(any(test, feature = "test"))]
-pub mod test;
 
 /// Default composefs inline threshold: regular files up to this many bytes are
 /// stored inline in the EROFS image by default when scanning with

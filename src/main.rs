@@ -71,6 +71,10 @@ struct Cli {
     #[arg(long)]
     native: bool,
 
+    /// Re-hash existing CAS objects in userspace when kernel fs-verity is not enabled.
+    #[arg(long)]
+    verify_existing: bool,
+
     /// Skip automatic builder Ed25519 signing after building.
     #[arg(long)]
     no_sign: bool,
@@ -168,6 +172,10 @@ struct BuildArgs {
     #[arg(long)]
     native: bool,
 
+    /// Re-hash existing CAS objects in userspace when kernel fs-verity is not enabled.
+    #[arg(long)]
+    verify_existing: bool,
+
     /// Skip automatic builder Ed25519 signing after building.
     #[arg(long)]
     no_sign: bool,
@@ -251,6 +259,10 @@ struct ImportArgs {
     #[arg(long)]
     native: bool,
 
+    /// Re-hash existing CAS objects in userspace when kernel fs-verity is not enabled.
+    #[arg(long)]
+    verify_existing: bool,
+
     /// Skip automatic builder Ed25519 signing after importing.
     #[arg(long)]
     no_sign: bool,
@@ -316,6 +328,7 @@ fn run() -> Result<()> {
         || cli.copy
         || cli.no_copy
         || cli.native
+        || cli.verify_existing
         || cli.no_sign
         || cli.sign_key.is_some();
     let cas = resolve_cas_dir(cli.cas);
@@ -338,6 +351,7 @@ fn run() -> Result<()> {
                     args.threads,
                     mode,
                     args.native,
+                    args.verify_existing,
                     args.no_sign,
                     args.sign_key,
                 )
@@ -360,6 +374,7 @@ fn run() -> Result<()> {
                     args.threads,
                     mode,
                     args.native,
+                    args.verify_existing,
                     args.no_sign,
                     args.sign_key,
                 )
@@ -401,6 +416,7 @@ fn run() -> Result<()> {
                     cli.threads,
                     mode,
                     cli.native,
+                    cli.verify_existing,
                     cli.no_sign,
                     cli.sign_key,
                 );
@@ -503,6 +519,7 @@ fn run_build_target(
     threads: Option<usize>,
     mode: BuildMode,
     native: bool,
+    verify_existing: bool,
     no_sign: bool,
     sign_key: Option<PathBuf>,
 ) -> Result<()> {
@@ -544,6 +561,7 @@ fn run_build_target(
             threads,
             mode,
             native,
+            verify_existing,
             BuildInput::Completion(completion),
             no_sign,
             sign_key,
@@ -558,6 +576,7 @@ fn run_build_target(
             threads,
             mode,
             native,
+            verify_existing,
             BuildInput::Source(resolved),
             no_sign,
             sign_key,
@@ -591,6 +610,7 @@ fn run_import(cas: PathBuf, args: ImportArgs) -> Result<()> {
         args.threads,
         mode,
         args.native,
+        args.verify_existing,
         args.no_sign,
         args.sign_key,
     )
@@ -606,6 +626,7 @@ fn run_build(
     threads: Option<usize>,
     mode: BuildMode,
     native: bool,
+    verify_existing: bool,
     no_sign: bool,
     sign_key: Option<PathBuf>,
 ) -> Result<()> {
@@ -620,7 +641,16 @@ fn run_build(
         BuildInput::Completion(completion)
     };
     execute_build(
-        image, store, cas, threads, mode, native, input, no_sign, sign_key,
+        image,
+        store,
+        cas,
+        threads,
+        mode,
+        native,
+        verify_existing,
+        input,
+        no_sign,
+        sign_key,
     )
 }
 
@@ -632,6 +662,7 @@ fn execute_build(
     threads: Option<usize>,
     mode: BuildMode,
     native_redirects: bool,
+    verify_existing: bool,
     input: BuildInput,
     no_sign: bool,
     sign_key: Option<PathBuf>,
@@ -651,6 +682,7 @@ fn execute_build(
         threads,
         mode,
         native_redirects,
+        verify_existing,
     };
 
     let report = match input {

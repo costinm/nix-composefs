@@ -16,10 +16,25 @@ COPY src ./src
 COPY crates ./crates
 COPY lib ./lib
 
-RUN RUSTFLAGS="-C target-feature=+crt-static" \
+RUN set -eu; \
+    RUSTFLAGS="-C target-feature=+crt-static" \
     CC_x86_64_unknown_linux_musl=musl-gcc \
-    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
+    CARGO_PROFILE_RELEASE_DEBUG=0 \
+    CARGO_PROFILE_RELEASE_STRIP=symbols \
     cargo build --locked --release --target x86_64-unknown-linux-musl --workspace --bins && \
+    for bin in /src/target/x86_64-unknown-linux-musl/release/nix-cfs /src/target/x86_64-unknown-linux-musl/release/cfs-sync /src/target/x86_64-unknown-linux-musl/release/cfs-oci; do \
+        [ -x "$bin" ] || { echo "ERROR: missing executable $bin" >&2; exit 1; }; \
+        readelf -h "$bin" >/dev/null; \
+        if readelf -lW "$bin" | grep -F INTERP >/dev/null; then \
+            echo "ERROR: $bin has PT_INTERP (dynamic loader)" >&2; exit 1; \
+        fi; \
+        if readelf -dW "$bin" | grep -F '(NEEDED)' >/dev/null; then \
+            echo "ERROR: $bin has DT_NEEDED dependencies" >&2; exit 1; \
+        fi; \
+        if readelf -SW "$bin" | grep -E '[[:space:]]\.(symtab|debug_)' >/dev/null; then \
+            echo "ERROR: $bin is not stripped" >&2; exit 1; \
+        fi; \
+    done && \
     mkdir -p /staging/lib/systemd/system && \
     cp /src/lib/systemd/system/cfs-mount@.service /staging/lib/systemd/system/cfs-mount@.service && \
     sed -i 's|/usr/bin/cfs-sync|/bin/cfs-sync|g' /staging/lib/systemd/system/cfs-mount@.service

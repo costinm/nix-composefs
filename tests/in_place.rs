@@ -122,6 +122,7 @@ fn build_in_place_nix_closure_dedup_verity_and_gc() {
             threads: 1,
             mode: BuildMode::InPlace,
             native_redirects: false,
+            verify_existing: false,
         },
     )
     .unwrap();
@@ -241,6 +242,7 @@ fn build_in_place_nix_closure_dedup_verity_and_gc() {
             threads: 4,
             mode: BuildMode::InPlace,
             native_redirects: false,
+            verify_existing: false,
         },
     )
     .unwrap();
@@ -331,6 +333,7 @@ fn build_in_place_parallel_dedup_no_races() {
             threads: 4,
             mode: BuildMode::InPlace,
             native_redirects: false,
+            verify_existing: false,
         },
     )
     .unwrap();
@@ -382,6 +385,7 @@ fn import_in_place_cli_preexisting_hardlinks_and_cross_fs_rejection() {
             threads: 1,
             mode: BuildMode::Copy,
             native_redirects: false,
+            verify_existing: false,
         },
     )
     .unwrap();
@@ -473,6 +477,7 @@ fn normal_build_preserves_in_place_hardlinked_object_mode() {
             threads: 1,
             mode: BuildMode::InPlace,
             native_redirects: false,
+            verify_existing: false,
         },
     )
     .unwrap();
@@ -487,6 +492,7 @@ fn normal_build_preserves_in_place_hardlinked_object_mode() {
             threads: 1,
             mode: BuildMode::Copy,
             native_redirects: false,
+            verify_existing: false,
         },
     )
     .unwrap();
@@ -539,6 +545,7 @@ fn build_cli_target_symlink_resolves_closure_and_auto_in_place() {
             threads: 1,
             mode: BuildMode::Copy,
             native_redirects: false,
+            verify_existing: false,
         },
     )
     .unwrap();
@@ -704,6 +711,7 @@ fn reflink_copy_preserves_source_and_avoids_copy_on_btrfs() {
             threads: 1,
             mode: BuildMode::Copy,
             native_redirects: false,
+            verify_existing: false,
         },
     )
     .unwrap();

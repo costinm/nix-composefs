@@ -18,11 +18,11 @@ use rustix::io::Errno;
 use tempfile::NamedTempFile;
 
 use super::index::{ObjectIndex, SourcesIndex};
-use super::verity::{
-    compute_verity, digest_to_object_pathname, enable_verity_with_retry,
+use fs_verity::{
+    compute_verity_sha256 as compute_verity, digest_to_object_pathname, enable_verity_with_retry,
     enable_verity_with_temp_write, is_verity_unsupported_enable, is_verity_unsupported_measure,
     measure_verity, measure_verity_opt, measure_verity_with_fallback, Algorithm, EnableVerityError,
-    MeasureVerityError, Sha256HashValue, Sha256VerityHasher,
+    FsVerityHasher, MeasureVerityError, Sha256HashValue,
 };
 
 pub const MAX_CONTROL_FRAME: usize = 64 * 1024 * 1024;
@@ -522,7 +522,7 @@ impl CasStore {
 
         let mut writer = HashingWriter {
             file: File::from(tmp_fd),
-            hasher: Sha256VerityHasher::new(),
+            hasher: FsVerityHasher::<Sha256HashValue>::new(),
         };
         fill(&mut writer).with_context(|| format!("receiving CAS object {rel}"))?;
 
@@ -965,7 +965,7 @@ fn collect_sidecars_in_dir(
 
 pub struct HashingWriter {
     pub file: File,
-    pub hasher: Sha256VerityHasher,
+    pub hasher: FsVerityHasher<Sha256HashValue>,
 }
 
 impl Write for HashingWriter {
@@ -1077,8 +1077,11 @@ fn verify_userspace_fd(fd: &OwnedFd, rel: &str, expected: &[u8; 32]) -> Result<(
         .try_clone()
         .with_context(|| format!("cloning fd for {rel}"))?;
     let mut file = File::from(cloned);
-    let actual = measure_verity_with_fallback(&mut file)
-        .with_context(|| format!("computing userspace fs-verity digest for {rel}"))?;
+    std::io::Seek::rewind(&mut file)
+        .with_context(|| format!("rewinding {rel} for fs-verity hashing"))?;
+    let actual: [u8; 32] = measure_verity_with_fallback::<Sha256HashValue>(&file)
+        .with_context(|| format!("computing userspace fs-verity digest for {rel}"))?
+        .into();
     ensure!(
         actual == *expected,
         "fs-verity digest mismatch on existing {rel}: expected {}, got {}",

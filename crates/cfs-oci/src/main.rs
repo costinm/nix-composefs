@@ -11,8 +11,8 @@ use anyhow::{bail, ensure, Context, Result};
 use clap::{ArgAction, Args, Parser, Subcommand};
 
 use cfs_cas::config::{
-    ensure_default_config, env_bool, env_string, is_bare_oci_base, normalize_ref_name,
-    resolve_cas_dir, CfsConfig, InitConfigOverrides,
+    ensure_default_config, env_bool, env_string, is_oci_remote, normalize_oci_image_spec,
+    normalize_ref_name, resolve_cas_dir, split_oci_target, CfsConfig, InitConfigOverrides,
 };
 use cfs_cas::verify::{resolve_verify_config, VerifyInput};
 use cfs_cas::PullOptions;
@@ -168,26 +168,6 @@ fn run() -> Result<()> {
     }
 }
 
-fn normalize_oci_image(spec: &str) -> String {
-    if let Some((name, tag)) = spec.rsplit_once(':') {
-        if !tag.is_empty() && !tag.contains('/') {
-            return format!("{}:{tag}", normalize_ref_name(name));
-        }
-    }
-    normalize_ref_name(spec)
-}
-
-fn is_oci_remote(spec: &str) -> bool {
-    spec.starts_with("ocidir://")
-        || spec.starts_with("http://")
-        || spec.starts_with("https://")
-        || spec.starts_with("oci://")
-        || spec.starts_with("oci+http://")
-        || spec.starts_with("oci+https://")
-        || spec.starts_with("docker://")
-        || is_bare_oci_base(spec)
-}
-
 fn ensure_oci_remote(spec: &str) -> Result<String> {
     if spec.starts_with("ssh://") || spec.starts_with("tcp://") || spec.starts_with("unix://") {
         bail!("non-OCI remote {spec:?} is not supported by `cfs-oci pull`; use `cfs-sync pull`");
@@ -205,31 +185,13 @@ fn split_oci_target_spec(
     default_remote: Option<&str>,
 ) -> Result<(String, String)> {
     if let Some(remote) = explicit_remote {
-        return Ok((ensure_oci_remote(remote)?, normalize_oci_image(spec)));
+        return Ok((ensure_oci_remote(remote)?, normalize_oci_image_spec(spec)));
     }
     if spec.starts_with("ssh://") || spec.starts_with("tcp://") || spec.starts_with("unix://") {
         bail!("non-OCI target {spec:?} is not supported by `cfs-oci pull`; use `cfs-sync pull`");
     }
-    if spec.starts_with("http://")
-        || spec.starts_with("https://")
-        || spec.starts_with("oci://")
-        || spec.starts_with("oci+http://")
-        || spec.starts_with("oci+https://")
-        || spec.starts_with("docker://")
-        || spec.starts_with("ocidir://")
-    {
-        let (base, ref_part) = spec.rsplit_once('/').with_context(|| {
-            format!("OCI target {spec:?} must include an image name (`<base>/<image>[:tag]`)")
-        })?;
-        ensure!(
-            !ref_part.is_empty() && !base.ends_with(":/") && base != "ocidir://",
-            "OCI target {spec:?} must include an image name (`<base>/<image>[:tag]`)"
-        );
-        return Ok((base.to_owned(), normalize_oci_image(ref_part)));
-    }
-    if is_bare_oci_base(spec) {
-        let (base, ref_part) = spec.rsplit_once('/').expect("checked `/`");
-        return Ok((base.to_owned(), normalize_oci_image(ref_part)));
+    if let Some(split) = split_oci_target(spec, true)? {
+        return Ok(split);
     }
 
     let remote = default_remote.with_context(|| {
@@ -237,7 +199,7 @@ fn split_oci_target_spec(
             "no OCI pull remote specified for {spec:?}; pass `<OCI_BASE>/{spec}`, `--remote <BASE>`, or set an OCI `remote = ...` in config"
         )
     })?;
-    Ok((ensure_oci_remote(remote)?, normalize_oci_image(spec)))
+    Ok((ensure_oci_remote(remote)?, normalize_oci_image_spec(spec)))
 }
 
 fn run_pull(cas: PathBuf, args: PullArgs) -> Result<()> {
@@ -259,7 +221,7 @@ fn run_pull(cas: PathBuf, args: PullArgs) -> Result<()> {
             .map(String::as_str)
             .or(default_remote.as_deref())
             .context("no OCI remote specified for `--image`; pass `REMOTE`, `--remote <BASE>`, or set `remote = ...` in config")?;
-        vec![(ensure_oci_remote(remote)?, normalize_oci_image(img))]
+        vec![(ensure_oci_remote(remote)?, normalize_oci_image_spec(img))]
     } else {
         ensure!(
             !args.targets.is_empty(),

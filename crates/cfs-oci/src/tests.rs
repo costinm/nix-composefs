@@ -1,5 +1,7 @@
 use axum::body::{to_bytes, Body};
 use axum::http::HeaderMap;
+use cfs_sig::sign::write_atomic_mode;
+use fs_verity::{is_valid_sha256_hex, parse_sha256_digest};
 use nix_composefs::build::{build_source_dir, BuildMode, BuildOptions};
 use nix_composefs::gc::{gc, GcOptions};
 use serde_json::Value;
@@ -100,6 +102,7 @@ fn pull_reuses_layers_across_updates_gc_and_restart() {
         threads: 1,
         mode: BuildMode::Copy,
         native_redirects: false,
+        verify_existing: false,
     };
     fs::create_dir(&source).unwrap();
     fs::write(source.join("keep"), vec![1; 4096]).unwrap();
@@ -251,6 +254,7 @@ fn historical_tags_consolidate_changes_against_the_selected_manifest() {
         threads: 1,
         mode: BuildMode::Copy,
         native_redirects: false,
+        verify_existing: false,
     };
     fs::create_dir(&source).unwrap();
     fs::write(source.join("keep"), vec![1; 4096]).unwrap();
@@ -265,7 +269,7 @@ fn historical_tags_consolidate_changes_against_the_selected_manifest() {
         let app = router(&opts.cas, &cache);
         let (digest, initial) = manifest(&app, "latest").await;
         let (single_digest, single) = manifest(&app, "single").await;
-        let from_single = format!("from-{}", digest_hex(&single_digest).unwrap());
+        let from_single = format!("from-{}", parse_sha256_digest(&single_digest).unwrap());
         assert_eq!(
             manifest(&app, &from_single).await,
             (single_digest.clone(), single.clone())
@@ -295,7 +299,7 @@ fn historical_tags_consolidate_changes_against_the_selected_manifest() {
     assert_eq!(history.len(), 3);
     let cutoff = time::macros::datetime!(2020-01-01 00:00 UTC).unix_timestamp();
     for entry in &mut history {
-        assert!(valid_digest_hex(entry["erofs_fsverity"].as_str().unwrap()));
+        assert!(is_valid_sha256_hex(entry["erofs_fsverity"].as_str().unwrap()));
         entry["published_at"] = match entry["manifest"].as_str().unwrap() {
             digest if digest == initial_digest => json!(cutoff - 2),
             digest if digest == single_digest => json!(cutoff - 1),
@@ -303,14 +307,14 @@ fn historical_tags_consolidate_changes_against_the_selected_manifest() {
             _ => panic!("unexpected release"),
         };
     }
-    write_atomic(&history_path, &serde_json::to_vec(&history).unwrap()).unwrap();
+    write_atomic_mode(&history_path, &serde_json::to_vec(&history).unwrap(), 0o644).unwrap();
 
     runtime.block_on(async {
         let app = router(&opts.cas, &cache);
         let (latest_digest, latest) = manifest(&app, "latest").await;
         assert_eq!(latest["layers"].as_array().unwrap().len(), 4);
 
-        let from = format!("from-{}", digest_hex(&initial_digest).unwrap());
+        let from = format!("from-{}", parse_sha256_digest(&initial_digest).unwrap());
         let (digest, by_digest) = manifest(&app, &from).await;
         assert_eq!(
             manifest(&app, "since-2020-01-01").await,
@@ -327,14 +331,14 @@ fn historical_tags_consolidate_changes_against_the_selected_manifest() {
         added.sort();
         assert_eq!(added, [vec![3; 4096], vec![4; 4096]]);
 
-        let from_single = format!("from-{}", digest_hex(&single_digest).unwrap());
+        let from_single = format!("from-{}", parse_sha256_digest(&single_digest).unwrap());
         let (_, mixed) = manifest(&app, &from_single).await;
         assert_eq!(mixed["layers"].as_array().unwrap().len(), 3);
         assert_eq!(mixed["layers"][0], single["layers"][0]);
         assert_eq!(mixed["layers"][1], layers[1]);
         assert_eq!(mixed["layers"][2], layers[2]);
 
-        let from_current = format!("from-{}", digest_hex(&latest_digest).unwrap());
+        let from_current = format!("from-{}", parse_sha256_digest(&latest_digest).unwrap());
         assert_eq!(manifest(&app, &from_current).await.0, latest_digest);
 
         for tag in [
@@ -371,7 +375,7 @@ fn historical_tags_consolidate_changes_against_the_selected_manifest() {
 
         // The middle EROFS is gone too, but its object-only delta survives:
         // the registry still knows its exact membership from the recipe.
-        let from_middle = format!("from-{}", digest_hex(&middle_digest).unwrap());
+        let from_middle = format!("from-{}", parse_sha256_digest(&middle_digest).unwrap());
         let (_, updated) = manifest(&app, &from_middle).await;
         let layers = updated["layers"].as_array().unwrap();
         assert_eq!(layers.len(), 3);
@@ -399,6 +403,7 @@ fn unservable_refs_and_objects_do_not_publish_broken_manifests() {
         threads: 1,
         mode: BuildMode::Copy,
         native_redirects: false,
+        verify_existing: false,
     };
     fs::create_dir(&source).unwrap();
     fs::write(source.join("object"), vec![1; 4096]).unwrap();
@@ -428,6 +433,8 @@ fn unservable_refs_and_objects_do_not_publish_broken_manifests() {
             "devices/firmware.erofs.sig",
             "devices/firmware.erofs.db.sig",
             "devices/firmware.erofs.basedir",
+            "does-not-exist",
+            "nested/missing.cfs",
         ] {
             let (status, _, body) = request(
                 &app,
@@ -440,7 +447,31 @@ fn unservable_refs_and_objects_do_not_publish_broken_manifests() {
             let body: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body["errors"][0]["code"], "MANIFEST_UNKNOWN");
         }
+        let (status, _, body) = request(
+            &app,
+            Method::GET,
+            "/v2/cfs/unauth-bogus/manifests/latest",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["errors"][0]["code"], "MANIFEST_UNKNOWN");
+
+        for tag in [format!("from-{}", "0".repeat(64)), "since-2020-01-01".to_owned()] {
+            let (status, _, body) =
+                request(&app, Method::GET, &format!("{API}/manifests/{tag}"), None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["errors"][0]["code"], "MANIFEST_UNKNOWN");
+        }
+        assert!(
+            !cache.join("repos").exists(),
+            "invalid or unservable refs must not create cache/repos directories"
+        );
+
         let (digest, initial) = manifest(&app, "latest").await;
+        assert_eq!(fs::read_dir(cache.join("repos")).unwrap().count(), 1);
         let erofs = &initial["layers"][1];
         let endpoint = format!("{API}/blobs/{}", erofs["digest"].as_str().unwrap());
         fs::remove_file(&image).unwrap();
@@ -518,6 +549,7 @@ fn chained_historical_pulls_repack_and_cache_pruning_keeps_current_manifests() {
         threads: 1,
         mode: BuildMode::Copy,
         native_redirects: false,
+        verify_existing: false,
     };
     fs::create_dir(&source).unwrap();
     fs::write(source.join("object-0"), vec![0; 128]).unwrap();
@@ -533,7 +565,7 @@ fn chained_historical_pulls_repack_and_cache_pruning_keeps_current_manifests() {
     for index in 1..=99 {
         fs::write(source.join(format!("object-{index}")), vec![index; 128]).unwrap();
         build_source_dir(&source, &opts).unwrap();
-        let tag = format!("from-{}", digest_hex(&previous).unwrap());
+        let tag = format!("from-{}", parse_sha256_digest(&previous).unwrap());
         let (digest, current) = runtime.block_on(manifest(&app, &tag));
         if index == 1 {
             old = digest.clone();

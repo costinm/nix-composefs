@@ -16,7 +16,7 @@ pub use cfs_sig::sign::{
 
 use crate::config::CfsConfig;
 use crate::store::CasStore;
-use crate::verity::compute_verity;
+use fs_verity::compute_verity_sha256 as compute_verity;
 
 /// Sign an image file directly using its `fsverity-sha256-12` digest,
 /// writing detached `.sig` / `.<key-id>.db.sig` sidecars.

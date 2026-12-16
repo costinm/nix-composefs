@@ -285,7 +285,7 @@ pub const COMPOSEFS_MAGIC: U32 = U32::new(0xd078629a);
 pub const COMPOSEFS_FLAGS_HAS_ACL: U32 = U32::new(1 << 0);
 
 /// Composefs-specific header preceding the standard EROFS superblock
-#[derive(Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
+#[derive(Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
 #[repr(C)]
 pub struct ComposefsHeader {
     /// Magic number for identification
@@ -347,7 +347,7 @@ pub const FEATURE_INCOMPAT_48BIT: u32 = 0x0000_0080;
 pub const FEATURE_INCOMPAT_METABOX: u32 = 0x0000_0100;
 
 /// EROFS filesystem superblock structure
-#[derive(Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
+#[derive(Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
 #[repr(C)]
 pub struct Superblock {
     // vertical whitespace every 16 bytes (hexdump-friendly)
@@ -410,7 +410,7 @@ pub struct Superblock {
 /* Inodes */
 
 /// Compact 32-byte inode header for basic file metadata
-#[derive(Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
+#[derive(Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
 #[repr(C)]
 pub struct CompactInodeHeader {
     /// Format field combining inode layout and data layout
@@ -441,7 +441,7 @@ pub struct CompactInodeHeader {
 }
 
 /// Extended 64-byte inode header with additional metadata fields
-#[derive(Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
+#[derive(Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
 #[repr(C)]
 pub struct ExtendedInodeHeader {
     /// Format field combining inode layout and data layout

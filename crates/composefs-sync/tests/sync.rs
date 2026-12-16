@@ -30,9 +30,10 @@ use x509_cert::{certificate::Version, Certificate, TbsCertificate};
 use composefs_sync::erofs::collect_objects;
 use composefs_sync::proto::{self, ENC_RAW, ENC_ZSTD};
 use composefs_sync::store::{CasStore, RefBundle};
-use composefs_sync::verity::{
-    compute_verity, digest_to_object_pathname, is_verity_unsupported_measure, measure_verity,
-    MeasureVerityError, Sha256HashValue, Sha256VerityHasher, BLOCK_SIZE,
+use fs_verity::{
+    compute_verity_sha256 as compute_verity, digest_to_object_pathname,
+    is_verity_unsupported_measure, measure_verity, FsVerityHasher, MeasureVerityError,
+    Sha256HashValue,
 };
 use composefs_sync::RemoteTarget;
 
@@ -74,6 +75,10 @@ fn build_minimal_erofs(objects: &[(&str, &[u8; 32], u64)]) -> Vec<u8> {
     // Each child inode takes: 32 (Compact) + 68 (xattr header 12 + overlay.metacopy 56) + 4 (chunk) = 104 -> align 32 = 128 bytes.
     let mut child_off = first_child_off;
     for (idx, (name, digest, file_size)) in objects.iter().enumerate() {
+        assert!(
+            !name.is_empty() && !name.contains('/') && !name.contains('\0'),
+            "build_minimal_erofs only supports flat root entry names, got {name:?}"
+        );
         let child_nid = (child_off / 32) as u64;
         entries.push((child_nid, name.as_bytes().to_vec()));
 
@@ -370,10 +375,11 @@ fn verity_hasher_matches_vectors() {
     );
 
     // Multi-level Merkle tree (> 128 * 4096 = 524_288 bytes) streaming vs one-shot.
+    const BLOCK_SIZE: usize = FsVerityHasher::<Sha256HashValue>::BLOCK_SIZE;
     for size in [0usize, 1, BLOCK_SIZE - 1, BLOCK_SIZE, BLOCK_SIZE + 1, 600_000] {
         let data: Vec<u8> = (0..size).map(|i| (i.wrapping_mul(17) ^ (i >> 3)) as u8).collect();
         let one_shot = compute_verity(&data);
-        let mut inc = Sha256VerityHasher::new();
+        let mut inc = FsVerityHasher::<Sha256HashValue>::new();
         for chunk in data.chunks(137) {
             inc.write_all(chunk).unwrap();
         }
@@ -1000,7 +1006,7 @@ fn self_contained_sign_and_verify_ed25519_and_rsa_db() {
     fs::create_dir_all(&keys_dir).unwrap();
     fs::create_dir_all(&efi_dir).unwrap();
 
-    populate_cas(&cas, "app.cfs", &[("bin/app", &vec![0x33u8; 4096])], &[]);
+    populate_cas(&cas, "app.cfs", &[("app.bin", &vec![0x33u8; 4096])], &[]);
 
     let (priv1, key_id1, cert_der1, cert_pem1, efi_db1) = build_rsa_cert_and_esl();
     let (priv2, key_id2, _cert_der2, cert_pem2, _efi_db2) = build_rsa_cert_and_esl();
@@ -1096,8 +1102,8 @@ fn config_defaults_and_multi_builder_digest_match() {
     let worker_mismatch = tmp.path().join("worker-mismatch");
 
     let payload = b"deterministic-erofs-object\n".repeat(250);
-    let (digest1, _) = populate_cas(&b1_cas, "app.cfs", &[("bin/app", &payload)], &[]);
-    let (digest2, _) = populate_cas(&b2_cas, "app.cfs", &[("bin/app", &payload)], &[]);
+    let (digest1, _) = populate_cas(&b1_cas, "app.cfs", &[("app.bin", &payload)], &[]);
+    let (digest2, _) = populate_cas(&b2_cas, "app.cfs", &[("app.bin", &payload)], &[]);
     assert_eq!(digest1, digest2);
 
     let key1 = SigningKey::generate(&mut OsRng);
@@ -1140,7 +1146,7 @@ fn config_defaults_and_multi_builder_digest_match() {
     l2.shutdown_and_assert_ok();
 
     // Mutate builder2 so both builders have valid signatures over DIFFERENT EROFS digests.
-    let (digest2_bad, _) = populate_cas(&b2_cas, "app.cfs", &[("bin/app", b"tampered-build-data-payload")], &[]);
+    let (digest2_bad, _) = populate_cas(&b2_cas, "app.cfs", &[("app.bin", b"tampered-build-data-payload")], &[]);
     assert_ne!(digest1, digest2_bad);
     fs::write(
         b2_cas.join("images/refs/app.cfs.sig"),
@@ -1200,4 +1206,67 @@ fn oci_pull_requires_oci_feature_when_disabled() {
         msg.contains("cfs-oci pull"),
         "expected hint to use `cfs-oci pull`, got: {msg}"
     );
+}
+
+#[test]
+fn serve_allow_push_verifies_signature_before_parsing_erofs() {
+    use composefs_sync::store::{RefPayload, Sidecar};
+    use std::io::Write;
+    use std::net::TcpStream;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dst_cas = tmp.path().join("dst-cas");
+
+    let trusted_key = SigningKey::generate(&mut OsRng);
+    let trusted_pub_b64 =
+        base64::engine::general_purpose::STANDARD.encode(trusted_key.verifying_key().as_bytes());
+    let wrong_key = SigningKey::generate(&mut OsRng);
+
+    let srv = XinetdServer::spawn_tcp(&dst_cas, &["--allow-push", "--pub-key", &trusted_pub_b64]);
+    let addr = srv.addr.strip_prefix("tcp://").unwrap();
+    let mut stream = TcpStream::connect(addr).unwrap();
+    let mut reader = stream.try_clone().unwrap();
+    proto::client_handshake(&mut reader, &mut stream, false).unwrap();
+
+    // Synthesize malformed non-EROFS payload with matching fs-verity digest so
+    // `RefBundle::from_payload` passes and signature check races EROFS parsing.
+    let garbage_erofs = b"not-a-valid-erofs-image".to_vec();
+    let erofs_digest = compute_verity(&garbage_erofs);
+
+    for sidecars in [
+        vec![],
+        vec![Sidecar {
+            suffix: ".sig".to_owned(),
+            data: wrong_key.sign(&erofs_digest).to_bytes().to_vec(),
+        }],
+    ] {
+        let frame = proto::encode_stage_ref(
+            "bad.cfs",
+            &RefPayload {
+                erofs_digest,
+                erofs: garbage_erofs.clone(),
+                sidecars,
+            },
+        )
+        .unwrap();
+        proto::write_frame(&mut stream, proto::REQ_STAGE_REF, &frame).unwrap();
+        stream.flush().unwrap();
+        let (kind, resp) = proto::read_frame(&mut reader, proto::MAX_CONTROL_FRAME)
+            .unwrap()
+            .expect("expected RESP_ERROR frame");
+        assert_eq!(kind, proto::RESP_ERROR);
+        let (code, msg) = proto::decode_error(&resp).unwrap();
+        assert_eq!(
+            code,
+            proto::ERR_VERIFY_FAILED,
+            "expected ERR_VERIFY_FAILED before EROFS parse, got code={code} msg={msg:?}"
+        );
+    }
+
+    proto::write_frame(&mut stream, proto::REQ_BYE, &[]).unwrap();
+    stream.flush().unwrap();
+    drop(stream);
+    drop(reader);
+    srv.shutdown_and_assert_ok();
+    assert!(!dst_cas.join("images").exists());
 }

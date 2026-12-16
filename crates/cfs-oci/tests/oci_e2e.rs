@@ -166,6 +166,7 @@ fn cfs_oci_serve_xinetd_stdio_and_concurrent_pulls() {
             threads: 1,
             mode: BuildMode::Copy,
             native_redirects: false,
+            verify_existing: false,
         },
     )
     .unwrap();
@@ -267,6 +268,7 @@ fn oci_serve_and_native_pull_virtual_objects() {
             threads: 1,
             mode: BuildMode::Direct,
             native_redirects: true,
+            verify_existing: false,
         },
     )
     .unwrap();
@@ -354,6 +356,7 @@ fn builder_signer_worker_oci_pull_and_checkout() {
             threads: 1,
             mode: BuildMode::Copy,
             native_redirects: false,
+            verify_existing: false,
         },
     )
     .unwrap();

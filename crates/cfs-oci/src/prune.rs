@@ -7,8 +7,11 @@ use anyhow::{ensure, Context, Result};
 
 use std::time::Duration;
 
+use cfs_sig::sign::write_atomic_mode;
+use fs_verity::{is_valid_sha256_hex, parse_sha256_digest};
+
 use super::layers::{read_cache_json, Descriptor, PublishedManifest, Release};
-use super::{acquire_flock_with_timeout, digest_hex, optional, valid_digest_hex, write_atomic};
+use super::{acquire_flock_with_timeout, optional};
 
 pub fn run(cache: &Path, keep: usize) -> Result<usize> {
     let _lock = acquire_flock_with_timeout(cache, true, Duration::from_secs(30), "OCI cache")?;
@@ -20,12 +23,12 @@ pub fn run(cache: &Path, keep: usize) -> Result<usize> {
     let mut removed = 0;
     let mut live_layers = HashSet::new();
     for entry in entries(&cache.join("repos"))? {
-        if entry.file_type()?.is_dir() && entry.file_name().to_str().is_some_and(valid_digest_hex) {
+        if entry.file_type()?.is_dir() && entry.file_name().to_str().is_some_and(is_valid_sha256_hex) {
             removed += prune_repo(&entry.path(), keep, &mut live_layers)?;
         }
     }
     for entry in entries(&cache.join("recipes"))? {
-        if entry.file_type()?.is_file() && entry.file_name().to_str().is_some_and(valid_digest_hex)
+        if entry.file_type()?.is_file() && entry.file_name().to_str().is_some_and(is_valid_sha256_hex)
         {
             let descriptor: Descriptor =
                 read_cache_json(&entry.path())?.context("missing cached OCI descriptor")?;
@@ -36,7 +39,7 @@ pub fn run(cache: &Path, keep: usize) -> Result<usize> {
     }
     for entry in entries(&cache.join("configs"))? {
         if entry.file_type()?.is_file()
-            && entry.file_name().to_str().is_some_and(valid_digest_hex)
+            && entry.file_name().to_str().is_some_and(is_valid_sha256_hex)
             && entry.metadata()?.nlink() == 1
         {
             fs::remove_file(entry.path())?;
@@ -74,13 +77,13 @@ fn prune_repo(repo: &Path, keep: usize, live_layers: &mut HashSet<String>) -> Re
     let manifest_dir = repo.join("manifests");
     for release in &history {
         let hex =
-            digest_hex(&release.state.manifest).context("invalid retained OCI manifest digest")?;
+            parse_sha256_digest(&release.state.manifest).context("invalid retained OCI manifest digest")?;
         manifests.insert(hex);
         // Retain the baseline as well as the result of a retained exact pull.
         if let Some(base) = release
             .tag
             .strip_prefix("from-")
-            .filter(|hex| valid_digest_hex(hex))
+            .filter(|hex| is_valid_sha256_hex(hex))
         {
             if manifest_dir.join(base).is_file() {
                 manifests.insert(base);
@@ -100,12 +103,12 @@ fn prune_repo(repo: &Path, keep: usize, live_layers: &mut HashSet<String>) -> Re
     live_layers.extend(layers.iter().cloned());
 
     if history.len() != original_len {
-        write_atomic(&history_path, &serde_json::to_vec(&history)?)?;
+        write_atomic_mode(&history_path, &serde_json::to_vec(&history)?, 0o644)?;
     }
     for entry in entries(&manifest_dir)? {
         if let Some(name) = entry.file_name().to_str() {
             let hex = name.strip_suffix(".source").unwrap_or(name);
-            if entry.file_type()?.is_file() && valid_digest_hex(hex) && !manifests.contains(hex) {
+            if entry.file_type()?.is_file() && is_valid_sha256_hex(hex) && !manifests.contains(hex) {
                 fs::remove_file(entry.path())?;
             }
         }
@@ -114,7 +117,7 @@ fn prune_repo(repo: &Path, keep: usize, live_layers: &mut HashSet<String>) -> Re
         if let Some(hex) = entry
             .file_name()
             .to_str()
-            .filter(|hex| valid_digest_hex(hex))
+            .filter(|hex| is_valid_sha256_hex(hex))
         {
             if entry.file_type()?.is_dir() && !layers.contains(hex) {
                 fs::remove_dir_all(entry.path())?;
@@ -125,7 +128,7 @@ fn prune_repo(repo: &Path, keep: usize, live_layers: &mut HashSet<String>) -> Re
         if let Some(hex) = entry
             .file_name()
             .to_str()
-            .filter(|hex| valid_digest_hex(hex))
+            .filter(|hex| is_valid_sha256_hex(hex))
         {
             if entry.file_type()?.is_file() && !configs.contains(hex) {
                 fs::remove_file(entry.path())?;

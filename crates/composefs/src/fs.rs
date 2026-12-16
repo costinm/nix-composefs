@@ -18,13 +18,11 @@ use std::{
 
 use anyhow::{Context as _, Result, ensure};
 use rustix::{
-    buffer::spare_capacity,
-    fd::{AsFd, OwnedFd},
+    fd::{AsFd, AsRawFd, OwnedFd},
     fs::{
-        AtFlags, CWD, Dir, FileType, Mode, OFlags, fstat, getxattr, linkat, listxattr, mkdirat,
-        openat, readlinkat,
+        AtFlags, CWD, Dir, FileType, Mode, OFlags, fchmod, fstat, getxattr, linkat, listxattr,
+        mkdirat, open, openat, readlinkat,
     },
-    io::read,
 };
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -37,8 +35,89 @@ use crate::{
     generic_tree,
     shared_internals::IO_BUF_CAPACITY,
     tree::{FileSystem, RegularFile},
-    util::{create_tmpfile_in, proc_self_fd, reopen_tmpfile_ro},
 };
+
+fn proc_self_fd(fd: impl AsFd) -> String {
+    format!("/proc/self/fd/{}", fd.as_fd().as_raw_fd())
+}
+
+fn reopen_tmpfile_ro(file: File) -> std::io::Result<OwnedFd> {
+    let path = proc_self_fd(&file);
+    let ro = open(&*path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
+    drop(file);
+    Ok(ro)
+}
+
+fn create_tmpfile_in(dirfd: impl AsFd) -> rustix::io::Result<OwnedFd> {
+    openat(
+        dirfd,
+        ".",
+        OFlags::RDWR | OFlags::TMPFILE | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+}
+
+fn verify_existing_object<ObjectID: FsVerityDigest>(
+    subdir: &OwnedFd,
+    file_name: &str,
+    expected_id: &ObjectID,
+    expected_size: u64,
+    obj_path: &str,
+    verify_existing: bool,
+) -> Result<()> {
+    let existing_fd = openat(
+        subdir,
+        file_name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("Opening existing object in flat digest store: {obj_path:?}"))?;
+    let st = fstat(&existing_fd)
+        .with_context(|| format!("Statting existing object in flat digest store: {obj_path:?}"))?;
+    ensure!(
+        FileType::from_raw_mode(st.st_mode) == FileType::RegularFile,
+        "Existing flat digest store entry is not a regular file: {obj_path:?}"
+    );
+    let actual_size = u64::try_from(st.st_size)
+        .with_context(|| format!("Negative size on existing object: {obj_path:?}"))?;
+    ensure!(
+        actual_size == expected_size,
+        "Existing object size mismatch for {obj_path:?}: expected {expected_size}, got {actual_size}"
+    );
+    let mode = (st.st_mode as u32) & 0o7777;
+    if !verify_existing && matches!(mode, 0o444 | 0o555) {
+        return Ok(());
+    }
+
+    let mut existing = File::from(existing_fd);
+    let mut hasher = FsVerityHasher::<ObjectID>::new();
+    let mut buf = [0u8; IO_BUF_CAPACITY];
+    let mut verified = 0u64;
+    loop {
+        let n = match existing.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("Reading existing object {obj_path:?}"));
+            }
+        };
+        hasher.write_all(&buf[..n]).expect("infallible write");
+        verified += n as u64;
+    }
+    ensure!(
+        verified == expected_size,
+        "Existing object length changed while reading {obj_path:?}: expected {expected_size}, read {verified}"
+    );
+    let actual_id: ObjectID = hasher.digest();
+    ensure!(
+        &actual_id == expected_id,
+        "Existing object digest mismatch for {obj_path:?}: expected {}, got {}",
+        expected_id.to_hex(),
+        actual_id.to_hex()
+    );
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // ObjectStore trait
@@ -71,6 +150,7 @@ pub struct FlatDigestStore {
     /// Open directory fd for the store root.
     root: Arc<OwnedFd>,
     semaphore: Arc<Semaphore>,
+    verify_existing: bool,
 }
 
 impl FlatDigestStore {
@@ -101,7 +181,20 @@ impl FlatDigestStore {
         Ok(Self {
             root: Arc::new(root),
             semaphore: Arc::new(Semaphore::new(concurrency)),
+            verify_existing: false,
         })
+    }
+
+    /// Enable or disable full userspace fs-verity re-hashing of existing
+    /// read-only (`0444`/`0555`) regular files on `EEXIST`.
+    ///
+    /// When `false` (the default), an existing regular file with mode `0444`
+    /// or `0555` and matching byte length is trusted without re-reading its
+    /// contents; writable or unusual modes, symlinks, non-regular files, and
+    /// size mismatches are always verified or rejected.
+    pub fn with_verify_existing(mut self, verify_existing: bool) -> Self {
+        self.verify_existing = verify_existing;
+        self
     }
 }
 
@@ -136,6 +229,9 @@ impl<ObjectID: FsVerityDigest> ObjectStore<ObjectID> for FlatDigestStore {
             "object size mismatch: expected {size}, copied {copied}"
         );
         let id: ObjectID = hasher.digest();
+        dst.sync_all().context("Syncing object data to tmpfile")?;
+        fchmod(&dst, Mode::from_raw_mode(0o444))
+            .context("Setting read-only permissions on object tmpfile")?;
         drop(dst);
 
         // 3. Reopen as read-only before linking.
@@ -169,7 +265,7 @@ impl<ObjectID: FsVerityDigest> ObjectStore<ObjectID> for FlatDigestStore {
         .with_context(|| format!("Opening digest store subdirectory {dir_name:?}"))?;
 
         // 7. Atomically link the tmpfile into its final content-addressed path.
-        //    EEXIST means another writer already stored the same object — fine.
+        //    On EEXIST, verify the pre-existing file is a regular file matching size and digest.
         match linkat(
             CWD,
             proc_self_fd(&ro_fd),
@@ -177,7 +273,17 @@ impl<ObjectID: FsVerityDigest> ObjectStore<ObjectID> for FlatDigestStore {
             file_name,
             AtFlags::SYMLINK_FOLLOW,
         ) {
-            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Ok(()) => {}
+            Err(rustix::io::Errno::EXIST) => {
+                verify_existing_object(
+                    &subdir,
+                    file_name,
+                    &id,
+                    size,
+                    &obj_path,
+                    self.verify_existing,
+                )?;
+            }
             Err(e) => {
                 return Err(e).with_context(|| {
                     format!("Linking object into flat digest store: {obj_path:?}")
@@ -506,11 +612,12 @@ impl FilesystemScanner {
                         size: file_size,
                     })
                 } else {
-                    // Small / embedded file: read inline
+                    // Small / embedded file: read inline completely
                     let size = usize::try_from(file_size).context("size overflow")?;
-                    let mut buffer = Vec::with_capacity(size);
+                    let mut buffer = vec![0u8; size];
                     if size > 0 {
-                        read(fd, spare_capacity(&mut buffer))
+                        File::from(fd)
+                            .read_exact(&mut buffer)
                             .context("Reading inline leaf content")?;
                     }
                     generic_tree::LeafContent::Regular(PendingFile::Inline(
@@ -552,8 +659,6 @@ fn resolve_pending_file<ObjectID: FsVerityHashValue>(
         }
     }
 }
-
-pub use crate::generic_tree::{CONTAINER_XATTR_ALLOWLIST, is_allowed_container_xattr};
 
 // ---------------------------------------------------------------------------
 // Async filesystem reading
@@ -804,19 +909,24 @@ mod tests {
             content.len() as u64,
         )?;
 
-        // Verify the layout: store/XX/rest-of-digest
+        // Verify layout and 0444 mode: store/XX/rest-of-digest
+        use std::os::unix::fs::PermissionsExt as _;
         let expected_path = id.to_object_pathname(); // e.g. "ab/cdef0123..."
         let full_path = store_path.join(&expected_path);
         assert!(
             full_path.exists(),
             "Expected object at flat path {full_path:?}"
         );
+        assert_eq!(
+            std::fs::metadata(&full_path)?.permissions().mode() & 0o777,
+            0o444
+        );
 
         // Verify content is intact.
         let stored = std::fs::read(&full_path)?;
         assert_eq!(stored, content);
 
-        // Idempotent: storing the same object again should succeed.
+        // Idempotent: storing the same object again should succeed after verification.
         let src_fd2 = openat(
             CWD,
             &src_path,
@@ -829,6 +939,94 @@ mod tests {
             content.len() as u64,
         )?;
         assert_eq!(id, id2);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_flat_digest_store_eexist_rejects_corrupt_or_symlink() -> Result<()> {
+        use crate::fsverity::{FsVerityHasher, Sha256HashValue};
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let td = tempfile::tempdir()?;
+        let store_path = td.path().join("store");
+        let store = FlatDigestStore::open(&store_path, 1)?;
+
+        let content = b"expected canonical object payload";
+        let mut hasher = FsVerityHasher::<Sha256HashValue>::new();
+        hasher.write_all(content)?;
+        let id = hasher.digest();
+        let rel = id.to_object_pathname();
+        let obj_path = store_path.join(&rel);
+        std::fs::create_dir_all(obj_path.parent().unwrap())?;
+
+        // 1. Same length, writable (0644) corrupt bytes -> rejected even with verify_existing=false.
+        let mut corrupt = vec![b'X'; content.len()];
+        corrupt[0] = b'Y';
+        std::fs::write(&obj_path, &corrupt)?;
+        std::fs::set_permissions(&obj_path, std::fs::Permissions::from_mode(0o644))?;
+        let src_path = td.path().join("src.bin");
+        std::fs::write(&src_path, content)?;
+        let src_fd = openat(CWD, &src_path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
+        assert!(
+            <FlatDigestStore as ObjectStore<Sha256HashValue>>::ensure_object_from_fd(
+                &store,
+                src_fd,
+                content.len() as u64,
+            )
+            .is_err()
+        );
+
+        // 2. Symlink at target path -> rejected.
+        std::fs::remove_file(&obj_path)?;
+        std::os::unix::fs::symlink(&src_path, &obj_path)?;
+        let src_fd2 = openat(CWD, &src_path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
+        assert!(
+            <FlatDigestStore as ObjectStore<Sha256HashValue>>::ensure_object_from_fd(
+                &store,
+                src_fd2,
+                content.len() as u64,
+            )
+            .is_err()
+        );
+
+        // 3. Read-only (0444) wrong size -> rejected.
+        std::fs::remove_file(&obj_path)?;
+        std::fs::write(&obj_path, &corrupt[..content.len() - 1])?;
+        std::fs::set_permissions(&obj_path, std::fs::Permissions::from_mode(0o444))?;
+        let src_fd3 = openat(CWD, &src_path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
+        assert!(
+            <FlatDigestStore as ObjectStore<Sha256HashValue>>::ensure_object_from_fd(
+                &store,
+                src_fd3,
+                content.len() as u64,
+            )
+            .is_err()
+        );
+
+        // 4. Read-only (0444) same-size corrupt file -> trusted by default, rejected with verify_existing=true.
+        std::fs::set_permissions(&obj_path, std::fs::Permissions::from_mode(0o644))?;
+        std::fs::write(&obj_path, &corrupt)?;
+        std::fs::set_permissions(&obj_path, std::fs::Permissions::from_mode(0o444))?;
+        let src_fd4 = openat(CWD, &src_path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
+        let fast_id = <FlatDigestStore as ObjectStore<Sha256HashValue>>::ensure_object_from_fd(
+            &store,
+            src_fd4,
+            content.len() as u64,
+        )?;
+        assert_eq!(fast_id, id);
+
+        let verifying_store = FlatDigestStore::open(&store_path, 1)?.with_verify_existing(true);
+        let src_fd5 = openat(CWD, &src_path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
+        assert!(
+            <FlatDigestStore as ObjectStore<Sha256HashValue>>::ensure_object_from_fd(
+                &verifying_store,
+                src_fd5,
+                content.len() as u64,
+            )
+            .is_err()
+        );
 
         Ok(())
     }
