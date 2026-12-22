@@ -7,7 +7,6 @@ members = [
     "crates/composefs",
     "crates/cfs-cas",
     "crates/composefs-sync",
-    "crates/cfs-oci-pull",
     "crates/cfs-oci",
 ]
 
@@ -26,12 +25,11 @@ path = "src/main.rs"
 [dependencies]
 # Local OpenSSL-free fork of composefs-rs (pure-Rust sha2 digest backend).
 composefs = { path = "crates/composefs" }
-cfs-cas = { path = "crates/cfs-cas" }
+cfs-cas = { path = "crates/cfs-cas", features = ["index"] }
 fs-verity = { path = "crates/fs-verity", features = ["merkle", "ioctl"] }
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "sync"] }
 rustix = { version = "1", default-features = false, features = ["fs", "process", "std"] }
 anyhow = { version = "1", default-features = false }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 hex = "0.4"
 
 [dev-dependencies]

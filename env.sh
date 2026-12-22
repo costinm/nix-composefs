@@ -4,51 +4,73 @@
 #
 # Source this from a shell (do not exec):
 #
-#   . ./env.sh            # refresh the Nix profile, export PATH
-#   . ./env.sh --no-nix   # export only (no Nix profile refresh)
+#   . ./env.sh            # export PATH and toolchain env (reusing $DEV_ROOT/ssh-mesh-dev and $DEV_ROOT/cfs)
 #
-# Everything Nix-provided lands under target/nix so the host is never
-# touched:
+# Everything built or cached stays under target/ or $DEV_ROOT ($HOME/opt):
 #
-#   target/nix/profiles/profile   — nix profile (binary + runtime tools)
+#   $DEV_ROOT/cfs                 — installed nix-composefs bundle (ncp-install)
+#   $DEV_ROOT/ssh-mesh-dev        — shared ssh-mesh dev flake (rustc/cargo/musl-gcc/cargo cache)
+#   target/nix/profiles/profile   — optional project Nix profile
 #   target/cargo                  — CARGO_TARGET_DIR (cargo build state)
 #
 # After sourcing, use:
 #   ncp-build   — cargo build --release (--target musl)
 #   ncp-test    — cargo test (--target musl)
-#   ncp-run     — run the freshly built binary
-#   ncp         — alias for the built binary path
+#   ncp-install — build flake bundle and install symlink to $DEV_ROOT/cfs
+#   ncp-run     — run the freshly built nix-cfs binary
+#   ncp         — run the freshly built nix-cfs binary
 
 NCP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 NCP_TARGET="${NCP_TARGET:-${NCP_ROOT}/target}"
 NCP_PROFILE="${NCP_PROFILE:-${NCP_TARGET}/nix/profiles/profile}"
 NCP_MUSL_TARGET="${NCP_MUSL_TARGET:-x86_64-unknown-linux-musl}"
+DEV_ROOT="${DEV_ROOT:-${HOME}/opt}"
+CFS_OPT="${CFS_OPT:-${DEV_ROOT}/cfs}"
+SSH_MESH_DEV="${SSH_MESH_DEV:-${DEV_ROOT}/ssh-mesh-dev}"
 
 export NCP_ROOT
 export NCP_TARGET
 export NCP_PROFILE
 export NCP_MUSL_TARGET
+export DEV_ROOT
+export CFS_OPT
+export SSH_MESH_DEV
 # Match initos naming so scripts can share conventions.
 export NIX_PROFILE="${NCP_PROFILE}"
-# Keep all cargo state under target/ as well.
+export NIX_CONFIG="${NIX_CONFIG:-experimental-features = nix-command flakes}"
+# Keep all cargo build artifacts under target/.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${NCP_TARGET}/cargo}"
 
-if [ -d "${NCP_TARGET}/cargo/${NCP_MUSL_TARGET}/release" ]; then
-    case ":${PATH}:" in
-        *":${NCP_TARGET}/cargo/${NCP_MUSL_TARGET}/release:"*) ;;
-        *) export PATH="${NCP_TARGET}/cargo/${NCP_MUSL_TARGET}/release:${PATH}" ;;
-    esac
+if [ -z "${CARGO_HOME:-}" ] && [ -d "${SSH_MESH_DEV}/cargo" ]; then
+    export CARGO_HOME="${SSH_MESH_DEV}/cargo"
 fi
 
-if [ -d "${NCP_PROFILE}/bin" ]; then
-    case ":${PATH}:" in
-        *":${NCP_PROFILE}/bin:"*) ;;
-        *) export PATH="${NCP_PROFILE}/bin:${PATH}" ;;
-    esac
-fi
+_ncp_path_prepend() {
+    [ -d "$1" ] || return 0
+    local _old="${PATH:-}" _new="" _part
+    local _ifs="${IFS}"
+    IFS=':'
+    for _part in ${_old}; do
+        [ -n "${_part}" ] || continue
+        [ "${_part}" = "$1" ] && continue
+        _new="${_new:+${_new}:}${_part}"
+    done
+    IFS="${_ifs}"
+    PATH="$1${_new:+:${_new}}"
+}
 
-# If the musl cc is available (inside `nix develop`, or already on PATH),
-# point cargo/CC at it so native C crates (e.g. zstd-sys) and static musl binaries build for musl.
+# Prepend in lowest-to-highest priority order so dev builds win inside this repo.
+_ncp_path_prepend "/nix/var/nix/profiles/default/bin"
+[ -n "${CARGO_HOME:-}" ] && _ncp_path_prepend "${CARGO_HOME}/bin"
+_ncp_path_prepend "${SSH_MESH_DEV}/nix/build-deps/bin"
+_ncp_path_prepend "${SSH_MESH_DEV}/bin"
+_ncp_path_prepend "${NCP_PROFILE}/bin"
+_ncp_path_prepend "${CFS_OPT}/bin"
+_ncp_path_prepend "${CARGO_TARGET_DIR}/${NCP_MUSL_TARGET}/release"
+export PATH
+unset -f _ncp_path_prepend
+
+# Point Cargo/CC at musl-gcc when present on PATH so native C crates (zstd-sys) build statically.
 if command -v x86_64-unknown-linux-musl-gcc >/dev/null 2>&1; then
     MUSL_CC="$(command -v x86_64-unknown-linux-musl-gcc)"
     export CC_x86_64_unknown_linux_musl="${MUSL_CC}"
@@ -65,16 +87,28 @@ ncp-test() {
         --target "${NCP_MUSL_TARGET}" "$@"
 }
 
+ncp-install() {
+    mkdir -p "$(dirname "${CFS_OPT}")"
+    nix build "path:${NCP_ROOT}#nix-composefs" -o "${CFS_OPT}" "$@"
+    if [ -d "${SSH_MESH_DEV}" ]; then
+        mkdir -p "${SSH_MESH_DEV}/bin"
+        for _tool in nix-cfs cfs-sync cfs-oci; do
+            [ -x "${CFS_OPT}/bin/${_tool}" ] && ln -sfn "${CFS_OPT}/bin/${_tool}" "${SSH_MESH_DEV}/bin/${_tool}"
+        done
+        unset _tool
+    fi
+}
+
 ncp() {
-    "${NCP_TARGET}/cargo/${NCP_MUSL_TARGET}/release/nix-cfs" "$@"
+    "${CARGO_TARGET_DIR}/${NCP_MUSL_TARGET}/release/nix-cfs" "$@"
 }
 
 cfs-sync-bin() {
-    "${NCP_TARGET}/cargo/${NCP_MUSL_TARGET}/release/cfs-sync" "$@"
+    "${CARGO_TARGET_DIR}/${NCP_MUSL_TARGET}/release/cfs-sync" "$@"
 }
 
 cfs-oci-bin() {
-    "${NCP_TARGET}/cargo/${NCP_MUSL_TARGET}/release/cfs-oci" "$@"
+    "${CARGO_TARGET_DIR}/${NCP_MUSL_TARGET}/release/cfs-oci" "$@"
 }
 
 ncp-run() {

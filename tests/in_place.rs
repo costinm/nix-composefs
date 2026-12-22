@@ -123,6 +123,7 @@ fn build_in_place_nix_closure_dedup_verity_and_gc() {
             mode: BuildMode::InPlace,
             native_redirects: false,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -243,6 +244,7 @@ fn build_in_place_nix_closure_dedup_verity_and_gc() {
             mode: BuildMode::InPlace,
             native_redirects: false,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -334,6 +336,7 @@ fn build_in_place_parallel_dedup_no_races() {
             mode: BuildMode::InPlace,
             native_redirects: false,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -365,7 +368,7 @@ fn build_in_place_parallel_dedup_no_races() {
 }
 
 #[test]
-fn import_in_place_cli_preexisting_hardlinks_and_cross_fs_rejection() {
+fn commit_cli_in_place_preexisting_hardlinks_and_cross_fs_rejection() {
     let td = make_tempdir();
     let root = td.path();
     let cas = root.join("cas");
@@ -386,6 +389,7 @@ fn import_in_place_cli_preexisting_hardlinks_and_cross_fs_rejection() {
             mode: BuildMode::Copy,
             native_redirects: false,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -399,8 +403,7 @@ fn import_in_place_cli_preexisting_hardlinks_and_cross_fs_rejection() {
 
     let out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
         .args([
-            "import",
-            "--in-place",
+            "commit",
             "--cas",
             cas.to_str().unwrap(),
             src.to_str().unwrap(),
@@ -409,13 +412,14 @@ fn import_in_place_cli_preexisting_hardlinks_and_cross_fs_rejection() {
         .unwrap();
     assert!(
         out.status.success(),
-        "nix-cfs import --in-place failed: {}",
+        "nix-cfs commit failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("objects:"), "stdout: {stdout}");
     assert!(stdout.contains("in-place:"), "stdout: {stdout}");
     assert!(stdout.contains("elapsed="), "stdout: {stdout}");
+    assert!(cas.join("images/refs/tree.cfs").exists());
 
     let st1 = std::fs::metadata(src.join("a/link1.bin")).unwrap();
     let st2 = std::fs::metadata(src.join("a/link2.bin")).unwrap();
@@ -436,8 +440,7 @@ fn import_in_place_cli_preexisting_hardlinks_and_cross_fs_rejection() {
             let shm_cas = shm_td.path().join("cas");
             let cross = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
                 .args([
-                    "import",
-                    "--in-place",
+                    "commit",
                     "--cas",
                     shm_cas.to_str().unwrap(),
                     src.to_str().unwrap(),
@@ -454,6 +457,53 @@ fn import_in_place_cli_preexisting_hardlinks_and_cross_fs_rejection() {
     }
 
     restore_writable_dirs(root);
+}
+
+#[test]
+fn import_cli_leaves_source_rw_and_rejects_in_place() {
+    let td = make_tempdir();
+    let root = td.path();
+    let cas = root.join("cas");
+    let src = root.join("rw-src");
+
+    let payload = vec![0x66u8; 4096];
+    let script = format!("#!/bin/sh\n# {}\necho ok\n", "y".repeat(120)).into_bytes();
+    write_file_mode(&src.join("a/data.bin"), &payload, 0o644);
+    write_file_mode(&src.join("b/run.sh"), &script, 0o755);
+    write_file_mode(&src.join("b/inline.txt"), b"rw\n", 0o644);
+
+    let rejected = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+        .args(["import", "--in-place", "--cas", cas.to_str().unwrap(), src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success(), "`import --in-place` must be rejected");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+        .args(["import", "--cas", cas.to_str().unwrap(), src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "nix-cfs import failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(cas.join("images/refs/rw-src.cfs").exists());
+
+    let cas_obj = cas_object_path_for(&src.join("a/data.bin"), &cas);
+    let src_st = std::fs::metadata(src.join("a/data.bin")).unwrap();
+    let cas_st = std::fs::metadata(&cas_obj).unwrap();
+    assert_eq!(src_st.nlink(), 1);
+    assert_ne!(src_st.ino(), cas_st.ino());
+    assert_eq!(src_st.mode() & 0o777, 0o644);
+    assert_eq!(
+        std::fs::metadata(src.join("b/run.sh")).unwrap().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(cas_st.mode() & 0o777, 0o444);
+
+    // Source remains writable; modifying it must not mutate the CAS object.
+    std::fs::write(src.join("a/data.bin"), vec![0x99u8; 4096]).unwrap();
+    assert_eq!(std::fs::read(&cas_obj).unwrap(), payload);
 }
 
 #[test]
@@ -478,6 +528,7 @@ fn normal_build_preserves_in_place_hardlinked_object_mode() {
             mode: BuildMode::InPlace,
             native_redirects: false,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -493,6 +544,7 @@ fn normal_build_preserves_in_place_hardlinked_object_mode() {
             mode: BuildMode::Copy,
             native_redirects: false,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -541,11 +593,12 @@ fn build_cli_target_symlink_resolves_closure_and_auto_in_place() {
         &BuildOptions {
             store: src_store,
             cas: seed_cas.clone(),
-            image: "seed.composefs".into(),
+            image: "seed.cfs".into(),
             threads: 1,
             mode: BuildMode::Copy,
             native_redirects: false,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -559,8 +612,7 @@ fn build_cli_target_symlink_resolves_closure_and_auto_in_place() {
             "checkout",
             "--cas",
             seed_cas.to_str().unwrap(),
-            "--image",
-            "seed.composefs",
+            "seed.cfs",
             cli_store.to_str().unwrap(),
             "--import",
         ])
@@ -644,6 +696,36 @@ fn build_cli_target_symlink_resolves_closure_and_auto_in_place() {
         "store file nlink must not grow under --copy"
     );
 
+    // Explicit `nix-cfs commit` also commits the closure in-place (linking into commit-cas too).
+    let commit_cas = root.join("commit-cas");
+    let commit_out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+        .args([
+            "commit",
+            "--cas",
+            commit_cas.to_str().unwrap(),
+            "--store",
+            cli_store.to_str().unwrap(),
+            symlink_target.to_str().unwrap(),
+        ])
+        .env("NIX_CONFIG", &nix_cfg)
+        .output()
+        .unwrap();
+    assert!(
+        commit_out.status.success(),
+        "nix-cfs commit <symlink> failed: {}",
+        String::from_utf8_lossy(&commit_out.stderr)
+    );
+    let commit_stdout = String::from_utf8_lossy(&commit_out.stdout);
+    assert!(commit_stdout.contains("in-place:"), "stdout: {commit_stdout}");
+    assert!(commit_cas.join("images/refs/my-app.cfs").exists());
+    assert_eq!(
+        std::fs::metadata(cli_store.join(app).join("bin/wrapper"))
+            .unwrap()
+            .nlink(),
+        3,
+        "store file should now hardlink into both auto-cas and commit-cas"
+    );
+
     restore_writable_dirs(root);
 }
 
@@ -712,6 +794,7 @@ fn reflink_copy_preserves_source_and_avoids_copy_on_btrfs() {
             mode: BuildMode::Copy,
             native_redirects: false,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -732,12 +815,40 @@ fn reflink_copy_preserves_source_and_avoids_copy_on_btrfs() {
     let cas_st = std::fs::metadata(&cas_obj).unwrap();
     assert_eq!(cas_st.nlink(), 1);
     assert_eq!(cas_st.mode() & 0o777, 0o444);
+
+    let src_st = std::fs::metadata(&src_file).unwrap();
+    assert_eq!(src_st.nlink(), 1);
+    assert_eq!(src_st.mode() & 0o777, 0o644);
     assert!(
-        measure_verity_opt::<Sha256HashValue>(std::fs::File::open(&cas_obj).unwrap())
+        measure_verity_opt::<Sha256HashValue>(std::fs::File::open(&src_file).unwrap())
             .unwrap()
             .is_none(),
-        "copy/reflink mode should not enable kernel fs-verity during build"
+        "source file should remain plain writable without fs-verity in reflink/copy mode"
     );
+
+    let src_bytes = std::fs::read(&src_file).unwrap();
+    let probe_path = cas.join(".verity-probe");
+    std::fs::write(&probe_path, &src_bytes).unwrap();
+    let verity_supported = match fs_verity::enable_verity_with_retry::<Sha256HashValue>(
+        std::fs::File::open(&probe_path).unwrap(),
+    ) {
+        Ok(()) => true,
+        Err(ref e) if fs_verity::is_verity_unsupported_enable(e) => false,
+        Err(e) => panic!("probing kernel fs-verity support on {:?}: {}", probe_path, e),
+    };
+    let _ = std::fs::remove_file(&probe_path);
+
+    let measured =
+        measure_verity_opt::<Sha256HashValue>(std::fs::File::open(&cas_obj).unwrap()).unwrap();
+    if verity_supported {
+        assert_eq!(
+            measured,
+            Some(composefs::fsverity::compute_verity(&src_bytes)),
+            "copy/reflink mode should seal CAS object with kernel fs-verity when supported"
+        );
+    } else {
+        assert!(measured.is_none());
+    }
 
     // Overwriting the source file must not alter the reflinked CAS object.
     std::fs::write(&src_file, vec![0x11u8; 65536]).unwrap();
@@ -752,6 +863,7 @@ fn reflink_copy_preserves_source_and_avoids_copy_on_btrfs() {
         subpath: None,
         require_verity: false,
         register_nix_db: false,
+        force: false,
         print_nix_db: false,
         nix_store_prefix: "/nix/store".into(),
     })

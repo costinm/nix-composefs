@@ -20,8 +20,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use composefs::erofs::reader::collect_objects;
-use composefs::fsverity::{Algorithm, FsVerityHashValue, Sha256HashValue};
-use composefs::repository::read_repo_algorithm;
+use composefs::fsverity::{FsVerityHashValue, Sha256HashValue};
 use rustix::fs::{
     accessat, flock, open, openat, readlinkat, statat, unlinkat, Access, AtFlags, Dir, FileType,
     FlockOperation, Mode, OFlags,
@@ -31,7 +30,7 @@ use rustix::io::Errno;
 /// Garbage collection options.
 #[derive(Debug, Clone)]
 pub struct GcOptions {
-    /// Repository root (e.g. `/z/composefs`) or bare `objects` directory.
+    /// Repository root (e.g. `/nix/var/cfs`) or bare `objects` directory.
     pub cas: PathBuf,
     /// If true, only report what would be removed without unlinking anything.
     pub dry_run: bool,
@@ -65,15 +64,6 @@ pub fn gc(opts: &GcOptions) -> Result<GcReport> {
     )
     .with_context(|| format!("opening repository directory {:?}", opts.cas))?;
 
-    if let Some(alg) = read_repo_algorithm(&repo_fd)? {
-        if alg != Algorithm::SHA256 {
-            bail!(
-                "repository algorithm {alg} does not match expected {}",
-                Algorithm::SHA256
-            );
-        }
-    }
-
     if !opts.dry_run {
         accessat(&repo_fd, ".", Access::WRITE_OK, AtFlags::empty())
             .with_context(|| format!("repository {:?} is not writable", opts.cas))?;
@@ -88,7 +78,6 @@ pub fn gc(opts: &GcOptions) -> Result<GcReport> {
 
     let has_objects_subdir = opts.cas.join("objects").is_dir();
     let has_repo_layout = has_objects_subdir
-        || opts.cas.join("meta.json").exists()
         || opts.cas.join("images").is_dir()
         || opts.cas.join("streams").is_dir();
 
@@ -187,6 +176,7 @@ pub fn gc(opts: &GcOptions) -> Result<GcReport> {
 
             if let Some(refs_fd) = open_optional_dir(&images_fd, "refs")? {
                 walk_image_refs(
+                    &refs_fd,
                     &refs_fd,
                     "",
                     &all_images,
@@ -315,7 +305,7 @@ fn collect_erofs_bytes(data: &[u8], live: &mut HashSet<Sha256HashValue>) -> Resu
 }
 
 fn is_sidecar_bytes(name: &[u8]) -> bool {
-    name.ends_with(b".sig") || name.ends_with(b".basedir")
+    name.ends_with(b".sig")
 }
 
 fn open_optional_dir(dirfd: &OwnedFd, name: &str) -> Result<Option<OwnedFd>> {
@@ -381,7 +371,63 @@ fn is_file_locked(dirfd: &OwnedFd, filename: &CStr) -> Result<bool> {
     }
 }
 
+/// Resolve relative symlink chains inside `images/refs` (e.g. `app.cfs -> app-2.cfs -> ../<hex>`)
+/// to obtain the final target pathname leaving `refs/` (`../<hex>` or `../../objects/xx/...`).
+fn resolve_ref_symlink_target(refs_root: &OwnedFd, rel_path: &str) -> Result<Option<String>> {
+    use std::path::Component;
+
+    let mut cur_rel = PathBuf::from(rel_path);
+    for _ in 0..8 {
+        let c_cur = CString::new(cur_rel.as_os_str().as_bytes()).context("building ref path")?;
+        let st = match statat(refs_root, &c_cur, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(Errno::NOENT | Errno::NOTDIR) => return Ok(None),
+            Err(e) => {
+                return Err(e).with_context(|| format!("statting images/refs/{}", cur_rel.display()));
+            }
+        };
+        if FileType::from_raw_mode(st.st_mode) != FileType::Symlink {
+            return Ok(None);
+        }
+        let target = readlinkat(refs_root, &c_cur, [])
+            .with_context(|| format!("reading symlink images/refs/{}", cur_rel.display()))?;
+        let target_bytes = target.as_bytes();
+        let target_path = Path::new(OsStr::from_bytes(target_bytes));
+        if target_path.is_absolute() {
+            return Ok(Some(OsStr::from_bytes(target_bytes).to_string_lossy().into_owned()));
+        }
+        let joined = cur_rel
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .join(target_path);
+        let mut inside: Vec<OsString> = Vec::new();
+        let mut parents = 0usize;
+        for comp in joined.components() {
+            match comp {
+                Component::Normal(c) => inside.push(c.to_os_string()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if inside.pop().is_none() {
+                        parents += 1;
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => return Ok(None),
+            }
+        }
+        if parents > 0 || inside.is_empty() {
+            return Ok(Some(OsStr::from_bytes(target_bytes).to_string_lossy().into_owned()));
+        }
+        let next_rel: PathBuf = inside.into_iter().collect();
+        if next_rel == cur_rel {
+            return Ok(None);
+        }
+        cur_rel = next_rel;
+    }
+    Ok(None)
+}
+
 fn walk_image_refs(
+    refs_root: &OwnedFd,
     dirfd: &OwnedFd,
     rel_prefix: &str,
     all_images: &HashMap<String, Sha256HashValue>,
@@ -414,6 +460,7 @@ fn walk_image_refs(
                 )
                 .with_context(|| format!("opening images/refs/{rel_path}"))?;
                 walk_image_refs(
+                    refs_root,
                     &subfd,
                     &rel_path,
                     all_images,
@@ -423,12 +470,12 @@ fn walk_image_refs(
                 )?;
             }
             FileType::Symlink => {
-                let target = readlinkat(dirfd, filename, [])
-                    .with_context(|| format!("reading symlink images/refs/{rel_path}"))?;
-                let target_path = Path::new(OsStr::from_bytes(target.as_bytes()));
-                let mut resolved_id = Sha256HashValue::from_object_pathname(target.as_bytes()).ok();
+                let target = resolve_ref_symlink_target(refs_root, &rel_path)?;
+                let mut resolved_id = target
+                    .as_deref()
+                    .and_then(|t| Sha256HashValue::from_object_pathname(t.as_bytes()).ok());
 
-                if let Some(base) = target_path.file_name() {
+                if let Some(base) = target.as_deref().and_then(|t| Path::new(t).file_name()) {
                     let base_str = base.to_string_lossy();
                     if let Some(id) = all_images.get(base_str.as_ref()) {
                         root_image_names.insert(base_str.into_owned());
@@ -627,7 +674,7 @@ fn cleanup_dir_links(
                         }
                     }
                 }
-                // Leave regular sidecars (e.g. .sig, .db.sig, .basedir) intact.
+                // Leave regular signature sidecars (e.g. .sig, .db.sig) intact.
             }
             _ => {}
         }

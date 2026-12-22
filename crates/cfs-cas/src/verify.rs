@@ -7,12 +7,21 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, ensure, Context, Result};
 
 use cfs_sig::verify::{
-    default_efi_db_exists, parse_x509_der_or_pem, read_efi_db, verify_ed25519_digest,
-    verify_rsa_digest_with_certs, DbCert, DEFAULT_EFI_PATH,
+    default_efi_db_exists, parse_esl_certs, parse_x509_der, parse_x509_der_or_pem, read_efi_db,
+    verify_ed25519_digest, verify_rsa_digest_with_certs, DbCert, DEFAULT_EFI_PATH,
 };
 
 use crate::config::{env_bool, env_list, env_path, resolve_pub_key_b64, CfsConfig};
 use crate::store::RefBundle;
+
+/// Optional exported `db` certificate / ESL paths checked when `/sys/firmware/efi/efivars`
+/// is unavailable (e.g. exported by initrd/initos without mounting `efivarfs`).
+pub const DEFAULT_EXPORTED_DB_PATHS: &[&str] = &[
+    "/run/initos/db.crt",
+    "/run/initos/db.pem",
+    "/run/initos/db",
+    "/run/initos/db.esl",
+];
 
 /// Verification policy applied before accepting objects (`pull`, `push`, or `mount`).
 #[derive(Debug, Clone, Default)]
@@ -62,6 +71,25 @@ pub fn resolve_verify_config(
     cli_unsigned: bool,
     enforce_default_verify: bool,
 ) -> Result<VerifyConfig> {
+    resolve_verify_config_with_db_candidates(
+        cas,
+        input,
+        cfg,
+        cli_unsigned,
+        enforce_default_verify,
+        DEFAULT_EXPORTED_DB_PATHS,
+    )
+}
+
+/// Like [`resolve_verify_config`], allowing tests to supply exported `db` candidate file paths.
+pub fn resolve_verify_config_with_db_candidates<P: AsRef<Path>>(
+    cas: &Path,
+    input: &VerifyInput,
+    cfg: &CfsConfig,
+    cli_unsigned: bool,
+    enforce_default_verify: bool,
+    exported_db_candidates: &[P],
+) -> Result<VerifyConfig> {
     if cli_unsigned {
         return Ok(VerifyConfig::default());
     }
@@ -102,16 +130,110 @@ pub fn resolve_verify_config(
     if enforce_default_verify && !vcfg.is_enabled() {
         if default_efi_db_exists(efi_path.as_deref()) {
             vcfg.verify_db = true;
+        } else if let Some(exported) = find_existing_file(exported_db_candidates) {
+            vcfg.certs.push(exported);
         } else {
             let cfg_path = CfsConfig::path_for_cas(cas);
             bail!(
-                "no signing key configured for verification (UEFI db absent at {:?}; configure `pub_key`/`cert`/`verify_db` in {:?}, pass `--pub-key`/`--cert`/`--verify-db`, or pass `--unsigned` for dev/unverified pull)",
+                "no signing key configured for verification (UEFI db absent at {:?}; configure `pub_key`/`cert`/`verify_db` in {:?}, export a db cert under `/run/initos/`, pass `--pub-key`/`--cert`/`--verify-db`, or pass `--unsigned` for dev/unverified pull)",
                 efi_path.as_deref().unwrap_or_else(|| Path::new(DEFAULT_EFI_PATH)),
                 cfg_path
             );
         }
+    } else if vcfg.verify_db
+        && vcfg.efi_path.is_none()
+        && !default_efi_db_exists(None)
+    {
+        if let Some(exported) = find_existing_file(exported_db_candidates) {
+            vcfg.verify_db = false;
+            vcfg.certs.push(exported);
+        }
     }
     Ok(vcfg)
+}
+
+/// Resolve signature verification policy for `--restricted` service mode, ignoring `CFS_*`
+/// env vars while supporting `<cas>/config`, UEFI `db`, and optional exported `/run/initos/db*` files.
+pub fn resolve_restricted_verify_config(cas: &Path, cfg: &CfsConfig) -> Result<VerifyConfig> {
+    let mut verify = VerifyConfig {
+        pub_key_b64: None,
+        pub_keys_b64: cfg.pub_keys.clone(),
+        verify_db: cfg.verify_db.unwrap_or(false),
+        efi_path: cfg.efi_path.clone(),
+        certs: cfg.certs.clone(),
+    };
+    if !verify.is_enabled() {
+        if default_efi_db_exists(verify.efi_path.as_deref()) {
+            verify.verify_db = true;
+        } else if let Some(exported) = find_existing_file(DEFAULT_EXPORTED_DB_PATHS) {
+            verify.certs.push(exported);
+        } else {
+            bail!(
+                "no signing key configured for restricted operation (UEFI db absent at {:?}; configure `pub_key`/`cert`/`verify_db` in {:?})",
+                verify
+                    .efi_path
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new(DEFAULT_EFI_PATH)),
+                cas.join("config")
+            );
+        }
+    } else if verify.verify_db
+        && verify.efi_path.is_none()
+        && !default_efi_db_exists(None)
+    {
+        if let Some(exported) = find_existing_file(DEFAULT_EXPORTED_DB_PATHS) {
+            verify.verify_db = false;
+            verify.certs.push(exported);
+        }
+    }
+    Ok(verify)
+}
+
+fn find_existing_file<P: AsRef<Path>>(candidates: &[P]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .map(|p| p.as_ref())
+        .find(|p| p.is_file())
+        .map(Path::to_path_buf)
+}
+
+/// Load X.509 certificate(s) from a single DER cert, PEM bundle, or raw UEFI ESL file.
+fn load_certs_from_file(path: &Path) -> Result<Vec<DbCert>> {
+    let bytes = fs::read(path).with_context(|| format!("reading X.509 certificate {:?}", path))?;
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        if text.contains("-----BEGIN CERTIFICATE-----") {
+            let mut certs = Vec::new();
+            let mut rest = text;
+            while let Some(start) = rest.find("-----BEGIN CERTIFICATE-----") {
+                let block_and_tail = &rest[start..];
+                let Some(end_rel) = block_and_tail.find("-----END CERTIFICATE-----") else {
+                    bail!("unterminated PEM CERTIFICATE block in {:?}", path);
+                };
+                let block_end = start + end_rel + "-----END CERTIFICATE-----".len();
+                certs.push(
+                    parse_x509_der_or_pem(rest[start..block_end].as_bytes())
+                        .with_context(|| format!("parsing PEM X.509 certificate in {:?}", path))?,
+                );
+                rest = &rest[block_end..];
+            }
+            ensure!(!certs.is_empty(), "no PEM certificates found in {:?}", path);
+            return Ok(certs);
+        }
+    }
+    if let Ok(cert) = parse_x509_der(&bytes) {
+        return Ok(vec![cert]);
+    }
+    let esl_certs: Vec<DbCert> = parse_esl_certs(&bytes)
+        .with_context(|| format!("parsing X.509 certificate or ESL {:?}", path))?
+        .into_iter()
+        .filter(|c| !c.rsa_pkcs1_der.is_empty())
+        .collect();
+    ensure!(
+        !esl_certs.is_empty(),
+        "no X.509 RSA certificates found in {:?}",
+        path
+    );
+    Ok(esl_certs)
 }
 
 /// Run all configured verification checks against `bundle`.
@@ -153,12 +275,7 @@ pub fn verify_bundle(cfg: &VerifyConfig, bundle: &RefBundle) -> Result<()> {
     if !cfg.certs.is_empty() {
         let mut certs = Vec::with_capacity(cfg.certs.len());
         for path in &cfg.certs {
-            let bytes = fs::read(path)
-                .with_context(|| format!("reading X.509 certificate {:?}", path))?;
-            certs.push(
-                parse_x509_der_or_pem(&bytes)
-                    .with_context(|| format!("parsing X.509 certificate {:?}", path))?,
-            );
+            certs.extend(load_certs_from_file(path)?);
         }
         verify_rsa_certs(&bundle.digest, bundle, &certs, true)
             .context("X.509 certificate signature verification failed")?;

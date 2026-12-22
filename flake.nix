@@ -55,7 +55,9 @@
           install -Dm644 "${./lib/systemd/system}/cfs-mount@.service" "$out/lib/systemd/system/cfs-mount@.service"
           substituteInPlace "$out/lib/systemd/system/cfs-mount@.service" \
             --replace-fail '/usr/bin/cfs-sync' "$out/bin/cfs-sync"
+          install -Dm644 ${./etc/mesh-init/cfs.toml} "$out/etc/mesh-init/cfs.toml"
           install -Dm644 ${./etc/mesh-init/cfs-mount.toml} "$out/etc/mesh-init/cfs-mount.toml"
+          install -Dm644 ${./etc/mesh-init/cfs-mount-all.toml} "$out/etc/mesh-init/cfs-mount-all.toml"
           install -Dm644 ${./etc/mesh-init/cfs-oci.toml} "$out/etc/mesh-init/cfs-oci.toml"
           install -Dm644 ${./etc/mesh-init/cfs-sync.toml} "$out/etc/mesh-init/cfs-sync.toml"
         '';

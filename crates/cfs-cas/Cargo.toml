@@ -2,25 +2,26 @@
 name = "cfs-cas"
 version = "0.1.0"
 edition = "2021"
-description = "OpenSSL-free CFS/EROFS CAS store, fs-verity, fval index, signing, verification, and kernel mounting"
+description = "OpenSSL-free CFS/EROFS CAS store, fs-verity, optional redb build index, signing, verification, and kernel mounting"
 license = "MIT"
 
 [features]
 default = []
+index = ["dep:redb"]
 mount = ["dep:mnt-rt"]
 
 [dependencies]
 anyhow = { version = "1", default-features = false }
 base64 = { version = "0.22", features = ["std"] }
 cfs-sig = { path = "../cfs-sig", features = ["sign"] }
-composefs = { path = "../composefs", default-features = false, features = ["repository"] }
+composefs = { path = "../composefs", default-features = false }
 fs-verity = { path = "../fs-verity", features = ["merkle", "ioctl"] }
-fval = { git = "https://github.com/costinm/fval", default-features = false, features = ["alloc"] }
 hex = "0.4"
 mnt-rt = { path = "../mnt-rt", optional = true }
+redb = { version = "5.0.1", optional = true }
 rustix = { version = "1", default-features = false, features = ["fs", "process", "std"] }
-tempfile = "3"
 
 [dev-dependencies]
 ed25519-dalek = { version = "2", features = ["std", "rand_core"] }
 rand = "0.8"
+tempfile = "3"

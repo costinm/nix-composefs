@@ -1,11 +1,20 @@
+# Read-only OCI Distribution server over composefs CAS (socket-activated via mesh-init).
+# Default-deny filesystem: / RO, /home+/root+/run/user masked, /nix and /opt RO,
+# with ONLY /nix/var/cfs/cache/oci re-opened read-write for OCI layer caching.
 [Service]
-ExecStart = "cfs-oci serve"
+ExecStart = "/opt/cfs/bin/cfs-oci serve"
+WorkingDirectory = "/nix/var/cfs"
 User = "cfs"
 Group = "cfs"
 Restart = "no"
 NoNewPrivileges = true
 CapabilityBoundingSet = []
+ProtectSystem = "strict"
 ProtectHome = "true"
+PrivateTmp = true
+PrivateDevices = true
+PrivateNetwork = true
+ReadWritePaths = ["/nix/var/cfs/cache/oci"]
 
 [Resources]
 MemoryMax = "256M"
@@ -15,5 +24,5 @@ Accept = true
 
 [[Socket.Listen]]
 Type = "stream"
-Address = "127.0.0.1:5000"
-Name = "oci"
+Address = "[::]:15031"
+Name = "cfs-oci"

@@ -103,6 +103,7 @@ fn pull_reuses_layers_across_updates_gc_and_restart() {
         mode: BuildMode::Copy,
         native_redirects: false,
         verify_existing: false,
+        ..Default::default()
     };
     fs::create_dir(&source).unwrap();
     fs::write(source.join("keep"), vec![1; 4096]).unwrap();
@@ -255,6 +256,7 @@ fn historical_tags_consolidate_changes_against_the_selected_manifest() {
         mode: BuildMode::Copy,
         native_redirects: false,
         verify_existing: false,
+        ..Default::default()
     };
     fs::create_dir(&source).unwrap();
     fs::write(source.join("keep"), vec![1; 4096]).unwrap();
@@ -404,6 +406,7 @@ fn unservable_refs_and_objects_do_not_publish_broken_manifests() {
         mode: BuildMode::Copy,
         native_redirects: false,
         verify_existing: false,
+        ..Default::default()
     };
     fs::create_dir(&source).unwrap();
     fs::write(source.join("object"), vec![1; 4096]).unwrap();
@@ -413,7 +416,7 @@ fn unservable_refs_and_objects_do_not_publish_broken_manifests() {
     let bytes = fs::read(&image).unwrap();
     fs::remove_file(&image).unwrap();
     fs::write(&image, &bytes).unwrap();
-    for suffix in ["sig", "db.sig", "basedir"] {
+    for suffix in ["sig", "db.sig"] {
         fs::write(
             image.with_file_name(format!("firmware.erofs.{suffix}")),
             b"sidecar",
@@ -432,7 +435,6 @@ fn unservable_refs_and_objects_do_not_publish_broken_manifests() {
             "devices/firmware.erofs/extra",
             "devices/firmware.erofs.sig",
             "devices/firmware.erofs.db.sig",
-            "devices/firmware.erofs.basedir",
             "does-not-exist",
             "nested/missing.cfs",
         ] {
@@ -550,6 +552,7 @@ fn chained_historical_pulls_repack_and_cache_pruning_keeps_current_manifests() {
         mode: BuildMode::Copy,
         native_redirects: false,
         verify_existing: false,
+        ..Default::default()
     };
     fs::create_dir(&source).unwrap();
     fs::write(source.join("object-0"), vec![0; 128]).unwrap();

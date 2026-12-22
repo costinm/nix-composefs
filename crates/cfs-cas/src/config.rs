@@ -5,11 +5,53 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, Context, Result};
 use base64::Engine;
 
 pub const DEFAULT_CAS_DIR: &str = "/nix/var/cfs";
 pub const DEFAULT_IMAGE_SUFFIX: &str = ".cfs";
+
+fn dir_has_signing_key(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    for name in ["db.key", "image_key.pem", "image_key.raw", "builder.key"] {
+        if dir.join(name).is_file() {
+            return true;
+        }
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() && path.join("db.key").is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve the default signing keys directory when no CLI/env/config override is set.
+///
+/// Checks in order:
+/// 1. `$XDG_CONFIG_HOME/initos/signing`
+/// 2. `$HOME/.config/initos/signing`
+/// 3. `/var/run/secrets/uefi-keys`
+///
+/// Returns the first directory that contains recognizable signing keys.
+pub fn default_sign_keys_dir() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(xdg) = env_path(&["XDG_CONFIG_HOME"]) {
+        candidates.push(xdg.join("initos/signing"));
+    }
+    if let Some(home) = env_path(&["HOME"]) {
+        candidates.push(home.join(".config/initos/signing"));
+    }
+    candidates.push(PathBuf::from("/var/run/secrets/uefi-keys"));
+
+    candidates.into_iter().find(|dir| dir_has_signing_key(dir))
+}
 
 /// Parsed settings from `<cas>/config` (or `$CFS_CONFIG`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -24,8 +66,8 @@ pub struct CfsConfig {
     pub db_cert: Option<PathBuf>,
     pub builder_key: Option<PathBuf>,
     pub builder_pub: Option<PathBuf>,
+    pub ssh_cmd: Option<String>,
     pub ssh_opts: Vec<String>,
-    pub insecure: Option<bool>,
     pub unsigned: Option<bool>,
 }
 
@@ -40,106 +82,27 @@ pub struct InitConfigOverrides {
     pub builder_pub: Option<PathBuf>,
 }
 
-/// Resolve the CAS root from CLI `--cas`, `$CFS_CAS`, `$COMPOSEFS_CAS`, or `/nix/var/cfs`.
+/// Resolve the CAS root from CLI `--cas`, `$CFS_CAS`, or `/nix/var/cfs`.
 pub fn resolve_cas_dir(cli_cas: Option<PathBuf>) -> PathBuf {
     cli_cas
-        .or_else(|| env_path(&["CFS_CAS", "COMPOSEFS_CAS"]))
+        .or_else(|| env_path(&["CFS_CAS"]))
         .unwrap_or_else(|| PathBuf::from(DEFAULT_CAS_DIR))
 }
 
 /// Append `.cfs` if `name` does not already carry a composefs/EROFS suffix.
 pub fn normalize_ref_name(name: &str) -> String {
-    if name.ends_with(".cfs") || name.ends_with(".composefs") || name.ends_with(".erofs") {
+    if name.ends_with(".cfs") || name.ends_with(".erofs") {
         name.to_owned()
     } else {
         format!("{name}{DEFAULT_IMAGE_SUFFIX}")
     }
 }
 
-/// Strip `.cfs`, `.composefs`, or `.erofs` suffix when deriving a short image name.
+/// Strip `.cfs` or `.erofs` suffix when deriving a short image name.
 pub fn ref_stem(name: &str) -> &str {
     name.strip_suffix(".cfs")
-        .or_else(|| name.strip_suffix(".composefs"))
         .or_else(|| name.strip_suffix(".erofs"))
         .unwrap_or(name)
-}
-
-/// Return `true` when `spec` starts with an explicit OCI transport scheme.
-pub fn has_oci_scheme(spec: &str) -> bool {
-    spec.starts_with("ocidir://")
-        || spec.starts_with("http://")
-        || spec.starts_with("https://")
-        || spec.starts_with("oci://")
-        || spec.starts_with("oci+http://")
-        || spec.starts_with("oci+https://")
-        || spec.starts_with("docker://")
-}
-
-/// Return `true` when `spec` looks like `<host.domain[:port]>/<path>` or `<host:port>/<path>`.
-pub fn is_bare_oci_base(spec: &str) -> bool {
-    if spec.starts_with('/')
-        || spec.starts_with("./")
-        || spec.starts_with("../")
-        || spec.contains("://")
-    {
-        return false;
-    }
-    let Some((head, tail)) = spec.split_once('/') else {
-        return false;
-    };
-    !head.is_empty()
-        && !tail.is_empty()
-        && !head.contains('@')
-        && !head.ends_with(':')
-        && (head.contains('.') || head.contains(':'))
-}
-
-/// Return `true` when `spec` is an OCI remote base (explicit scheme or bare host/prefix).
-pub fn is_oci_remote(spec: &str) -> bool {
-    has_oci_scheme(spec) || is_bare_oci_base(spec)
-}
-
-/// Normalize an OCI `<image>[:tag]` ref name, preserving the `:tag` suffix.
-pub fn normalize_oci_image_spec(spec: &str) -> String {
-    if let Some((name, tag)) = spec.rsplit_once(':') {
-        if !tag.is_empty() && !tag.contains('/') {
-            return format!("{}:{tag}", normalize_ref_name(name));
-        }
-    }
-    normalize_ref_name(spec)
-}
-
-/// Split an OCI pull target `<base>/<image>[:tag]` into `(base, normalized_image)`.
-///
-/// When `allow_root_bare_host` is `false`, a bare two-segment spec such as
-/// `host.example/app` returns `Ok(None)` so `cfs-sync` can treat it as SSH
-/// while three-or-more-segment bare specs (`ghcr.io/org/app`) and explicit
-/// OCI schemes (`ocidir://`, `oci://`, `http(s)://`, `docker://`) still parse as OCI.
-pub fn split_oci_target(
-    spec: &str,
-    allow_root_bare_host: bool,
-) -> Result<Option<(String, String)>> {
-    if has_oci_scheme(spec) {
-        let (base, ref_part) = spec.rsplit_once('/').with_context(|| {
-            format!("OCI target {spec:?} must include an image name (`<base>/<image>[:tag]`)")
-        })?;
-        ensure!(
-            !ref_part.is_empty() && !base.ends_with(":/") && base != "ocidir://",
-            "OCI target {spec:?} must include an image name (`<base>/<image>[:tag]`)"
-        );
-        return Ok(Some((base.to_owned(), normalize_oci_image_spec(ref_part))));
-    }
-    if is_bare_oci_base(spec) {
-        let (base, ref_part) = spec.rsplit_once('/').expect("checked `/`");
-        if allow_root_bare_host || is_bare_oci_base(base) {
-            ensure!(
-                !ref_part.is_empty(),
-                "OCI target {spec:?} must include an image name (`<base>/<image>[:tag]`)"
-            );
-            return Ok(Some((base.to_owned(), normalize_oci_image_spec(ref_part))));
-        }
-    }
-    Ok(None)
 }
 
 pub fn env_string(names: &[&str]) -> Option<String> {
@@ -286,12 +249,8 @@ impl CfsConfig {
                 "db_cert" => cfg.db_cert = Some(PathBuf::from(val)),
                 "builder_key" => cfg.builder_key = Some(PathBuf::from(val)),
                 "builder_pub" => cfg.builder_pub = Some(PathBuf::from(val)),
+                "ssh_cmd" => cfg.ssh_cmd = Some(val),
                 "ssh_opt" => cfg.ssh_opts.extend(split_words(&val)),
-                "insecure" => {
-                    cfg.insecure = Some(parse_bool(&val).with_context(|| {
-                        format!("{}:{}: invalid `insecure`", path_hint.display(), line_no)
-                    })?);
-                }
                 "unsigned" => {
                     cfg.unsigned = Some(parse_bool(&val).with_context(|| {
                         format!("{}:{}: invalid `unsigned`", path_hint.display(), line_no)
@@ -355,7 +314,9 @@ pub fn ensure_default_config(
     content.push_str("# efi_path = /sys/firmware/efi/efivars\n");
     match &overrides.sign_keys {
         Some(d) => content.push_str(&format!("sign_keys = {}\n", d.display())),
-        None => content.push_str("# sign_keys = /var/run/secrets/uefi-keys\n"),
+        None => content.push_str(
+            "# sign_keys = /path/to/keys  # default: ~/.config/initos/signing, then /var/run/secrets/uefi-keys\n",
+        ),
     }
     match &overrides.builder_key {
         Some(p) => content.push_str(&format!("builder_key = {}\n", p.display())),
@@ -402,7 +363,7 @@ fn unquote_value(raw: &str) -> String {
     trimmed.to_owned()
 }
 
-fn split_words(input: &str) -> Vec<String> {
+pub fn split_words(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
@@ -423,43 +384,4 @@ fn split_words(input: &str) -> Vec<String> {
         out.push(cur);
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn oci_target_splitting_handles_schemes_and_bare_hosts() {
-        assert_eq!(
-            split_oci_target("ocidir:///srv/layout/app", false).unwrap(),
-            Some(("ocidir:///srv/layout".into(), "app.cfs".into()))
-        );
-        assert_eq!(
-            split_oci_target("ocidir:///srv/layout/app.cfs:v2", true).unwrap(),
-            Some(("ocidir:///srv/layout".into(), "app.cfs:v2".into()))
-        );
-        assert!(split_oci_target("ocidir:///app", true).is_err());
-        assert!(split_oci_target("https://example.com/", false).is_err());
-
-        assert_eq!(
-            split_oci_target("ghcr.io/org/app", false).unwrap(),
-            Some(("ghcr.io/org".into(), "app.cfs".into()))
-        );
-        assert_eq!(split_oci_target("builder.example/app", false).unwrap(), None);
-        assert_eq!(
-            split_oci_target("builder.example/app", true).unwrap(),
-            Some(("builder.example".into(), "app.cfs".into()))
-        );
-        for non_oci in [
-            "ssh://host",
-            "ssh://host/app",
-            "tcp://127.0.0.1:4567/app",
-            "unix:///run/cfs.sock",
-        ] {
-            assert!(!is_oci_remote(non_oci), "{non_oci}");
-            assert_eq!(split_oci_target(non_oci, false).unwrap(), None, "{non_oci}");
-            assert_eq!(split_oci_target(non_oci, true).unwrap(), None, "{non_oci}");
-        }
-    }
 }

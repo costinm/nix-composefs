@@ -13,28 +13,29 @@ path = "src/main.rs"
 [dependencies]
 anyhow = { version = "1", default-features = false }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-clap = { version = "4", features = ["derive"] }
-cfs-cas = { path = "../cfs-cas" }
-cfs-oci-pull = { path = "../cfs-oci-pull" }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+cfs-cas = { path = "../cfs-cas", features = ["index"] }
 cfs-sig = { path = "../cfs-sig", features = ["sign"] }
 fs-verity = { path = "../fs-verity", features = ["merkle", "ioctl"] }
 hex = "0.4"
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
+sha2 = { version = "0.10", features = ["std"] }
 tar = { version = "0.4", default-features = false }
+tempfile = "3"
 time = { version = "0.3", features = ["macros", "parsing"] }
 tokio = { version = "1", default-features = false, features = ["io-std", "rt-multi-thread", "sync", "net", "time"] }
 tokio-stream = "0.1"
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["fs"] }
+zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 base64 = { version = "0.22", features = ["std"] }
+composefs = { path = "../composefs", default-features = false }
 ed25519-dalek = { version = "2", features = ["std", "rand_core"] }
 nix-composefs = { path = "../.." }
 rand = "0.8"
 rsa = { version = "0.9.6", default-features = false }
-tempfile = "3"
 x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }

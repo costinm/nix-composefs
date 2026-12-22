@@ -12,7 +12,11 @@ use std::{
     mem::MaybeUninit,
     os::unix::ffi::OsStrExt,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{SyncSender, sync_channel},
+    },
     thread::available_parallelism,
 };
 
@@ -24,9 +28,6 @@ use rustix::{
         mkdirat, open, openat, readlinkat,
     },
 };
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
-use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use zerocopy::IntoBytes;
 
 use crate::{
@@ -134,8 +135,8 @@ pub trait ObjectStore<ObjectID: FsVerityHashValue>: Send + Sync {
     /// and the existing digest is returned.
     fn ensure_object_from_fd(&self, fd: OwnedFd, size: u64) -> Result<ObjectID>;
 
-    /// Return a semaphore that gates concurrent object writes.
-    fn write_semaphore(&self) -> Arc<Semaphore>;
+    /// Return the maximum number of concurrent object writes permitted.
+    fn concurrency(&self) -> usize;
 }
 
 /// C-compatible flat digest store (`<store>/XX/DIGEST`).
@@ -149,7 +150,7 @@ pub trait ObjectStore<ObjectID: FsVerityHashValue>: Send + Sync {
 pub struct FlatDigestStore {
     /// Open directory fd for the store root.
     root: Arc<OwnedFd>,
-    semaphore: Arc<Semaphore>,
+    concurrency: usize,
     verify_existing: bool,
 }
 
@@ -180,7 +181,7 @@ impl FlatDigestStore {
 
         Ok(Self {
             root: Arc::new(root),
-            semaphore: Arc::new(Semaphore::new(concurrency)),
+            concurrency: concurrency.max(1),
             verify_existing: false,
         })
     }
@@ -294,8 +295,8 @@ impl<ObjectID: FsVerityDigest> ObjectStore<ObjectID> for FlatDigestStore {
         Ok(id)
     }
 
-    fn write_semaphore(&self) -> Arc<Semaphore> {
-        self.semaphore.clone()
+    fn concurrency(&self) -> usize {
+        self.concurrency
     }
 }
 
@@ -430,13 +431,14 @@ enum PendingFile {
     External { inode_key: FileDevIno, size: u64 },
 }
 
-/// Sends large-file descriptors for concurrent async processing.
+/// Sends large-file descriptors for concurrent worker processing.
 ///
-/// During the synchronous scan phase, large files are sent over a
+/// During the synchronous scan phase, large files are sent over a bounded
 /// channel as they're discovered, allowing verity computation to
 /// begin while the scan is still running.
 struct ChannelHandler {
-    tx: tokio::sync::mpsc::Sender<(FileDevIno, OwnedFd, u64)>,
+    tx: SyncSender<(FileDevIno, OwnedFd, u64)>,
+    cancelled: Arc<AtomicBool>,
 }
 
 /// Walks a directory tree synchronously, collecting metadata and recording
@@ -599,14 +601,16 @@ impl FilesystemScanner {
             FileType::RegularFile => {
                 let file_size = u64::try_from(buf.st_size).context("size overflow")?;
                 if file_size > self.inline_max as u64 {
-                    // Large file: record for deferred async processing
+                    // Large file: record for deferred worker processing.
+                    if self.handler.cancelled.load(Ordering::Relaxed) {
+                        anyhow::bail!("verity worker aborted");
+                    }
                     let key = FileDevIno {
                         dev: buf.st_dev,
                         ino: buf.st_ino,
                     };
-                    // Ignore send errors — the receiver may have been
-                    // dropped if the async side hit an error and cancelled.
-                    let _ = self.handler.tx.blocking_send((key, fd, file_size));
+                    // Ignore send errors — workers drain until channel close.
+                    let _ = self.handler.tx.send((key, fd, file_size));
                     generic_tree::LeafContent::Regular(PendingFile::External {
                         inode_key: key,
                         size: file_size,
@@ -689,9 +693,9 @@ pub struct ReadFilesystemOpts<ObjectID: FsVerityHashValue> {
     /// Object store to use for storing file content. When `None`, fsverity
     /// digests are computed without writing to disk.
     pub store: Option<Arc<dyn ObjectStore<ObjectID>>>,
-    /// Override the default concurrency limit. When `None`, the semaphore is
+    /// Override the default concurrency limit. When `None`, the worker count is
     /// derived from the store (if any) or from [`available_parallelism`].
-    pub semaphore: Option<Arc<Semaphore>>,
+    pub concurrency: Option<usize>,
     /// Controls how hard links are handled during the scan.
     pub hardlinks: HardlinkBehavior,
     /// Regular files up to this byte size are embedded inline in the EROFS tree
@@ -703,7 +707,7 @@ impl<ObjectID: FsVerityHashValue> std::fmt::Debug for ReadFilesystemOpts<ObjectI
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReadFilesystemOpts")
             .field("store", &self.store.as_ref().map(|_| "<store>"))
-            .field("semaphore", &self.semaphore)
+            .field("concurrency", &self.concurrency)
             .field("hardlinks", &self.hardlinks)
             .field("inline_max", &self.inline_max)
             .finish()
@@ -714,7 +718,7 @@ impl<ObjectID: FsVerityHashValue> Default for ReadFilesystemOpts<ObjectID> {
     fn default() -> Self {
         Self {
             store: None,
-            semaphore: None,
+            concurrency: None,
             hardlinks: HardlinkBehavior::Tracked,
             inline_max: INLINE_CONTENT_MAX_V0,
         }
@@ -727,7 +731,7 @@ impl<ObjectID: FsVerityHashValue> Default for ReadFilesystemOpts<ObjectID> {
 /// Supply an [`ObjectStore`] (e.g. [`FlatDigestStore`]) in [`ReadFilesystemOpts`]
 /// to store external objects while scanning, or leave `store` as `None` to
 /// compute fs-verity digests without writing to disk.
-pub async fn read_filesystem_with_opts<ObjectID: FsVerityDigest>(
+pub fn read_filesystem_with_opts<ObjectID: FsVerityDigest>(
     dirfd: OwnedFd,
     path: PathBuf,
     opts: ReadFilesystemOpts<ObjectID>,
@@ -736,115 +740,120 @@ pub async fn read_filesystem_with_opts<ObjectID: FsVerityDigest>(
         dirfd,
         path,
         opts.store,
-        opts.semaphore,
+        opts.concurrency,
         opts.hardlinks,
         opts.inline_max,
     )
-    .await
 }
 
-async fn read_filesystem_impl<ObjectID: FsVerityDigest>(
+fn read_filesystem_impl<ObjectID: FsVerityDigest>(
     dirfd: OwnedFd,
     path: PathBuf,
     store: Option<Arc<dyn ObjectStore<ObjectID>>>,
-    semaphore_override: Option<Arc<Semaphore>>,
+    concurrency_override: Option<usize>,
     hardlinks: HardlinkBehavior,
     inline_max: usize,
 ) -> Result<FileSystem<ObjectID>> {
-    let semaphore = semaphore_override.unwrap_or_else(|| {
-        store
-            .as_ref()
-            .map(|s| s.write_semaphore())
-            .unwrap_or_else(|| {
-                let n = available_parallelism().map(|n| n.get()).unwrap_or(4);
-                Arc::new(Semaphore::new(n))
-            })
-    });
+    let workers = concurrency_override
+        .or_else(|| store.as_ref().map(|s| s.concurrency()))
+        .unwrap_or_else(|| available_parallelism().map(|n| n.get()).unwrap_or(4))
+        .max(1);
 
-    // Channel for streaming work items from the scan thread to the
-    // async runtime. The scan sends (key, fd, size) as files are
-    // discovered; the async side spawns verity tasks immediately.
-    // The channel bound limits how far the scan can race ahead of
-    // verity processing, providing natural backpressure.
-    let (tx, rx) =
-        tokio::sync::mpsc::channel::<(FileDevIno, OwnedFd, u64)>(semaphore.available_permits());
+    // Bounded channel provides natural backpressure between the directory scan
+    // and worker threads hashing/storing large files.
+    let (tx, rx) = sync_channel::<(FileDevIno, OwnedFd, u64)>(workers.saturating_mul(2).max(2));
+    let rx = Mutex::new(rx);
+    let cancelled = Arc::new(AtomicBool::new(false));
 
-    /// Result from a task in the join set — either the scan completed
-    /// or a verity computation finished.
-    enum TaskResult<ObjectID> {
-        Scan(generic_tree::FileSystem<PendingFile>),
-        Verity(FileDevIno, ObjectID),
-    }
-
-    // All work goes into a single JoinSet for structured concurrency.
-    let mut tasks: JoinSet<Result<TaskResult<ObjectID>>> = JoinSet::new();
-
-    // Scan the directory tree on a blocking thread, streaming work
-    // items over the channel as files are discovered.
-    tasks.spawn_blocking(move || {
-        let handler = ChannelHandler { tx };
-        let mut scanner = FilesystemScanner::new(handler, hardlinks, inline_max);
-        let fs = scanner
-            .scan(&dirfd, path.as_os_str())
-            .with_context(|| format!("Async reading filesystem from {}", path.display()))?;
-        // Drop the sender so the receiver sees the channel close.
-        drop(scanner.handler);
-        Ok(TaskResult::Scan(fs))
-    });
-
-    // Map the channel into a stream that acquires a semaphore permit
-    // for each item, gating concurrency before we spawn blocking work.
-    let items = ReceiverStream::new(rx).then(|item| {
-        let sem = semaphore.clone();
-        async move {
-            let permit = sem.acquire_owned().await.unwrap();
-            (item, permit)
-        }
-    });
-    tokio::pin!(items);
-
-    // Spawn verity tasks as work items arrive from the scan,
-    // and collect results from completed tasks — all concurrently.
-    let mut results = HashMap::new();
-    let mut pending_fs = None;
-    let mut items_open = true;
-    loop {
-        tokio::select! {
-            item = items.next(), if items_open => {
-                match item {
-                    Some(((key, fd, size), permit)) => {
-                        let store = store.clone();
-                        tasks.spawn_blocking(move || {
-                            let _permit = permit;
-                            let id = if let Some(store) = store {
-                                store.ensure_object_from_fd(fd, size)?
-                            } else {
-                                crate::fsverity::compute_verity_from_fd::<ObjectID>(&fd, Some(size))
-                                    .context("Computing verity digest")?
-                            };
-                            Ok(TaskResult::Verity(key, id))
-                        });
+    let (scan_res, worker_res): (Result<generic_tree::FileSystem<PendingFile>>, Result<HashMap<FileDevIno, ObjectID>>) =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let rx_ref = &rx;
+                let store_ref = store.as_ref();
+                let cancelled_ref = &cancelled;
+                handles.push(scope.spawn(move || {
+                    let mut local: Vec<(FileDevIno, ObjectID)> = Vec::new();
+                    let mut first_err: Option<anyhow::Error> = None;
+                    loop {
+                        let item = {
+                            let guard = rx_ref.lock().expect("scanner receiver mutex poisoned");
+                            guard.recv()
+                        };
+                        let Ok((key, fd, size)) = item else {
+                            break;
+                        };
+                        if cancelled_ref.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let res = if let Some(store) = store_ref {
+                            store.ensure_object_from_fd(fd, size)
+                        } else {
+                            crate::fsverity::compute_verity_from_fd::<ObjectID>(&fd, Some(size))
+                                .context("Computing verity digest")
+                        };
+                        match res {
+                            Ok(id) => local.push((key, id)),
+                            Err(e) => {
+                                cancelled_ref.store(true, Ordering::Relaxed);
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                            }
+                        }
                     }
-                    None => items_open = false,
+                    match first_err {
+                        Some(e) => Err(e),
+                        None => Ok(local),
+                    }
+                }));
+            }
+
+            // Drop `scanner` (and `tx`) before joining workers even on error.
+            let scan_res = {
+                let handler = ChannelHandler {
+                    tx,
+                    cancelled: Arc::clone(&cancelled),
+                };
+                let mut scanner = FilesystemScanner::new(handler, hardlinks, inline_max);
+                scanner
+                    .scan(&dirfd, path.as_os_str())
+                    .with_context(|| format!("Reading filesystem from {}", path.display()))
+            };
+            if scan_res.is_err() {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+
+            let mut results = HashMap::new();
+            let mut first_worker_err: Option<anyhow::Error> = None;
+            for handle in handles {
+                let worker_out = handle.join().expect("verity worker thread panicked");
+                match worker_out {
+                    Ok(items) => {
+                        if first_worker_err.is_none() {
+                            results.extend(items);
+                        }
+                    }
+                    Err(e) => {
+                        if first_worker_err.is_none() {
+                            first_worker_err = Some(e);
+                        }
+                    }
                 }
             }
-            result = tasks.join_next(), if !tasks.is_empty() => {
-                match result.expect("JoinSet not empty")?? {
-                    TaskResult::Scan(fs) => {
-                        assert!(pending_fs.is_none(), "scan task completed twice");
-                        pending_fs = Some(fs);
-                    }
-                    TaskResult::Verity(key, id) => { results.insert(key, id); }
-                }
-            }
-            else => break,
-        }
-    }
+
+            let worker_res = match first_worker_err {
+                Some(e) => Err(e),
+                None => Ok(results),
+            };
+            (scan_res, worker_res)
+        });
+
+    let results = worker_res?;
+    let pending_fs = scan_res?;
 
     // Resolve PendingFile -> RegularFile using the computed verity digests.
-    let fs = pending_fs
-        .expect("scan task completed")
-        .try_map_regular(|pf| resolve_pending_file(pf, &results))?;
+    let fs = pending_fs.try_map_regular(|pf| resolve_pending_file(pf, &results))?;
     debug_assert!(
         fs.fsck().is_ok(),
         "read_filesystem produced invalid filesystem"
@@ -1031,8 +1040,8 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn test_read_filesystem_custom_inline_max() -> Result<()> {
+    #[test]
+    fn test_read_filesystem_custom_inline_max() -> Result<()> {
         use crate::{
             erofs::{
                 reader::Image,
@@ -1060,8 +1069,7 @@ mod tests {
                 inline_max: usize::MAX,
                 ..Default::default()
             },
-        )
-        .await?;
+        )?;
 
         let bid = fs.root.leaf_id(OsStr::new("big.bin"))?;
         match &fs.leaf(bid).content {

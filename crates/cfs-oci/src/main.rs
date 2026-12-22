@@ -11,12 +11,16 @@ use anyhow::{bail, ensure, Context, Result};
 use clap::{ArgAction, Args, Parser, Subcommand};
 
 use cfs_cas::config::{
-    ensure_default_config, env_bool, env_string, is_oci_remote, normalize_oci_image_spec,
-    normalize_ref_name, resolve_cas_dir, split_oci_target, CfsConfig, InitConfigOverrides,
+    ensure_default_config, env_bool, env_string, normalize_ref_name, resolve_cas_dir, CfsConfig,
+    InitConfigOverrides,
 };
+use cfs_cas::slots::resolve_next_pull_dest;
 use cfs_cas::verify::{resolve_verify_config, VerifyInput};
 use cfs_cas::PullOptions;
-use cfs_oci_pull::{pull_oci, pull_oci_multi};
+use cfs_oci::pull::{
+    is_oci_remote, normalize_oci_image_spec, pull_oci, pull_oci_multi, split_image_tag,
+    split_oci_target,
+};
 
 #[derive(Parser)]
 #[command(
@@ -25,8 +29,8 @@ use cfs_oci_pull::{pull_oci, pull_oci_multi};
     about = "Read-only OCI Distribution server and pull CLI for composefs CAS"
 )]
 struct Cli {
-    /// Composefs repository root (default: $CFS_CAS, $COMPOSEFS_CAS, or /nix/var/cfs).
-    #[arg(long, visible_alias = "repo", global = true)]
+    /// Composefs repository root (default: $CFS_CAS or /nix/var/cfs).
+    #[arg(long, global = true)]
     cas: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -93,20 +97,16 @@ impl From<&VerifyArgs> for VerifyInput {
 #[derive(Args)]
 struct PullArgs {
     /// OCI target `<BASE>/<REF>[:TAG]` (repeatable to cross-check matching digests),
-    /// `<REF>[:TAG]` using default OCI `remote`, or `REMOTE` when `--image` is given.
-    #[arg(value_name = "TARGET")]
+    /// or `<REF>[:TAG]` when `--remote` / config `remote` is set.
+    #[arg(value_name = "TARGET", required = true)]
     targets: Vec<String>,
-
-    /// Explicit source image ref name (`cfs-oci pull REMOTE --image REF`).
-    #[arg(long)]
-    image: Option<String>,
 
     /// Local destination image ref name under `<cas>/images/refs/` (defaults to normalized source ref).
     #[arg(long)]
     dest_image: Option<String>,
 
     /// Materialize a native-redirect image's files directly under DIR (virtual `objects/xx/`),
-    /// recording them in `<cas>/sources.fval` and writing `<ref>.basedir`.
+    /// recording them in `<cas>/sources.redb`.
     #[arg(long = "native", value_name = "DIR")]
     native_dir: Option<PathBuf>,
 
@@ -115,7 +115,7 @@ struct PullArgs {
     remote: Option<String>,
 
     /// Skip signature verification, kernel fs-verity, and per-object fsync (dev/trusted-transport pull).
-    #[arg(long, alias = "insecure", conflicts_with = "require_verity")]
+    #[arg(long, conflicts_with = "require_verity")]
     unsigned: bool,
 
     /// Require kernel fs-verity to be supported and enabled on every CAS object.
@@ -128,6 +128,10 @@ struct PullArgs {
 
     #[command(flatten)]
     verify: VerifyArgs,
+
+    /// Stage the pulled ref into `<name>-next.cfs` (auto-assigns `<name>-<N>.cfs` locally if unversioned).
+    #[arg(long)]
+    next: bool,
 }
 
 #[derive(Args)]
@@ -190,7 +194,7 @@ fn split_oci_target_spec(
     if spec.starts_with("ssh://") || spec.starts_with("tcp://") || spec.starts_with("unix://") {
         bail!("non-OCI target {spec:?} is not supported by `cfs-oci pull`; use `cfs-sync pull`");
     }
-    if let Some(split) = split_oci_target(spec, true)? {
+    if let Some(split) = split_oci_target(spec)? {
         return Ok(split);
     }
 
@@ -210,43 +214,28 @@ fn run_pull(cas: PathBuf, args: PullArgs) -> Result<()> {
         .or_else(|| env_string(&["CFS_REMOTE"]))
         .or_else(|| cfg.remote.clone());
 
-    let parsed_targets: Vec<(String, String)> = if let Some(img) = &args.image {
-        ensure!(
-            args.targets.len() <= 1,
-            "`--image` accepts at most one positional REMOTE target"
-        );
-        let remote = args
-            .targets
-            .first()
-            .map(String::as_str)
-            .or(default_remote.as_deref())
-            .context("no OCI remote specified for `--image`; pass `REMOTE`, `--remote <BASE>`, or set `remote = ...` in config")?;
-        vec![(ensure_oci_remote(remote)?, normalize_oci_image_spec(img))]
-    } else {
-        ensure!(
-            !args.targets.is_empty(),
-            "at least one TARGET (`<BASE>/<REF>[:TAG]` or `<REF>[:TAG]`) or `--image <REF>` is required"
-        );
-        let mut list = Vec::with_capacity(args.targets.len());
-        for spec in &args.targets {
-            list.push(split_oci_target_spec(
-                spec,
-                explicit_remote,
-                default_remote.as_deref(),
-            )?);
-        }
-        list
-    };
+    let mut parsed_targets = Vec::with_capacity(args.targets.len());
+    for spec in &args.targets {
+        parsed_targets.push(split_oci_target_spec(
+            spec,
+            explicit_remote,
+            default_remote.as_deref(),
+        )?);
+    }
 
     let verify_input = VerifyInput::from(&args.verify);
     let env_unsigned = env_bool(&["CFS_UNSIGNED"])?.unwrap_or(false);
     let unsigned_mode = args.unsigned
         || (!verify_input.has_explicit_verifier() && (env_unsigned || cfg.unsigned.unwrap_or(false)));
-    let insecure = !args.require_verity && (unsigned_mode || cfg.insecure.unwrap_or(false));
+    let unsigned = !args.require_verity && unsigned_mode;
     let verify = resolve_verify_config(&cas, &verify_input, &cfg, args.unsigned, true)?;
 
     let (primary_base, primary_image) = &parsed_targets[0];
-    let dest_image = args.dest_image.map(|d| normalize_ref_name(&d));
+    let mut dest_image = args.dest_image.map(|d| normalize_ref_name(&d));
+    if args.next {
+        let (raw_source_ref, _) = split_image_tag(primary_image);
+        dest_image = resolve_next_pull_dest(&cas, dest_image, raw_source_ref)?;
+    }
     let opts = PullOptions {
         cas,
         image: primary_image.clone(),
@@ -254,9 +243,8 @@ fn run_pull(cas: PathBuf, args: PullArgs) -> Result<()> {
         native_dir: args.native_dir,
         require_verity: args.require_verity,
         verify_existing: args.verify_existing,
-        insecure,
+        unsigned,
         verify,
-        compress: false,
     };
 
     let cas_for_cfg = opts.cas.clone();
@@ -275,5 +263,18 @@ fn run_pull(cas: PathBuf, args: PullArgs) -> Result<()> {
         report.bytes_transferred,
         report.sidecars_transferred
     );
+    if args.next {
+        let status = cfs_cas::slots::stage_next_slot(&cas_for_cfg, &report.ref_name)?;
+        println!(
+            "slot: app={:?} next={:?} version={}",
+            status.app.stem(),
+            status.next.leaf.as_deref().unwrap_or(""),
+            status
+                .next
+                .version
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "none".to_owned())
+        );
+    }
     Ok(())
 }

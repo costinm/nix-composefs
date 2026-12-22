@@ -11,16 +11,15 @@ Nix store or daemon semantics on build machines.
 
 `nix-cfs` uses `composefs-rs` for the tree scanner, V1 EROFS writer/reader, and
 `FlatDigestStore` (`<cas>/objects/xx/<62-hex>`). The default repository root
-is `/nix/var/cfs`, default image suffix is `.cfs` (`.composefs` remains
-supported on read), and `meta.json` is **strictly optional** (`fsverity-sha256-12`
-with 4 KiB blocks and EROFS V1 64-byte inline threshold are used automatically).
+is `/nix/var/cfs`, default image suffix is `.cfs`, and fixed defaults (`fsverity-sha256-12`
+with 4 KiB blocks and EROFS V1 64-byte inline threshold) are used without `meta.json`.
 
 The shared CAS core lives in `crates/cfs-cas`; `cfs-sync`
 (`crates/composefs-sync`) is a standalone OpenSSL-free binary for SSH/`unix://`/`tcp://`
-CAS sync, pure-Rust image signing (`cfs-sync sign`), verification (`cfs-sync verify`),
-and direct read-only mounting (`cfs-sync mount` / `umount`), with optional `--features oci`
-pulling via `crates/cfs-oci-pull`. `cfs-oci` (`crates/cfs-oci`)
-handles read-only OCI Distribution serving (`serve`, `prune-cache`) and OCI pulls (`pull`).
+CAS sync (`ls`, `pull`, `push`, `serve`), pure-Rust image signing (`cfs-sync sign`),
+verification (`cfs-sync verify`), A/B slots (`cfs-sync slot`), and direct read-only
+mounting (`cfs-sync mount` / `umount`). `cfs-oci` (`crates/cfs-oci`) handles
+read-only OCI Distribution serving (`serve`, `prune-cache`) and all OCI pulls (`pull`).
 
 ## Trust model
 
@@ -44,16 +43,24 @@ mount or hardlink-checkout verified files.
 
 ## Build & Init
 
+Install into `$HOME/opt/cfs` once (and add `$HOME/opt/cfs/bin` to `PATH` via project `env.sh`):
+
 ```sh
-nix-cfs init                               # optional: creates /nix/var/cfs, config, builder.key
-nix build .#nixtarget -o target/app
-nix-cfs build target/app                   # creates target/app -> app.cfs + app.cfs.sig
+nix build .#nix-composefs -o "$HOME/opt/cfs"   # use path:.#nix-composefs for local uncommitted edits
+```
+
+Every machine shares a single CAS repository at `/nix/var/cfs`:
+
+```sh
+nix-cfs init                               # once per machine: creates /nix/var/cfs, config, builder.key
+nix build .#app -o target/app              # use path:.#app for local uncommitted edits
+nix-cfs build target/app                   # packs -> /nix/var/cfs/images/refs/app.cfs + builder .sig
 ```
 
 `nix-cfs build <TARGET>` follows symlinks, names the ref `<TARGET>.cfs`
 (override with `--image`), queries `nix-store -qR` when `<TARGET>` resolves into
 `--store`, or packs the directory tree otherwise. `--cas` defaults to
-`$CFS_CAS`, `$COMPOSEFS_CAS`, or `/nix/var/cfs` (`--store` defaults to `/nix/store`).
+`$CFS_CAS` or `/nix/var/cfs` (`--store` defaults to `/nix/store`).
 You can also pipe store paths via stdin or `--paths`:
 
 ```sh
@@ -63,8 +70,16 @@ nix-store -qR /nix/store/xxx-package | nix-cfs build --image system
 - When `<cas>` and `<store>` share a filesystem: defaults to **in-place** when
   permitted, else `FICLONE` CoW reflink without mutating source files (`--copy`).
 - Pass `--no-copy` (`--direct`) on builders/CI to compute userspace fs-verity
-  digests and index `/nix/store` paths in `<cas>/sources.tsv` without copying objects.
+  digests and index `/nix/store` paths in `<cas>/sources.redb` without copying objects.
 - Pass `--no-sign` to skip automatic builder signing (`$CFS_NO_SIGN=1`).
+
+Optional diagnostic commands (not needed in regular project builds):
+
+```sh
+nix-cfs ls
+nix-cfs info system
+nix-cfs diff app-a app-b
+```
 
 To import an arbitrary directory tree into `<cas>/objects` and create `<DIR>.cfs`:
 
@@ -75,7 +90,7 @@ sudo cfs-sync mount dir                # verifies and mounts at /mnt/dir
 
 ## Checkout & Nix DB registration
 
-`nix-composefs checkout` materializes a `.composefs` EROFS image (or a subpath
+`nix-cfs checkout` materializes a `.cfs` EROFS image (or a subpath
 of one) into any destination directory by **hardlinking** external objects
 (`> 64` bytes) from `<cas>/objects/xx/<62-hex>`, stripping write bits
 (`0444`/`0555`), and verifying/enabling kernel `fs-verity` on each backing
@@ -98,9 +113,9 @@ topologically sorted `/nix/store/<nix32>-<name>` references directly from the
 EROFS tree + `<cas>/objects` and pipes those records into `nix-store --load-db`
 (`--print-db` emits the registration stream without calling `nix-store`).
 Checked-out hardlinks (`st_nlink > 1`) preserve shared `fs-verity` inodes and
-are retained automatically by `nix-composefs gc`.
+are retained automatically by `nix-cfs gc`.
 
-Why use `.composefs` EROFS images as the checkout manifest rather than Nix
+Why use `.cfs` EROFS images as the checkout manifest rather than Nix
 manifests (`closureInfo/registration`, `.narinfo`, or `.ls` JSON)?
 `registration`/`.narinfo` only record whole-package NAR hashes (no per-file list),
 and Nix `.ls`/NAR formats only store a monolithic stream offset (`narOffset`) and
@@ -113,15 +128,15 @@ and exact `objects/xx/<62-hex>` digests for arbitrary directories.
 
 ```sh
 nix-cfs import --image firmware.erofs /path/to/firmware
-cfs-oci serve
-cfs-oci pull http://127.0.0.1:5000/cfs/firmware
+cfs-oci serve --listen 127.0.0.1:15031
+cfs-oci pull http://127.0.0.1:15031/cfs/firmware
 ```
 
-`cfs-oci serve` exposes HTTP GET/HEAD at `/v2/composefs/<ref>` and `/v2/cfs/<ref>` on
-`127.0.0.1:5000` by default (`cfs-oci prune-cache --keep-releases N` prunes stale
-tag history). `cfs-oci pull` supports OCI remotes (`http://`, `https://`,
-`oci://`, `ocidir://`) natively (and `composefs-sync` can optionally include it
-with `--features oci`); see [docs/advanced.md](docs/advanced.md) for tag semantics
+`cfs-oci serve` serves HTTP/1.1 GET/HEAD on `/v2/composefs/<ref>` and `/v2/cfs/<ref>`
+over stdin/stdout by default (`mesh-init` `Accept = true`; pass `--listen` for ad-hoc
+local TCP), and `cfs-oci prune-cache --keep-releases N` prunes stale tag history.
+`cfs-oci pull` supports OCI remotes (`http://`, `https://`, `oci://`, `ocidir://`)
+natively; see [docs/advanced.md](docs/advanced.md) for tag semantics
 (`latest`, `sharded`, `single`, `from-...`, `since-...`).
 
 ## Sync, Sign, Verify & Mount (`cfs-sync`)
@@ -132,31 +147,34 @@ and shell-free verified read-only mounting (`mount` / `umount`):
 
 ```sh
 cfs-sync pull builder/app          # verifies signature by default (UEFI db or /nix/var/cfs/config)
-cfs-sync sign app                  # signs app.cfs in CAS using UEFI db RSA / Ed25519 keys
-cfs-sync verify app                # verifies local CAS ref or image file
+cfs-sync sign app                  # signs app.cfs using ~/.config/initos/signing (or /var/run/secrets/uefi-keys), replacing prior sigs
 sudo cfs-sync mount app            # verifies and mounts read-only at /mnt/app
 sudo cfs-sync umount app           # unmounts /mnt/app
 cfs-sync pull --unsigned builder/app  # explicit unverified dev pull
 ```
 
+Optional verification check (`pull` and `mount` already verify automatically): `cfs-sync verify app`.
+
 `cfs-sync serve` serves `CFSSYNC1` read-only by default (`--allow-push` opts
 into pushes) over stdin/stdout (`--stdio`, SSH, or `mesh-init` `Accept = true`
 socket activation), streaming CAS objects from
-`objects/xx/<62-hex>` or `<cas>/sources.tsv` (`--no-copy` builder indexes).
+`objects/xx/<62-hex>` or `<cas>/sources.redb` (`--no-copy` builder indexes).
 Incoming objects are verified in pure Rust (`fsverity-sha256-12`), sealed with
 kernel `fs-verity` (`--require-verity`, or skipped with `--unsigned`), and linked as `0444`.
+Use `cfs-sync ls <remote>` to discover available refs and versions on a `builder` or `signer`.
 
 ## Receiver import
 
-The receiver does not need `cfsctl` or a composefs daemon to accept a
-repository. Copy `objects/` and `images/`, verify each object's fs-verity
-digest against its `<xx>/<62-hex>` path name before enabling fs-verity, and
-check image completeness before mounting:
+Prefer `cfs-sync pull` (which verifies signatures, checks digests, and enables
+kernel `fs-verity` automatically) or `cfs-sync verify` after copying a CAS root
+to `/nix/var/cfs`:
 
 ```sh
-rsync -a builder:/z/composefs/ /z/composefs/
+cfs-sync pull builder/system.cfs
+# Or manual bootstrap via rsync into /nix/var/cfs:
+rsync -a builder:/nix/var/cfs/ /nix/var/cfs/
 
-find /z/composefs/objects -type f | while read -r o; do
+find /nix/var/cfs/objects -type f | while read -r o; do
   want=$(basename "$(dirname "$o")")$(basename "$o")
   fsverity measure "$o" >/dev/null 2>&1 || {
     actual=$(fsverity digest "$o" | awk '{print $1}' | sed 's/^sha256://')
@@ -165,8 +183,8 @@ find /z/composefs/objects -type f | while read -r o; do
   }
 done
 
-composefs-info --basedir=/z/composefs/objects \
-  missing-objects /z/composefs/images/refs/system.composefs
+composefs-info --basedir=/nix/var/cfs/objects \
+  missing-objects /nix/var/cfs/images/refs/system.cfs
 ```
 
 `fsverity digest` computes the Merkle digest in userspace before `fsverity enable`
@@ -181,9 +199,7 @@ publishing each one under `objects/xx/<62-hex>`.
 
 ## Garbage collection & hardlink checkouts
 
-`nix-composefs gc` collects unreferenced objects in `<cas>/objects/xx/<62-hex>`
-while remaining compatible with both bare C-style stores (no `meta.json`) and
-`composefs-rs` repositories (with `meta.json`):
+`nix-cfs gc` collects unreferenced objects in `<cas>/objects/xx/<62-hex>`:
 
 - **Anchors (`images/refs/**`, `streams/refs/**`, active `flock`):** Every EROFS
   image referenced under `images/refs/**` (plus any stream under `streams/refs/**`
@@ -195,11 +211,10 @@ while remaining compatible with both bare C-style stores (no `meta.json`) and
   `objects/xx/<62-hex>` with `st_nlink > 1` are preserved even if no EROFS ref
   currently points to them. This mirrors OSTree `bare` hardlink checkouts:
   tools can check out verified files from `objects/xx/<62-hex>` via hardlinks
-  into external directories, and `nix-composefs gc` will keep those objects in
+  into external directories, and `nix-cfs gc` will keep those objects in
   `objects/` until the external hardlinks are removed.
-- **Sidecar tolerance:** Regular signature/metadata sidecar files (`*.sig`,
-  `*.db.sig`, `*.basedir`) inside `images/` and `images/refs/` (created by
-  `sign.sh image`) are ignored and preserved rather than aborting GC.
+- **Sidecar tolerance:** Regular signature sidecar files (`*.sig`, `*.db.sig`)
+  inside `images/` and `images/refs/` are ignored and preserved rather than aborting GC.
 
 ```sh
 # Preview deletions without modifying /nix/var/cfs:
@@ -212,12 +227,10 @@ nix-cfs gc
 ## Development
 
 ```sh
-nix build .#nix-composefs
-nix build .#deps
-
 . ./env.sh
 ncp-build
 ncp-test
+ncp-install      # nix build path:.#nix-composefs -o "$HOME/opt/cfs"
 ```
 
 The bundle includes `nix-cfs`, `cfs-sync`, and `cfs-oci` (with legacy `nix-composefs` /
@@ -227,6 +240,4 @@ The bundle includes `nix-cfs`, `cfs-sync`, and `cfs-oci` (with legacy `nix-compo
 
 - No JSON filesystem manifest or Nix `.ls`/NAR parser: use the EROFS image as authority.
 - Pure-Rust UEFI `db` RSA + Ed25519 signing/verification (`cfs-sync`) without OpenSSL, and direct Linux `>= 6.15` kernel mounting/unmounting (`cfs-sync mount` / `umount`); unit definitions ship in `lib/systemd/system/` and `etc/mesh-init/`.
-- `meta.json` is strictly optional: defaults without `meta.json` are
-  `fsverity-sha256-12` and EROFS V1, matching bare C `composefs` stores and
-  `composefs-rs` defaults.
+- Built-in defaults are always `fsverity-sha256-12` and EROFS V1 without requiring `meta.json`.

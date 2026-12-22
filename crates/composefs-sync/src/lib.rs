@@ -11,8 +11,6 @@ pub mod proto;
 pub use cfs_cas::{
     config, erofs, index, mount, native, sign, store, verify, PullOptions, SyncReport,
 };
-#[cfg(feature = "oci")]
-pub use cfs_oci_pull as oci_pull;
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
@@ -26,10 +24,10 @@ use anyhow::{bail, ensure, Context, Result};
 
 use self::erofs::collect_objects;
 use self::proto::{
-    ERR_DENIED, ERR_INVALID, ERR_NOT_FOUND, ERR_VERIFY_FAILED, MAX_BATCH_DIGESTS,
+    RemoteRefEntry, ERR_DENIED, ERR_INVALID, ERR_NOT_FOUND, ERR_VERIFY_FAILED, MAX_BATCH_DIGESTS,
     MAX_CONTROL_FRAME, MAX_MISSING_DIGESTS, MSG_OBJ_MISSING, MSG_OBJ_START, MSG_STREAM_END,
-    REQ_BYE, REQ_GET_OBJECTS, REQ_GET_REF, REQ_PUT_OBJECTS, REQ_STAGE_REF, RESP_ERROR,
-    RESP_MISSING_OBJECTS, RESP_OK, RESP_REF_DATA,
+    REQ_BYE, REQ_GET_OBJECTS, REQ_GET_REF, REQ_LIST_REFS, REQ_PUT_OBJECTS, REQ_STAGE_REF,
+    RESP_ERROR, RESP_MISSING_OBJECTS, RESP_OK, RESP_REF_DATA, RESP_REF_LIST,
 };
 use self::store::{validate_ref_name, CasStore, RefBundle};
 use self::verify::VerifyConfig;
@@ -41,7 +39,7 @@ pub struct ServeOptions {
     pub read_only: bool,
     pub require_verity: bool,
     pub verify_existing: bool,
-    pub insecure: bool,
+    pub unsigned: bool,
     pub verify: VerifyConfig,
 }
 
@@ -51,8 +49,7 @@ pub struct PushOptions {
     pub cas: PathBuf,
     pub image: String,
     pub dest_image: Option<String>,
-    pub insecure: bool,
-    pub compress: bool,
+    pub unsigned: bool,
 }
 
 /// Stream one `CFSSYNC1` object payload into `store`, verify its `fsverity-sha256-12`
@@ -64,34 +61,37 @@ pub fn write_verified_object(
     encoding: u8,
     reader: &mut impl Read,
     require_verity: bool,
-    insecure: bool,
+    unsigned: bool,
 ) -> Result<bool> {
-    store.write_verified_object_with(expected, require_verity, insecure, |writer| {
+    store.write_verified_object_with(expected, require_verity, unsigned, |writer| {
         proto::recv_object_payload(reader, encoding, size, writer)
     })
 }
 
-/// Transport target for `pull` and `push`.
+/// Transport target for `pull`, `push`, and `ls`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteTarget {
     Unix(PathBuf),
+    Mux {
+        path: PathBuf,
+        remote_cas: Option<PathBuf>,
+        remote_cmd: Option<String>,
+        mesh_cmd: Option<String>,
+    },
     Tcp(String),
     Ssh {
         destination: String,
         port: Option<u16>,
         remote_cas: Option<PathBuf>,
         remote_cmd: Option<String>,
+        ssh_cmd: Option<String>,
         ssh_opts: Vec<String>,
-    },
-    Oci {
-        base: String,
     },
 }
 
 impl RemoteTarget {
-    /// Parse a remote target specification (`ssh://...`, `unix://...`, `tcp://...`,
-    /// `oci://...`, `http(s)://...`, `ocidir:///...`, `[host.domain]/prefix`,
-    /// `/path`, or `[user@]host`).
+    /// Parse a remote target specification (`ssh://...`, `mux://...`, `unix://...`,
+    /// `tcp://...`, `/path`, or `[user@]host`).
     pub fn parse(
         remote: Option<&str>,
         remote_cas: Option<PathBuf>,
@@ -102,6 +102,15 @@ impl RemoteTarget {
         if let Some(path) = remote.strip_prefix("unix://") {
             ensure!(!path.is_empty(), "empty unix:// socket path");
             return Ok(Self::Unix(PathBuf::from(path)));
+        }
+        if let Some(path) = remote.strip_prefix("mux://") {
+            ensure!(!path.is_empty(), "empty mux:// socket path");
+            return Ok(Self::Mux {
+                path: PathBuf::from(path),
+                remote_cas,
+                remote_cmd,
+                mesh_cmd: None,
+            });
         }
         if remote.starts_with('/') || remote.starts_with("./") || remote.starts_with("../") {
             return Ok(Self::Unix(PathBuf::from(remote)));
@@ -122,12 +131,8 @@ impl RemoteTarget {
                 port,
                 remote_cas,
                 remote_cmd,
+                ssh_cmd: None,
                 ssh_opts,
-            });
-        }
-        if config::is_oci_remote(remote) {
-            return Ok(Self::Oci {
-                base: remote.trim_end_matches('/').to_owned(),
             });
         }
         Ok(Self::Ssh {
@@ -135,8 +140,19 @@ impl RemoteTarget {
             port: None,
             remote_cas,
             remote_cmd,
+            ssh_cmd: None,
             ssh_opts,
         })
+    }
+
+    /// Override the outer transport command for `Ssh` (`ssh`) or `Mux` (`mesh`).
+    pub fn with_ssh_cmd(mut self, cmd: Option<String>) -> Self {
+        match &mut self {
+            Self::Ssh { ssh_cmd, .. } => *ssh_cmd = cmd,
+            Self::Mux { mesh_cmd, .. } => *mesh_cmd = cmd,
+            Self::Unix(_) | Self::Tcp(_) => {}
+        }
+        self
     }
 }
 
@@ -183,41 +199,56 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+fn build_remote_serve_cmd(
+    remote_cmd: Option<&str>,
+    remote_cas: Option<&Path>,
+    remote_allow_push: bool,
+    remote_unsigned: bool,
+) -> String {
+    if let Some(cmd) = remote_cmd {
+        return cmd.to_owned();
+    }
+    let mut prog = String::from("cfs-sync serve --stdio");
+    if remote_allow_push {
+        prog.push_str(" --allow-push");
+    }
+    if let Some(rcas) = remote_cas {
+        prog.push_str(" --cas ");
+        prog.push_str(&shell_quote(&rcas.to_string_lossy()));
+    }
+    if remote_unsigned {
+        prog.push_str(" --unsigned");
+    }
+    prog
+}
+
 fn connect_and_run<T>(
     target: &RemoteTarget,
     remote_allow_push: bool,
-    remote_insecure: bool,
+    remote_unsigned: bool,
     f: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<T>,
 ) -> Result<T> {
     match target {
-        RemoteTarget::Oci { base } => {
-            bail!("CFSSYNC1 stream protocol cannot connect directly to OCI base {base:?}")
-        }
         RemoteTarget::Ssh {
             destination,
             port,
             remote_cas,
             remote_cmd,
+            ssh_cmd,
             ssh_opts,
         } => {
-            let remote_prog = match remote_cmd {
-                Some(cmd) => cmd.clone(),
-                None => {
-                    let mut prog = String::from("cfs-sync serve --stdio");
-                    if remote_allow_push {
-                        prog.push_str(" --allow-push");
-                    }
-                    if let Some(rcas) = remote_cas {
-                        prog.push_str(" --cas ");
-                        prog.push_str(&shell_quote(&rcas.to_string_lossy()));
-                    }
-                    if remote_insecure {
-                        prog.push_str(" --unsigned");
-                    }
-                    prog
-                }
-            };
-            let mut cmd = Command::new("ssh");
+            let remote_prog = build_remote_serve_cmd(
+                remote_cmd.as_deref(),
+                remote_cas.as_deref(),
+                remote_allow_push,
+                remote_unsigned,
+            );
+            let env_cmd = crate::config::env_string(&["CFS_SYNC_SSH"]);
+            let raw_cmd = ssh_cmd.as_deref().or(env_cmd.as_deref()).unwrap_or("ssh");
+            let words = crate::config::split_words(raw_cmd);
+            ensure!(!words.is_empty(), "empty --ssh / CFS_SYNC_SSH command");
+            let mut cmd = Command::new(&words[0]);
+            cmd.args(&words[1..]);
             for opt in ssh_opts {
                 cmd.arg(opt);
             }
@@ -232,8 +263,37 @@ fn connect_and_run<T>(
                 .stderr(Stdio::inherit());
             let child = cmd
                 .spawn()
-                .with_context(|| format!("spawning ssh to {destination}"))?;
-            run_child_stdio(child, f, "ssh")
+                .with_context(|| format!("spawning {} to {destination}", words[0]))?;
+            run_child_stdio(child, f, &words[0])
+        }
+        RemoteTarget::Mux {
+            path,
+            remote_cas,
+            remote_cmd,
+            mesh_cmd,
+        } => {
+            let remote_prog = build_remote_serve_cmd(
+                remote_cmd.as_deref(),
+                remote_cas.as_deref(),
+                remote_allow_push,
+                remote_unsigned,
+            );
+            let env_cmd = crate::config::env_string(&["CFS_SYNC_MESH", "CFS_SYNC_SSH"]);
+            let raw_cmd = mesh_cmd.as_deref().or(env_cmd.as_deref()).unwrap_or("mesh");
+            let words = crate::config::split_words(raw_cmd);
+            ensure!(!words.is_empty(), "empty mesh command");
+            let mux_uri = format!("mux://{}", path.display());
+            let mut cmd = Command::new(&words[0]);
+            cmd.args(&words[1..])
+                .arg(&mux_uri)
+                .arg(&remote_prog)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit());
+            let child = cmd
+                .spawn()
+                .with_context(|| format!("spawning {} for {mux_uri}", words[0]))?;
+            run_child_stdio(child, f, &words[0])
         }
         RemoteTarget::Unix(path) => {
             let stream = UnixStream::connect(path)
@@ -305,17 +365,37 @@ fn recv_ref_bundle(mut r: impl Read, mut w: impl Write, image: &str) -> Result<R
     }
 }
 
-/// Fetch ONLY the EROFS image + sidecars from `target` without pulling objects or mutating CAS.
-pub fn fetch_ref_bundle(target: &RemoteTarget, image: &str, compress: bool) -> Result<RefBundle> {
-    if let RemoteTarget::Oci { base } = target {
-        #[cfg(feature = "oci")]
-        return cfs_oci_pull::fetch_oci_bundle(base, image);
-        #[cfg(not(feature = "oci"))]
-        bail!("OCI remote {base:?} is not enabled in this `cfs-sync` build; use `cfs-oci pull` or rebuild `composefs-sync` with `--features oci`");
+/// List available composefs refs on a remote `cfs-sync serve` peer.
+pub fn list_refs(target: &RemoteTarget, prefix: Option<&str>) -> Result<Vec<RemoteRefEntry>> {
+    if let Some(p) = prefix {
+        ensure!(!p.is_empty(), "ref prefix cannot be empty");
+        validate_ref_name(p)?;
     }
+    let req_payload = proto::encode_list_refs_req(prefix)?;
+    connect_and_run(target, false, false, |mut r, mut w| {
+        let _neg = proto::client_handshake(&mut r, &mut w)?;
+        proto::write_frame(&mut w, REQ_LIST_REFS, &req_payload)?;
+        w.flush()?;
+        let list = match proto::read_frame(&mut r, MAX_CONTROL_FRAME)? {
+            Some((RESP_REF_LIST, payload)) => proto::decode_ref_list(&payload)?,
+            Some((RESP_ERROR, payload)) => {
+                let (code, msg) = proto::decode_error(&payload)?;
+                bail!("remote error ({code}): {msg}");
+            }
+            Some((other, _)) => bail!("unexpected response frame 0x{other:02x} to REQ_LIST_REFS"),
+            None => bail!("unexpected EOF waiting for RESP_REF_LIST"),
+        };
+        let _ = proto::write_frame(&mut w, REQ_BYE, &[]);
+        let _ = w.flush();
+        Ok(list)
+    })
+}
+
+/// Fetch ONLY the EROFS image + sidecars from `target` without pulling objects or mutating CAS.
+pub fn fetch_ref_bundle(target: &RemoteTarget, image: &str) -> Result<RefBundle> {
     validate_ref_name(image)?;
     connect_and_run(target, false, false, |mut r, mut w| {
-        let _neg = proto::client_handshake(&mut r, &mut w, compress)?;
+        let _neg = proto::client_handshake(&mut r, &mut w)?;
         let bundle = recv_ref_bundle(&mut r, &mut w, image)?;
         let _ = proto::write_frame(&mut w, REQ_BYE, &[]);
         let _ = w.flush();
@@ -331,7 +411,7 @@ pub fn pull_multi(
 ) -> Result<SyncReport> {
     let mut expected: Option<[u8; 32]> = None;
     for (sec_target, sec_image) in secondary {
-        let sec_bundle = fetch_ref_bundle(sec_target, sec_image, opts.compress)?;
+        let sec_bundle = fetch_ref_bundle(sec_target, sec_image)?;
         if opts.verify.is_enabled() {
             verify::verify_bundle(&opts.verify, &sec_bundle)?;
         }
@@ -358,22 +438,16 @@ fn pull_with_expected(
     opts: &PullOptions,
     expected_digest: Option<[u8; 32]>,
 ) -> Result<SyncReport> {
-    if let RemoteTarget::Oci { base } = target {
-        #[cfg(feature = "oci")]
-        return cfs_oci_pull::pull_oci_with_expected(base, opts, expected_digest);
-        #[cfg(not(feature = "oci"))]
-        bail!("OCI remote {base:?} is not enabled in this `cfs-sync` build; use `cfs-oci pull` or rebuild `composefs-sync` with `--features oci`");
-    }
     ensure!(
-        !(opts.insecure && opts.require_verity),
-        "--unsigned/--insecure and --require-verity cannot be used together"
+        !(opts.unsigned && opts.require_verity),
+        "--unsigned and --require-verity cannot be used together"
     );
     validate_ref_name(&opts.image)?;
     let dest_ref = opts.dest_image.as_deref().unwrap_or(&opts.image);
     validate_ref_name(dest_ref)?;
 
     connect_and_run(target, false, false, |mut r, mut w| {
-        let _neg = proto::client_handshake(&mut r, &mut w, opts.compress)?;
+        let _neg = proto::client_handshake(&mut r, &mut w)?;
         let bundle = recv_ref_bundle(&mut r, &mut w, &opts.image)?;
 
         if let Some(expected) = expected_digest {
@@ -411,7 +485,7 @@ fn pull_with_expected(
                     &plan,
                     opts.require_verity,
                     opts.verify_existing,
-                    opts.insecure,
+                    opts.unsigned,
                 )?;
                 let (transferred, bytes) = fetch_missing_object_batches(
                     &mut r,
@@ -427,7 +501,7 @@ fn pull_with_expected(
                             target,
                             digest,
                             opts.require_verity,
-                            opts.insecure,
+                            opts.unsigned,
                             |writer| proto::recv_object_payload(reader, encoding, size, writer),
                         )
                     },
@@ -437,14 +511,13 @@ fn pull_with_expected(
                     &native_root,
                     &native_root_fd,
                     &plan,
-                    opts.insecure,
+                    opts.unsigned,
                 )?;
                 store.commit_ref_native(
                     dest_ref,
                     &bundle,
-                    &native_root,
                     opts.require_verity,
-                    opts.insecure,
+                    opts.unsigned,
                 )?;
                 (plan.required.len(), transferred, bytes)
             } else {
@@ -453,7 +526,7 @@ fn pull_with_expected(
                     &required,
                     opts.require_verity,
                     opts.verify_existing,
-                    opts.insecure,
+                    opts.unsigned,
                 )?;
                 let (transferred, bytes) = fetch_missing_object_batches(
                     &mut r,
@@ -467,7 +540,7 @@ fn pull_with_expected(
                             encoding,
                             reader,
                             opts.require_verity,
-                            opts.insecure,
+                            opts.unsigned,
                         )
                         .map(|_| ())
                     },
@@ -476,7 +549,7 @@ fn pull_with_expected(
                     dest_ref,
                     &bundle,
                     opts.require_verity,
-                    opts.insecure,
+                    opts.unsigned,
                 )?;
                 (required.len(), transferred, bytes)
             };
@@ -564,9 +637,6 @@ fn fetch_missing_object_batches<R: Read, W: Write>(
 
 /// Push a local composefs image ref, its sidecars, and missing CAS objects to `target`.
 pub fn push(target: &RemoteTarget, opts: &PushOptions) -> Result<SyncReport> {
-    if let RemoteTarget::Oci { base } = target {
-        bail!("pushing directly to OCI base {base:?} is not supported; use `cfs-oci serve` or `regctl`/`skopeo`");
-    }
     validate_ref_name(&opts.image)?;
     let dest_ref = opts.dest_image.as_deref().unwrap_or(&opts.image);
     validate_ref_name(dest_ref)?;
@@ -580,8 +650,8 @@ pub fn push(target: &RemoteTarget, opts: &PushOptions) -> Result<SyncReport> {
     let sidecars_transferred = bundle.sidecars.len();
     let stage_payload = proto::encode_stage_ref(dest_ref, &bundle.into_payload())?;
 
-    connect_and_run(target, true, opts.insecure, |mut r, mut w| {
-        let neg = proto::client_handshake(&mut r, &mut w, opts.compress)?;
+    connect_and_run(target, true, opts.unsigned, |mut r, mut w| {
+        let neg = proto::client_handshake(&mut r, &mut w)?;
         ensure!(!neg.read_only, "remote composefs-sync server is read-only");
 
         proto::write_frame(&mut w, REQ_STAGE_REF, &stage_payload)?;
@@ -608,8 +678,7 @@ pub fn push(target: &RemoteTarget, opts: &PushOptions) -> Result<SyncReport> {
                     hex::encode(digest)
                 )
             })?;
-            wire_bytes +=
-                proto::send_object_stream(&mut w, digest, &mut file, size, neg.zstd)?;
+            wire_bytes += proto::send_object_stream(&mut w, digest, &mut file, size)?;
         }
         proto::write_frame(&mut w, MSG_STREAM_END, &[])?;
         w.flush()?;
@@ -667,10 +736,10 @@ pub fn serve_stream(
     opts: &ServeOptions,
 ) -> Result<()> {
     ensure!(
-        !(opts.insecure && opts.require_verity),
-        "--unsigned/--insecure and --require-verity cannot be used together"
+        !(opts.unsigned && opts.require_verity),
+        "--unsigned and --require-verity cannot be used together"
     );
-    let neg = proto::server_handshake(&mut r, &mut w, true, opts.read_only)?;
+    let _neg = proto::server_handshake(&mut r, &mut w, opts.read_only)?;
     let mut staged: Option<StagedPush> = None;
 
     while let Some((kind, payload)) = proto::read_frame(&mut r, MAX_CONTROL_FRAME)? {
@@ -714,6 +783,51 @@ pub fn serve_stream(
                     }
                 }
             }
+            REQ_LIST_REFS => {
+                let prefix = match proto::decode_list_refs_req(&payload) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        proto::write_error(&mut w, ERR_INVALID, &format!("{e:#}"))?;
+                        continue;
+                    }
+                };
+                if let Some(ref p) = prefix {
+                    if let Err(e) = validate_ref_name(p) {
+                        proto::write_error(&mut w, ERR_INVALID, &format!("{e:#}"))?;
+                        continue;
+                    }
+                }
+                let entries: Vec<RemoteRefEntry> = match CasStore::open_existing(&opts.cas) {
+                    Ok(store) => {
+                        let _lock = store.lock_shared()?;
+                        let refs = store.list_refs(prefix.as_deref())?;
+                        refs.into_iter()
+                            .filter_map(|e| {
+                                let (erofs_digest, erofs_size) =
+                                    match (e.erofs_digest, e.erofs_size) {
+                                        (Some(d), Some(s)) => (d, s),
+                                        _ => return None,
+                                    };
+                                let leaf_ref = (e.leaf_ref != e.ref_name).then_some(e.leaf_ref);
+                                Some(RemoteRefEntry {
+                                    ref_name: e.ref_name,
+                                    leaf_ref,
+                                    erofs_digest,
+                                    erofs_size,
+                                    sidecars: e.sidecars,
+                                })
+                            })
+                            .collect()
+                    }
+                    Err(e) => {
+                        proto::write_error(&mut w, ERR_NOT_FOUND, &format!("{e:#}"))?;
+                        continue;
+                    }
+                };
+                let resp = proto::encode_ref_list(&entries)?;
+                proto::write_frame(&mut w, RESP_REF_LIST, &resp)?;
+                w.flush()?;
+            }
             REQ_GET_OBJECTS => {
                 let digests = match proto::decode_digest_list(&payload, MAX_BATCH_DIGESTS) {
                     Ok(d) => d,
@@ -730,7 +844,7 @@ pub fn serve_stream(
                     };
                     match opened {
                         Some((mut file, size)) => {
-                            proto::send_object_stream(&mut w, &digest, &mut file, size, neg.zstd)?;
+                            proto::send_object_stream(&mut w, &digest, &mut file, size)?;
                         }
                         None => {
                             proto::write_frame(&mut w, MSG_OBJ_MISSING, &digest)?;
@@ -782,7 +896,7 @@ pub fn serve_stream(
                     &required,
                     opts.require_verity,
                     opts.verify_existing,
-                    opts.insecure,
+                    opts.unsigned,
                 ) {
                     Ok(m) => m,
                     Err(e) => {
@@ -861,7 +975,7 @@ pub fn serve_stream(
                                 encoding,
                                 &mut r,
                                 opts.require_verity,
-                                opts.insecure,
+                                opts.unsigned,
                             ) {
                                 proto::write_error(
                                     &mut w,
@@ -887,7 +1001,7 @@ pub fn serve_stream(
                     &stage.required,
                     opts.require_verity,
                     false,
-                    opts.insecure,
+                    opts.unsigned,
                 ) {
                     Ok(m) => m,
                     Err(e) => {
@@ -910,7 +1024,7 @@ pub fn serve_stream(
                     &stage.ref_name,
                     &stage.bundle,
                     opts.require_verity,
-                    opts.insecure,
+                    opts.unsigned,
                 ) {
                     proto::write_error(&mut w, ERR_VERIFY_FAILED, &format!("{e:#}"))?;
                     return Err(e);

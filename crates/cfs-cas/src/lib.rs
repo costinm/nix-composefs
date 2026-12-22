@@ -1,4 +1,4 @@
-//! OpenSSL-free composefs CAS repository, fs-verity, `fval` object indexing,
+//! OpenSSL-free composefs CAS repository, fs-verity, optional `redb` object indexing,
 //! EROFS inspection, native-redirect materialization, signing, verification,
 //! and optional kernel mounting.
 
@@ -13,6 +13,7 @@ pub mod index;
 pub mod mount;
 pub mod native;
 pub mod sign;
+pub mod slots;
 pub mod store;
 pub mod verify;
 
@@ -27,9 +28,8 @@ pub struct PullOptions {
     pub native_dir: Option<PathBuf>,
     pub require_verity: bool,
     pub verify_existing: bool,
-    pub insecure: bool,
+    pub unsigned: bool,
     pub verify: VerifyConfig,
-    pub compress: bool,
 }
 
 /// Transfer summary returned by `pull` and `push`.

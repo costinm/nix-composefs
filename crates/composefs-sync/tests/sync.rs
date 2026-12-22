@@ -28,7 +28,7 @@ use x509_cert::time::{Time, Validity};
 use x509_cert::{certificate::Version, Certificate, TbsCertificate};
 
 use composefs_sync::erofs::collect_objects;
-use composefs_sync::proto::{self, ENC_RAW, ENC_ZSTD};
+use composefs_sync::proto::{self, ENC_RAW};
 use composefs_sync::store::{CasStore, RefBundle};
 use fs_verity::{
     compute_verity_sha256 as compute_verity, digest_to_object_pathname,
@@ -150,7 +150,6 @@ fn populate_cas(
             &digest,
             &mut &data[..],
             data.len() as u64,
-            false,
         )
         .unwrap();
         let mut cur = wire.as_slice();
@@ -417,7 +416,12 @@ fn ed25519_sig_verification_pull_and_push() {
     let wrong_pull = Command::new(BIN)
         .args(["--cas"])
         .arg(&pull_cas)
-        .args(["pull", &src_srv.addr, "--image", "signed.erofs", "--pub-key", &wrong_key_b64])
+        .args([
+            "pull",
+            &format!("{}/signed.erofs", src_srv.addr),
+            "--pub-key",
+            &wrong_key_b64,
+        ])
         .output()
         .unwrap();
     assert!(!wrong_pull.status.success());
@@ -427,7 +431,12 @@ fn ed25519_sig_verification_pull_and_push() {
     let ok_pull = Command::new(BIN)
         .args(["--cas"])
         .arg(&pull_cas)
-        .args(["pull", &src_srv.addr, "--image", "signed.erofs", "--pub-key", &pub_key_b64])
+        .args([
+            "pull",
+            &format!("{}/signed.erofs", src_srv.addr),
+            "--pub-key",
+            &pub_key_b64,
+        ])
         .output()
         .unwrap();
     assert!(
@@ -446,7 +455,7 @@ fn ed25519_sig_verification_pull_and_push() {
     let fail_push = Command::new(BIN)
         .args(["--cas"])
         .arg(&src_cas)
-        .args(["push", &push_bad_srv.addr, "--image", "signed.erofs"])
+        .args(["push", &format!("{}/signed.erofs", push_bad_srv.addr)])
         .output()
         .unwrap();
     assert!(!fail_push.status.success());
@@ -457,7 +466,7 @@ fn ed25519_sig_verification_pull_and_push() {
     let ok_push = Command::new(BIN)
         .args(["--cas"])
         .arg(&src_cas)
-        .args(["push", &push_ok_srv.addr, "--image", "signed.erofs"])
+        .args(["push", &format!("{}/signed.erofs", push_ok_srv.addr)])
         .output()
         .unwrap();
     assert!(
@@ -510,7 +519,7 @@ fn rsa_uefi_db_and_cert_verification() {
     let bad_out = Command::new(BIN)
         .args(["--cas"])
         .arg(&bad_cas)
-        .args(["pull", &src_srv.addr, "--image", "slot.erofs", "--cert"])
+        .args(["pull", &format!("{}/slot.erofs", src_srv.addr), "--cert"])
         .arg(&wrong_der_path)
         .output()
         .unwrap();
@@ -524,9 +533,7 @@ fn rsa_uefi_db_and_cert_verification() {
         .arg(&db_cas)
         .args([
             "pull",
-            &src_srv.addr,
-            "--image",
-            "slot.erofs",
+            &format!("{}/slot.erofs", src_srv.addr),
             "--verify-db",
             "--efi-path",
         ])
@@ -548,7 +555,7 @@ fn rsa_uefi_db_and_cert_verification() {
     let pem_out = Command::new(BIN)
         .args(["--cas"])
         .arg(&pem_cas)
-        .args(["pull", &src_srv.addr, "--image", "slot.erofs", "--cert"])
+        .args(["pull", &format!("{}/slot.erofs", src_srv.addr), "--cert"])
         .arg(&pem_path)
         .output()
         .unwrap();
@@ -559,6 +566,46 @@ fn rsa_uefi_db_and_cert_verification() {
     );
     assert!(pem_cas.join("images/refs/slot.erofs").exists());
     src_srv.shutdown_and_assert_ok();
+
+    // Exported db certs file (multi-cert PEM or raw ESL) resolves without efivarfs.
+    let missing_efi = tmp.path().join("missing-efivars");
+    let no_efi_input = composefs_sync::verify::VerifyInput {
+        efi_path: Some(missing_efi),
+        ..Default::default()
+    };
+    let exported_esl_path = tmp.path().join("initos-db");
+    fs::write(&exported_esl_path, &efi_db_var[4..]).unwrap();
+    let exported_cfg = composefs_sync::verify::resolve_verify_config_with_db_candidates(
+        &pem_cas,
+        &no_efi_input,
+        &composefs_sync::config::CfsConfig::default(),
+        false,
+        true,
+        &[&exported_esl_path],
+    )
+    .unwrap();
+    let bundle = CasStore::open_existing(&pem_cas)
+        .unwrap()
+        .read_ref_bundle("slot.erofs")
+        .unwrap()
+        .unwrap();
+    composefs_sync::verify::verify_bundle(&exported_cfg, &bundle).unwrap();
+
+    let exported_pem_path = tmp.path().join("initos-db.pem");
+    let mut multi_pem = cert_pem.clone();
+    multi_pem.push(b'\n');
+    multi_pem.extend_from_slice(&cert_pem);
+    fs::write(&exported_pem_path, &multi_pem).unwrap();
+    let pem_bundle_cfg = composefs_sync::verify::resolve_verify_config_with_db_candidates(
+        &pem_cas,
+        &no_efi_input,
+        &composefs_sync::config::CfsConfig::default(),
+        false,
+        true,
+        &[&exported_pem_path],
+    )
+    .unwrap();
+    composefs_sync::verify::verify_bundle(&pem_bundle_cfg, &bundle).unwrap();
 }
 
 #[test]
@@ -578,14 +625,13 @@ fn corrupt_stream_rejected_and_existing_readonly_object_never_overwritten() {
         &expected,
         &mut bad.as_slice(),
         bad.len() as u64,
-        true,
     )
     .unwrap();
     let mut cur = wire.as_slice();
     let (kind, payload) = proto::read_frame(&mut cur, 1024).unwrap().unwrap();
     assert_eq!(kind, proto::MSG_OBJ_START);
     let (_, size, enc) = proto::decode_obj_start(&payload).unwrap();
-    assert_eq!(enc, ENC_ZSTD);
+    assert_eq!(enc, ENC_RAW);
     let err = composefs_sync::write_verified_object(&store, &expected, size, enc, &mut cur, false, false)
         .unwrap_err();
     assert!(err.to_string().contains("digest mismatch"), "unexpected err: {err:#}");
@@ -595,18 +641,20 @@ fn corrupt_stream_rejected_and_existing_readonly_object_never_overwritten() {
     let subdir = obj_path.parent().unwrap();
     assert_eq!(fs::read_dir(subdir).unwrap().count(), 0);
 
+    // Unsupported non-raw encodings (e.g. legacy zstd=1) are rejected at framing decode.
+    assert!(proto::decode_obj_start(&proto::encode_obj_start(&expected, 128, 1)).is_err());
+
     let mut bomb_wire = Vec::new();
     proto::send_object_stream(
         &mut bomb_wire,
         &expected,
         &mut good.as_slice(),
         good.len() as u64,
-        true,
     )
     .unwrap();
     let mut bomb_cur = bomb_wire.as_slice();
     let _ = proto::read_frame(&mut bomb_cur, 1024).unwrap().unwrap();
-    let bomb_err = composefs_sync::write_verified_object(&store, &expected, 128, ENC_ZSTD, &mut bomb_cur, false, false)
+    let bomb_err = composefs_sync::write_verified_object(&store, &expected, 128, ENC_RAW, &mut bomb_cur, false, false)
         .unwrap_err();
     assert!(
         bomb_err.to_string().contains("receiving CAS object"),
@@ -620,7 +668,6 @@ fn corrupt_stream_rejected_and_existing_readonly_object_never_overwritten() {
         &expected,
         &mut good.as_slice(),
         good.len() as u64,
-        false,
     )
     .unwrap();
     let mut good_cur = good_wire.as_slice();
@@ -664,14 +711,14 @@ fn xinetd_stdio_unix_and_tcp_serve_pull_and_push() {
     populate_cas(&src_cas, "activated.erofs", &[("file.bin", &vec![9u8; 8192])], &[]);
 
     let sock_path = tmp.path().join("sync.sock");
-    let unix_server = XinetdServer::spawn_unix(&sock_path, &src_cas, &["--read-only"]);
+    let unix_server = XinetdServer::spawn_unix(&sock_path, &src_cas, &[]);
 
     for dst_name in ["dst-u1", "dst-u2"] {
         let dst = tmp.path().join(dst_name);
         let out = Command::new(BIN)
             .args(["--cas"])
             .arg(&dst)
-            .args(["pull", "--unsigned", &unix_server.addr, "--image", "activated.erofs"])
+            .args(["pull", "--unsigned", "--remote", &unix_server.addr, "activated.erofs"])
             .output()
             .unwrap();
         assert!(
@@ -689,7 +736,7 @@ fn xinetd_stdio_unix_and_tcp_serve_pull_and_push() {
     let push_out = Command::new(BIN)
         .args(["--cas"])
         .arg(&src_cas)
-        .args(["push", &tcp_server.addr, "--image", "activated.erofs"])
+        .args(["push", &format!("{}/activated.erofs", tcp_server.addr)])
         .output()
         .unwrap();
     assert!(
@@ -702,7 +749,7 @@ fn xinetd_stdio_unix_and_tcp_serve_pull_and_push() {
     let pull_out = Command::new(BIN)
         .args(["--cas"])
         .arg(&dst_tcp)
-        .args(["pull", "--unsigned", &tcp_server.addr, "--image", "activated.erofs"])
+        .args(["pull", "--unsigned", &format!("{}/activated.erofs", tcp_server.addr)])
         .output()
         .unwrap();
     assert!(
@@ -715,13 +762,13 @@ fn xinetd_stdio_unix_and_tcp_serve_pull_and_push() {
 }
 
 #[test]
-fn insecure_mode_skips_verity_and_conflicts_with_require_verity() {
+fn unsigned_mode_skips_verity_and_conflicts_with_require_verity() {
     let tmp = tempfile::tempdir().unwrap();
     let src_cas = tmp.path().join("src-cas");
     let pull_cas = tmp.path().join("pull-cas");
     let push_cas = tmp.path().join("push-cas");
 
-    let payload = b"insecure mode payload checking userspace digest\n".repeat(120);
+    let payload = b"unsigned mode payload checking userspace digest\n".repeat(120);
     let (_, digests) = populate_cas(&src_cas, "fast.erofs", &[("fast.bin", &payload)], &[]);
     let obj_rel = digest_to_object_pathname(&digests[0]);
 
@@ -733,9 +780,7 @@ fn insecure_mode_skips_verity_and_conflicts_with_require_verity() {
         .args([
             "pull",
             "--unsigned",
-            &pull_srv.addr,
-            "--image",
-            "fast.erofs",
+            &format!("{}/fast.erofs", pull_srv.addr),
         ])
         .output()
         .unwrap();
@@ -766,7 +811,7 @@ fn insecure_mode_skips_verity_and_conflicts_with_require_verity() {
         other => panic!("unexpected verity state on pulled erofs: {other:?}"),
     }
 
-    // Corrupt objects must still fail userspace digest verification under --insecure.
+    // Corrupt objects must still fail userspace digest verification under --unsigned.
     let mut bad = payload.clone();
     bad[0] ^= 0xff;
     let mut bad_wire = Vec::new();
@@ -775,7 +820,6 @@ fn insecure_mode_skips_verity_and_conflicts_with_require_verity() {
         &digests[0],
         &mut bad.as_slice(),
         bad.len() as u64,
-        false,
     )
     .unwrap();
     let mut bad_cur = bad_wire.as_slice();
@@ -796,22 +840,20 @@ fn insecure_mode_skips_verity_and_conflicts_with_require_verity() {
         "unexpected corrupt err: {corrupt_err:#}"
     );
 
-    // Push into a server running --insecure also skips kernel fs-verity.
-    let push_srv = XinetdServer::spawn_tcp(&push_cas, &["--allow-push", "--insecure"]);
+    // Push into a server running --unsigned also skips kernel fs-verity.
+    let push_srv = XinetdServer::spawn_tcp(&push_cas, &["--allow-push", "--unsigned"]);
     let push_out = Command::new(BIN)
         .args(["--cas"])
         .arg(&src_cas)
         .args([
             "push",
-            &push_srv.addr,
-            "--image",
-            "fast.erofs",
+            &format!("{}/fast.erofs", push_srv.addr),
         ])
         .output()
         .unwrap();
     assert!(
         push_out.status.success(),
-        "insecure push failed: {}",
+        "unsigned push failed: {}",
         String::from_utf8_lossy(&push_out.stderr)
     );
     push_srv.shutdown_and_assert_ok();
@@ -827,19 +869,25 @@ fn insecure_mode_skips_verity_and_conflicts_with_require_verity() {
         other => panic!("unexpected verity state on pushed object: {other:?}"),
     }
 
-    // CLI conflict checks: --unsigned (and hidden --insecure alias) cannot combine with --require-verity.
+    // CLI checks: --unsigned cannot combine with --require-verity, and removed legacy flags fail.
     for sub in ["serve", "pull"] {
-        for flag in ["--unsigned", "--insecure"] {
-            let mut args = vec![sub, flag, "--require-verity"];
-            if sub == "pull" {
-                args.extend(["tcp://127.0.0.1:1/fast.erofs"]);
-            }
-            let conflict = Command::new(BIN).args(&args).output().unwrap();
-            assert!(
-                !conflict.status.success(),
-                "{sub} {flag} --require-verity should fail"
-            );
+        let mut args = vec![sub, "--unsigned", "--require-verity"];
+        if sub == "pull" {
+            args.push("tcp://127.0.0.1:1/fast.erofs");
         }
+        let conflict = Command::new(BIN).args(&args).output().unwrap();
+        assert!(
+            !conflict.status.success(),
+            "{sub} --unsigned --require-verity should fail"
+        );
+    }
+    for legacy_args in [
+        vec!["serve", "--read-only"],
+        vec!["serve", "--insecure"],
+        vec!["pull", "--insecure", "tcp://127.0.0.1:1/fast.erofs"],
+        vec!["push", "--next", "tcp://127.0.0.1:1/fast.erofs"],
+    ] {
+        assert!(!Command::new(BIN).args(&legacy_args).output().unwrap().status.success());
     }
 }
 
@@ -858,7 +906,42 @@ fn parses_remote_targets() {
             port: Some(2222),
             remote_cas: None,
             remote_cmd: None,
+            ssh_cmd: None,
             ssh_opts: vec![],
+        }
+    );
+    assert_eq!(
+        RemoteTarget::parse(
+            Some("ssh://cfs@host.example:15022"),
+            None,
+            None,
+            vec![]
+        )
+        .unwrap()
+        .with_ssh_cmd(Some("ssh -i /tmp/key".into())),
+        RemoteTarget::Ssh {
+            destination: "cfs@host.example".into(),
+            port: Some(15022),
+            remote_cas: None,
+            remote_cmd: None,
+            ssh_cmd: Some("ssh -i /tmp/key".into()),
+            ssh_opts: vec![],
+        }
+    );
+    assert_eq!(
+        RemoteTarget::parse(
+            Some("mux:///run/mesh/mux.sock"),
+            None,
+            None,
+            vec![]
+        )
+        .unwrap()
+        .with_ssh_cmd(Some("/home/ssh-mesh/bin/mesh".into())),
+        RemoteTarget::Mux {
+            path: "/run/mesh/mux.sock".into(),
+            remote_cas: None,
+            remote_cmd: None,
+            mesh_cmd: Some("/home/ssh-mesh/bin/mesh".into()),
         }
     );
     assert_eq!(
@@ -874,6 +957,7 @@ fn parses_remote_targets() {
             port: Some(2200),
             remote_cas: Some("/nix/var/cfs".into()),
             remote_cmd: None,
+            ssh_cmd: None,
             ssh_opts: vec![],
         }
     );
@@ -897,24 +981,6 @@ fn parses_remote_targets() {
         .unwrap(),
         RemoteTarget::Tcp("127.0.0.1:7777".into())
     );
-    assert_eq!(
-        RemoteTarget::parse(Some("oci://ghcr.io/costinm"), None, None, vec![]).unwrap(),
-        RemoteTarget::Oci {
-            base: "oci://ghcr.io/costinm".into()
-        }
-    );
-    assert_eq!(
-        RemoteTarget::parse(
-            Some("http://127.0.0.1:5000/composefs"),
-            None,
-            None,
-            vec![]
-        )
-        .unwrap(),
-        RemoteTarget::Oci {
-            base: "http://127.0.0.1:5000/composefs".into()
-        }
-    );
 }
 
 #[test]
@@ -928,7 +994,7 @@ fn serve_is_read_only_by_default() {
     let ro_push = Command::new(BIN)
         .args(["--cas"])
         .arg(&src_cas)
-        .args(["push", &ro_srv.addr, "--image", "ro.cfs"])
+        .args(["push", &format!("{}/ro.cfs", ro_srv.addr)])
         .output()
         .unwrap();
     assert!(!ro_push.status.success(), "default serve should reject push");
@@ -940,7 +1006,7 @@ fn serve_is_read_only_by_default() {
     let rw_push = Command::new(BIN)
         .args(["--cas"])
         .arg(&src_cas)
-        .args(["push", &rw_srv.addr, "--image", "ro.cfs"])
+        .args(["push", &format!("{}/ro.cfs", rw_srv.addr)])
         .output()
         .unwrap();
     assert!(
@@ -969,9 +1035,7 @@ fn pull_requires_signature_by_default() {
         .arg(&dst_cas)
         .args([
             "pull",
-            &src_srv.addr,
-            "--image",
-            "unsigned",
+            &format!("{}/unsigned", src_srv.addr),
             "--efi-path",
         ])
         .arg(&missing_efi)
@@ -984,7 +1048,7 @@ fn pull_requires_signature_by_default() {
     let ok = Command::new(BIN)
         .args(["--cas"])
         .arg(&dst_cas)
-        .args(["pull", "--unsigned", &src_srv.addr, "--image", "unsigned"])
+        .args(["pull", "--unsigned", &format!("{}/unsigned", src_srv.addr)])
         .output()
         .unwrap();
     assert!(
@@ -1119,7 +1183,7 @@ fn config_defaults_and_multi_builder_digest_match() {
     fs::write(&pub1_file, format!("{pub1}\n")).unwrap();
     fs::write(&pub2_file, format!("{pub2}\n")).unwrap();
     let cfg_text = format!(
-        "pub_key = {}\npub_key = {}\ninsecure = true\n",
+        "pub_key = {}\npub_key = {}\nunsigned = true\n",
         pub1_file.display(),
         pub2_file.display()
     );
@@ -1180,34 +1244,6 @@ fn config_defaults_and_multi_builder_digest_match() {
     l2b.shutdown_and_assert_ok();
 }
 
-#[cfg(not(feature = "oci"))]
-#[test]
-fn oci_pull_requires_oci_feature_when_disabled() {
-    let tmp = tempfile::tempdir().unwrap();
-    let err = composefs_sync::pull(
-        &RemoteTarget::Oci {
-            base: "http://127.0.0.1:5000/cfs".into(),
-        },
-        &composefs_sync::PullOptions {
-            cas: tmp.path().join("cas"),
-            image: "app".into(),
-            dest_image: None,
-            native_dir: None,
-            require_verity: false,
-            verify_existing: false,
-            insecure: true,
-            verify: composefs_sync::verify::VerifyConfig::default(),
-            compress: false,
-        },
-    )
-    .unwrap_err();
-    let msg = format!("{err:#}");
-    assert!(
-        msg.contains("cfs-oci pull"),
-        "expected hint to use `cfs-oci pull`, got: {msg}"
-    );
-}
-
 #[test]
 fn serve_allow_push_verifies_signature_before_parsing_erofs() {
     use composefs_sync::store::{RefPayload, Sidecar};
@@ -1226,7 +1262,7 @@ fn serve_allow_push_verifies_signature_before_parsing_erofs() {
     let addr = srv.addr.strip_prefix("tcp://").unwrap();
     let mut stream = TcpStream::connect(addr).unwrap();
     let mut reader = stream.try_clone().unwrap();
-    proto::client_handshake(&mut reader, &mut stream, false).unwrap();
+    proto::client_handshake(&mut reader, &mut stream).unwrap();
 
     // Synthesize malformed non-EROFS payload with matching fs-verity digest so
     // `RefBundle::from_payload` passes and signature check races EROFS parsing.
@@ -1269,4 +1305,447 @@ fn serve_allow_push_verifies_signature_before_parsing_erofs() {
     drop(reader);
     srv.shutdown_and_assert_ok();
     assert!(!dst_cas.join("images").exists());
+}
+
+#[test]
+fn pull_next_and_slot_lifecycle_switch_rollback_promote() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_cas = tmp.path().join("src-cas");
+    let dst_cas = tmp.path().join("dst-cas");
+    fs::create_dir_all(&dst_cas).unwrap();
+
+    let key = SigningKey::generate(&mut OsRng);
+    let pub_b64 = base64::engine::general_purpose::STANDARD.encode(key.verifying_key().as_bytes());
+    let pub_file = tmp.path().join("signer.pub");
+    fs::write(&pub_file, format!("{pub_b64}\n")).unwrap();
+    fs::write(
+        dst_cas.join("config"),
+        format!("pub_key = {}\nunsigned = true\n", pub_file.display()),
+    )
+    .unwrap();
+
+    let payload_v1 = b"ssh-mesh-v1-payload".repeat(200);
+    let payload_v2 = b"ssh-mesh-v2-payload".repeat(200);
+    let (d1, _) = populate_cas(
+        &src_cas,
+        "costinm/ssh-mesh/ssh-mesh-1.cfs",
+        &[("mesh", &payload_v1)],
+        &[],
+    );
+    fs::write(
+        src_cas.join("images/refs/costinm/ssh-mesh/ssh-mesh-1.cfs.sig"),
+        key.sign(&d1).to_bytes(),
+    )
+    .unwrap();
+
+    let (d2, _) = populate_cas(
+        &src_cas,
+        "costinm/ssh-mesh/ssh-mesh-2.cfs",
+        &[("mesh", &payload_v2)],
+        &[],
+    );
+    fs::write(
+        src_cas.join("images/refs/costinm/ssh-mesh/ssh-mesh-2.cfs.sig"),
+        key.sign(&d2).to_bytes(),
+    )
+    .unwrap();
+
+    let srv = XinetdServer::spawn_tcp(&src_cas, &["--unsigned"]);
+
+    let ls_out = Command::new(BIN)
+        .args(["--cas"])
+        .arg(&dst_cas)
+        .args(["ls", &srv.addr, "--prefix", "costinm/ssh-mesh", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        ls_out.status.success(),
+        "cfs-sync ls failed: {}",
+        String::from_utf8_lossy(&ls_out.stderr)
+    );
+    let ls_stdout = String::from_utf8_lossy(&ls_out.stdout);
+    assert!(ls_stdout.contains("costinm/ssh-mesh/ssh-mesh-1.cfs"), "{ls_stdout}");
+    assert!(ls_stdout.contains("costinm/ssh-mesh/ssh-mesh-2.cfs"), "{ls_stdout}");
+    assert!(ls_stdout.contains(&hex::encode(d1)), "{ls_stdout}");
+    assert!(ls_stdout.contains(&hex::encode(d2)), "{ls_stdout}");
+
+    let p1 = Command::new(BIN)
+        .args(["--cas"])
+        .arg(&dst_cas)
+        .args([
+            "pull",
+            "--next",
+            &format!("{}/costinm/ssh-mesh/ssh-mesh-1", srv.addr),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        p1.status.success(),
+        "pull --next v1 failed: {}",
+        String::from_utf8_lossy(&p1.stderr)
+    );
+    assert!(String::from_utf8_lossy(&p1.stdout).contains("version=1"));
+
+    let sw1 = Command::new(BIN)
+        .args(["--cas"])
+        .arg(&dst_cas)
+        .args(["slot", "switch", "costinm/ssh-mesh/ssh-mesh"])
+        .output()
+        .unwrap();
+    assert!(
+        sw1.status.success(),
+        "slot switch v1 failed: {}",
+        String::from_utf8_lossy(&sw1.stderr)
+    );
+
+    let st1 = Command::new(BIN)
+        .args(["--cas"])
+        .arg(&dst_cas)
+        .args(["slot", "status", "costinm/ssh-mesh/ssh-mesh", "--json"])
+        .output()
+        .unwrap();
+    assert!(st1.status.success());
+    let st1_json = String::from_utf8_lossy(&st1.stdout);
+    assert!(st1_json.contains("\"app\":\"costinm/ssh-mesh/ssh-mesh\""));
+    assert!(st1_json.contains("\"version\":1"));
+
+    let p2 = Command::new(BIN)
+        .args(["--cas"])
+        .arg(&dst_cas)
+        .args([
+            "pull",
+            "--next",
+            &format!("{}/costinm/ssh-mesh/ssh-mesh-2", srv.addr),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        p2.status.success(),
+        "pull --next v2 failed: {}",
+        String::from_utf8_lossy(&p2.stderr)
+    );
+
+    assert!(Command::new(BIN)
+        .args(["--cas"])
+        .arg(&dst_cas)
+        .args(["slot", "switch", "costinm/ssh-mesh/ssh-mesh"])
+        .status()
+        .unwrap()
+        .success());
+
+    // Monotonic downgrade attempt via pull --next v1 (when v2 is active/staged) must fail.
+    let downgrade = Command::new(BIN)
+        .args(["--cas"])
+        .arg(&dst_cas)
+        .args([
+            "pull",
+            "--next",
+            &format!("{}/costinm/ssh-mesh/ssh-mesh-1", srv.addr),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !downgrade.status.success(),
+        "pull --next downgrade v1 below v2 must be rejected"
+    );
+    assert!(
+        String::from_utf8_lossy(&downgrade.stderr).contains("downgrade"),
+        "expected downgrade error, got: {}",
+        String::from_utf8_lossy(&downgrade.stderr)
+    );
+
+    srv.shutdown_and_assert_ok();
+
+    let rb = Command::new(BIN)
+        .args(["--cas"])
+        .arg(&dst_cas)
+        .args(["slot", "rollback", "costinm/ssh-mesh/ssh-mesh"])
+        .output()
+        .unwrap();
+    assert!(rb.status.success());
+    assert!(String::from_utf8_lossy(&rb.stdout).contains("version=1"));
+
+    assert!(Command::new(BIN)
+        .args(["--cas"])
+        .arg(&dst_cas)
+        .args(["slot", "switch", "costinm/ssh-mesh/ssh-mesh"])
+        .status()
+        .unwrap()
+        .success());
+
+    let prom = Command::new(BIN)
+        .args(["--cas"])
+        .arg(&dst_cas)
+        .args(["slot", "promote", "costinm/ssh-mesh/ssh-mesh"])
+        .output()
+        .unwrap();
+    assert!(
+        prom.status.success(),
+        "slot promote failed: {}",
+        String::from_utf8_lossy(&prom.stderr)
+    );
+    let prom_out = String::from_utf8_lossy(&prom.stdout);
+    assert!(prom_out.contains("version=2"));
+    assert!(prom_out.contains("cleared_next=true"));
+    assert!(prom_out.contains("costinm/ssh-mesh/ssh-mesh-1.cfs"));
+
+    let refs_sub = dst_cas.join("images/refs/costinm/ssh-mesh");
+    assert!(!refs_sub.join("ssh-mesh-1.cfs").exists());
+    assert!(!refs_sub.join("ssh-mesh-1.cfs.sig").exists());
+    assert!(refs_sub.join("ssh-mesh-2.cfs.sig").is_file());
+    assert_eq!(
+        fs::read_link(refs_sub.join("ssh-mesh.cfs")).unwrap(),
+        Path::new("ssh-mesh-2.cfs")
+    );
+    assert_eq!(
+        fs::read_link(refs_sub.join("ssh-mesh-stable.cfs")).unwrap(),
+        Path::new("ssh-mesh-2.cfs")
+    );
+}
+
+#[test]
+fn default_sign_keys_from_home_replaces_builder_sig_and_drops_flag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = tmp.path().join("cas");
+    let home = tmp.path().join("home");
+    let signing_dir = home.join(".config/initos/signing");
+    let efi_dir = tmp.path().join("efivars");
+    fs::create_dir_all(&signing_dir).unwrap();
+    fs::create_dir_all(&efi_dir).unwrap();
+
+    populate_cas(&cas, "app.cfs", &[("app.bin", &vec![0x44u8; 4096])], &[]);
+    // Pre-existing builder signature sidecar that should be replaced automatically.
+    fs::write(cas.join("images/refs/app.cfs.sig"), b"stale-builder-sig").unwrap();
+
+    let (priv_key, key_id, _cert_der, cert_pem, efi_db) = build_rsa_cert_and_esl();
+    let pkcs8_pem = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        base64::engine::general_purpose::STANDARD.encode(priv_key.to_pkcs8_der().unwrap().as_bytes())
+    );
+    fs::write(signing_dir.join("db.key"), pkcs8_pem).unwrap();
+    fs::write(signing_dir.join("db.crt"), &cert_pem).unwrap();
+    fs::write(efi_dir.join("db-d719b2cb-3d3a-4596-a3bc-dad00e67656f"), efi_db).unwrap();
+
+    // `--replace-sigs` flag must no longer be accepted.
+    let old_flag = Command::new(BIN)
+        .env("HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("CFS_SIGN_KEYS")
+        .args(["--cas"])
+        .arg(&cas)
+        .args(["sign", "--replace-sigs", "app"])
+        .output()
+        .unwrap();
+    assert!(!old_flag.status.success(), "--replace-sigs should be rejected");
+
+    // Sign with zero `--keys` and zero `--replace-sigs`.
+    let out = Command::new(BIN)
+        .env("HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("CFS_SIGN_KEYS")
+        .args(["--cas"])
+        .arg(&cas)
+        .args(["sign", "app"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "default home signing failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !cas.join("images/refs/app.cfs.sig").exists(),
+        "stale builder .sig should be removed automatically"
+    );
+    assert!(cas.join(format!("images/refs/app.cfs.{key_id}.db.sig")).exists());
+
+    let verify = Command::new(BIN)
+        .env("CFS_EFI_PATH", &efi_dir)
+        .args(["--cas"])
+        .arg(&cas)
+        .args(["verify", "app"])
+        .output()
+        .unwrap();
+    assert!(
+        verify.status.success(),
+        "verify after default sign failed: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+}
+
+#[test]
+fn sign_versioned_and_pull_next_unversioned_automate_numbering() {
+    let tmp = tempfile::tempdir().unwrap();
+    let signer_cas = tmp.path().join("signer-cas");
+    let worker_cas = tmp.path().join("worker-cas");
+    let home = tmp.path().join("home");
+    let signing_dir = home.join(".config/initos/signing");
+    let efi_dir = tmp.path().join("efivars");
+    fs::create_dir_all(&signing_dir).unwrap();
+    fs::create_dir_all(&efi_dir).unwrap();
+    fs::create_dir_all(&worker_cas).unwrap();
+
+    let (priv_key, key_id, _cert_der, cert_pem, efi_db) = build_rsa_cert_and_esl();
+    let pkcs8_pem = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        base64::engine::general_purpose::STANDARD.encode(priv_key.to_pkcs8_der().unwrap().as_bytes())
+    );
+    fs::write(signing_dir.join("db.key"), pkcs8_pem).unwrap();
+    fs::write(signing_dir.join("db.crt"), &cert_pem).unwrap();
+    fs::write(efi_dir.join("db-d719b2cb-3d3a-4596-a3bc-dad00e67656f"), efi_db).unwrap();
+
+    // Builder builds unversioned `app.cfs` with builder `.sig`; signer runs `sign --versioned app`.
+    let builder_key = SigningKey::generate(&mut OsRng);
+    let (d1, _) = populate_cas(&signer_cas, "app.cfs", &[("bin", &vec![0x11u8; 4096])], &[]);
+    fs::write(
+        signer_cas.join("images/refs/app.cfs.sig"),
+        builder_key.sign(&d1).to_bytes(),
+    )
+    .unwrap();
+
+    let s1 = Command::new(BIN)
+        .env("HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("CFS_SIGN_KEYS")
+        .args(["--cas"])
+        .arg(&signer_cas)
+        .args(["sign", "--versioned", "app"])
+        .output()
+        .unwrap();
+    assert!(
+        s1.status.success(),
+        "sign --versioned v1 failed: {}",
+        String::from_utf8_lossy(&s1.stderr)
+    );
+    assert!(signer_cas.join(format!("images/refs/app-1.cfs.{key_id}.db.sig")).is_file());
+    assert!(!signer_cas.join("images/refs/app.cfs.sig").exists());
+    assert_eq!(
+        fs::read_link(signer_cas.join("images/refs/app.cfs")).unwrap(),
+        Path::new("app-1.cfs")
+    );
+
+    // Rebuild unversioned `app.cfs` and run `sign --versioned app` again -> app-2.cfs.
+    let (d2, _) = populate_cas(&signer_cas, "app.cfs", &[("bin", &vec![0x22u8; 4096])], &[]);
+    fs::write(
+        signer_cas.join("images/refs/app.cfs.sig"),
+        builder_key.sign(&d2).to_bytes(),
+    )
+    .unwrap();
+
+    let s2 = Command::new(BIN)
+        .env("HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("CFS_SIGN_KEYS")
+        .args(["--cas"])
+        .arg(&signer_cas)
+        .args(["sign", "--versioned", "app"])
+        .output()
+        .unwrap();
+    assert!(
+        s2.status.success(),
+        "sign --versioned v2 failed: {}",
+        String::from_utf8_lossy(&s2.stderr)
+    );
+    assert!(signer_cas.join(format!("images/refs/app-2.cfs.{key_id}.db.sig")).is_file());
+    assert!(!signer_cas.join("images/refs/app.cfs.sig").exists());
+    assert_eq!(
+        fs::read_link(signer_cas.join("images/refs/app.cfs")).unwrap(),
+        Path::new("app-2.cfs")
+    );
+
+    // Worker pulls unversioned `srv/app` with `--next` twice, seeing automated local -1 then -2.
+    let pub_b64 = base64::engine::general_purpose::STANDARD.encode(builder_key.verifying_key().as_bytes());
+    let pub_file = tmp.path().join("builder.pub");
+    fs::write(&pub_file, format!("{pub_b64}\n")).unwrap();
+    fs::write(
+        worker_cas.join("config"),
+        format!("pub_key = {}\nunsigned = true\n", pub_file.display()),
+    )
+    .unwrap();
+
+    let remote_cas = tmp.path().join("remote-unversioned-cas");
+    let (rd1, _) = populate_cas(&remote_cas, "app.cfs", &[("bin", &vec![0x31u8; 4096])], &[]);
+    fs::write(
+        remote_cas.join("images/refs/app.cfs.sig"),
+        builder_key.sign(&rd1).to_bytes(),
+    )
+    .unwrap();
+
+    let srv1 = XinetdServer::spawn_tcp(&remote_cas, &["--unsigned"]);
+    let p1 = Command::new(BIN)
+        .args(["--cas"])
+        .arg(&worker_cas)
+        .args(["pull", "--next", &format!("{}/app", srv1.addr)])
+        .output()
+        .unwrap();
+    srv1.shutdown_and_assert_ok();
+    assert!(
+        p1.status.success(),
+        "pull --next v1 failed: {}",
+        String::from_utf8_lossy(&p1.stderr)
+    );
+    assert!(String::from_utf8_lossy(&p1.stdout).contains("version=1"));
+    assert_eq!(
+        fs::read_link(worker_cas.join("images/refs/app-next.cfs")).unwrap(),
+        Path::new("app-1.cfs")
+    );
+
+    assert!(Command::new(BIN)
+        .args(["--cas"])
+        .arg(&worker_cas)
+        .args(["slot", "switch", "app"])
+        .status()
+        .unwrap()
+        .success());
+
+    let (rd2, _) = populate_cas(&remote_cas, "app.cfs", &[("bin", &vec![0x32u8; 4096])], &[]);
+    fs::write(
+        remote_cas.join("images/refs/app.cfs.sig"),
+        builder_key.sign(&rd2).to_bytes(),
+    )
+    .unwrap();
+
+    let srv2 = XinetdServer::spawn_tcp(&remote_cas, &["--unsigned"]);
+    let p2 = Command::new(BIN)
+        .args(["--cas"])
+        .arg(&worker_cas)
+        .args(["pull", "--next", &format!("{}/app", srv2.addr)])
+        .output()
+        .unwrap();
+    srv2.shutdown_and_assert_ok();
+    assert!(
+        p2.status.success(),
+        "pull --next v2 failed: {}",
+        String::from_utf8_lossy(&p2.stderr)
+    );
+    assert!(String::from_utf8_lossy(&p2.stdout).contains("version=2"));
+    assert_eq!(
+        fs::read_link(worker_cas.join("images/refs/app.cfs")).unwrap(),
+        Path::new("app-1.cfs")
+    );
+    assert_eq!(
+        fs::read_link(worker_cas.join("images/refs/app-next.cfs")).unwrap(),
+        Path::new("app-2.cfs")
+    );
+
+    assert!(Command::new(BIN)
+        .args(["--cas"])
+        .arg(&worker_cas)
+        .args(["slot", "switch", "app"])
+        .status()
+        .unwrap()
+        .success());
+    let prom = Command::new(BIN)
+        .args(["--cas"])
+        .arg(&worker_cas)
+        .args(["slot", "promote", "app"])
+        .output()
+        .unwrap();
+    assert!(prom.status.success(), "{}", String::from_utf8_lossy(&prom.stderr));
+    assert!(!worker_cas.join("images/refs/app-1.cfs").exists());
+    assert!(worker_cas.join("images/refs/app-2.cfs").exists());
+    assert_eq!(
+        fs::read_link(worker_cas.join("images/refs/app-stable.cfs")).unwrap(),
+        Path::new("app-2.cfs")
+    );
 }

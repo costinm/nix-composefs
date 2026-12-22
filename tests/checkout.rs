@@ -9,6 +9,7 @@ use nix_composefs::build::{build, build_source_dir, BuildMode, BuildOptions};
 use nix_composefs::checkout::{checkout, CheckoutOptions};
 use nix_composefs::gc::{gc, GcOptions};
 use nix_composefs::store::StorePath;
+use nix_composefs::FsVerityHashValue;
 
 fn write_file_mode(path: &Path, content: &[u8], mode: u32) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -44,6 +45,7 @@ fn checkout_arbitrary_directory_hardlinks_and_gc_protects() {
             mode: BuildMode::Copy,
             native_redirects: false,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -57,6 +59,7 @@ fn checkout_arbitrary_directory_hardlinks_and_gc_protects() {
         subpath: None,
         require_verity: false,
         register_nix_db: false,
+        force: false,
         print_nix_db: false,
         nix_store_prefix: "/nix/store".into(),
     })
@@ -126,6 +129,7 @@ fn checkout_subpath_extracts_single_dir_or_leaf() {
             mode: BuildMode::Copy,
             native_redirects: false,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -139,6 +143,7 @@ fn checkout_subpath_extracts_single_dir_or_leaf() {
         subpath: Some("pkg-a".into()),
         require_verity: false,
         register_nix_db: false,
+        force: false,
         print_nix_db: false,
         nix_store_prefix: "/nix/store".into(),
     })
@@ -161,6 +166,7 @@ fn checkout_subpath_extracts_single_dir_or_leaf() {
         subpath: Some("pkg-b/other.bin".into()),
         require_verity: false,
         register_nix_db: false,
+        force: false,
         print_nix_db: false,
         nix_store_prefix: "/nix/store".into(),
     })
@@ -210,13 +216,14 @@ fn checkout_nix_closure_generates_exact_nar_registration_and_loads_nix_db() {
     build(
         &completion,
         &BuildOptions {
-            store: src_store,
+            store: src_store.clone(),
             cas: cas.clone(),
-            image: "nix-closure.composefs".into(),
+            image: "nix-closure.cfs".into(),
             threads: 1,
             mode: BuildMode::Copy,
             native_redirects: false,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -226,11 +233,12 @@ fn checkout_nix_closure_generates_exact_nar_registration_and_loads_nix_db() {
     let dest_store = nix_root.join("nix/store");
     let report = checkout(&CheckoutOptions {
         cas: cas.clone(),
-        image: "nix-closure.composefs".into(),
+        image: "nix-closure.cfs".into(),
         dest: dest_store.clone(),
         subpath: None,
         require_verity: false,
         register_nix_db: false,
+        force: false,
         print_nix_db: true,
         nix_store_prefix: "/nix/store".into(),
     })
@@ -298,8 +306,7 @@ fn checkout_nix_closure_generates_exact_nar_registration_and_loads_nix_db() {
                 "checkout",
                 "--cas",
                 cas.to_str().unwrap(),
-                "--image",
-                "nix-closure.composefs",
+                "nix-closure.cfs",
                 cli_store.to_str().unwrap(),
                 "--import",
             ])
@@ -352,6 +359,129 @@ fn checkout_nix_closure_generates_exact_nar_registration_and_loads_nix_db() {
                 .nlink(),
             3
         );
+
+        // Incremental re-checkout skips all 3 already-valid store paths without re-registering.
+        let rerun_out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+            .args([
+                "checkout",
+                "--cas",
+                cas.to_str().unwrap(),
+                "nix-closure.cfs",
+                cli_store.to_str().unwrap(),
+                "--import",
+            ])
+            .env("NIX_CONFIG", &nix_cfg)
+            .output()
+            .unwrap();
+        assert!(
+            rerun_out.status.success(),
+            "incremental nix-cfs checkout --import failed: {}",
+            String::from_utf8_lossy(&rerun_out.stderr)
+        );
+        let rerun_stdout = String::from_utf8_lossy(&rerun_out.stdout);
+        assert!(rerun_stdout.contains("nix_db=0"), "unexpected stdout: {rerun_stdout}");
+        assert!(
+            rerun_stdout.contains("skipped_valid=3"),
+            "unexpected stdout: {rerun_stdout}"
+        );
+
+        // Add a new store path referencing already-valid `dep`; only `app2` is registered,
+        // while its dependency reference to skipped `dep` is still preserved.
+        let app2 = "cccccccccccccccccccccccccccccccc-app2";
+        write_file_mode(
+            &src_store.join(app2).join("bin/wrapper2"),
+            format!("#!/bin/sh\nexec /nix/store/{dep}/bin/tool {}\n", "z".repeat(100)).as_bytes(),
+            0o755,
+        );
+        let v2_completion = [
+            StorePath::parse(demo).unwrap(),
+            StorePath::parse(dep).unwrap(),
+            StorePath::parse(app).unwrap(),
+            StorePath::parse(app2).unwrap(),
+        ];
+        build(
+            &v2_completion,
+            &BuildOptions {
+                store: src_store.clone(),
+                cas: cas.clone(),
+                image: "nix-closure-v2.cfs".into(),
+                threads: 1,
+                mode: BuildMode::Copy,
+                native_redirects: false,
+                verify_existing: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let inc_out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+            .args([
+                "checkout",
+                "--cas",
+                cas.to_str().unwrap(),
+                "nix-closure-v2.cfs",
+                cli_store.to_str().unwrap(),
+                "--import",
+            ])
+            .env("NIX_CONFIG", &nix_cfg)
+            .output()
+            .unwrap();
+        assert!(
+            inc_out.status.success(),
+            "incremental v2 checkout --import failed: {}",
+            String::from_utf8_lossy(&inc_out.stderr)
+        );
+        let inc_stdout = String::from_utf8_lossy(&inc_out.stdout);
+        assert!(inc_stdout.contains("nix_db=1"), "unexpected stdout: {inc_stdout}");
+        assert!(inc_stdout.contains("skipped_valid=3"), "unexpected stdout: {inc_stdout}");
+
+        let verify_app2 = Command::new("nix-store")
+            .args(["--verify-path", &format!("/nix/store/{app2}")])
+            .env("NIX_CONFIG", &nix_cfg)
+            .output()
+            .unwrap();
+        assert!(
+            verify_app2.status.success(),
+            "nix-store --verify-path app2 failed: {}",
+            String::from_utf8_lossy(&verify_app2.stderr)
+        );
+        let qr_app2 = Command::new("nix-store")
+            .args(["-qR", &format!("/nix/store/{app2}")])
+            .env("NIX_CONFIG", &nix_cfg)
+            .output()
+            .unwrap();
+        assert!(qr_app2.status.success());
+        let qr_app2_str = String::from_utf8_lossy(&qr_app2.stdout);
+        assert!(
+            qr_app2_str.contains(&format!("/nix/store/{dep}")),
+            "app2 closure missing dep reference:\n{qr_app2_str}"
+        );
+
+        // `--force` bypasses valid-path skipping and registers all paths again.
+        let force_out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+            .args([
+                "checkout",
+                "--cas",
+                cas.to_str().unwrap(),
+                "nix-closure.cfs",
+                cli_store.to_str().unwrap(),
+                "--import",
+                "--force",
+            ])
+            .env("NIX_CONFIG", &nix_cfg)
+            .output()
+            .unwrap();
+        assert!(
+            force_out.status.success(),
+            "forced nix-cfs checkout --import failed: {}",
+            String::from_utf8_lossy(&force_out.stderr)
+        );
+        let force_stdout = String::from_utf8_lossy(&force_out.stdout);
+        assert!(force_stdout.contains("nix_db=3"), "unexpected stdout: {force_stdout}");
+        assert!(
+            !force_stdout.contains("skipped_valid="),
+            "unexpected stdout: {force_stdout}"
+        );
     }
 }
 
@@ -402,7 +532,7 @@ fn import_directory_tree_creates_mountable_composefs_and_verity_objects() {
 
     // Every object under `cas/objects/xx/<62-hex>` is linked read-only (`0444`).
     let mut obj_count = 0usize;
-    let mut any_verity = false;
+    let mut verity_count = 0usize;
     for dir_entry in std::fs::read_dir(cas.join("objects")).unwrap() {
         let dir_entry = dir_entry.unwrap();
         if !dir_entry.file_type().unwrap().is_dir() {
@@ -418,13 +548,20 @@ fn import_directory_tree_creates_mountable_composefs_and_verity_objects() {
                     std::fs::File::open(&path).unwrap(),
                 )
             {
-                any_verity = true;
+                verity_count += 1;
             }
             obj_count += 1;
         }
     }
     // app1/app2 deduplicated + blob.dat + EROFS image object = 3 objects.
     assert_eq!(obj_count, 3);
+    let any_verity = verity_count > 0;
+    if any_verity {
+        assert_eq!(
+            verity_count, obj_count,
+            "import should enable kernel fs-verity on every CAS object when supported"
+        );
+    }
 
     if Command::new("fsck.erofs").arg("--version").output().is_ok() {
         let fsck = Command::new("fsck.erofs")
@@ -489,6 +626,7 @@ fn import_directory_tree_creates_mountable_composefs_and_verity_objects() {
         subpath: None,
         require_verity: any_verity,
         register_nix_db: false,
+        force: false,
         print_nix_db: false,
         nix_store_prefix: "/nix/store".into(),
     })
@@ -528,6 +666,7 @@ fn checkout_preserves_existing_dest_root_mode() {
             mode: BuildMode::Copy,
             native_redirects: false,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -542,10 +681,420 @@ fn checkout_preserves_existing_dest_root_mode() {
         subpath: None,
         require_verity: false,
         register_nix_db: false,
+        force: false,
         print_nix_db: false,
         nix_store_prefix: "/nix/store".into(),
     })
     .unwrap();
 
     assert_eq!(std::fs::metadata(&dest).unwrap().mode() & 0o7777, 0o1775);
+}
+
+#[test]
+fn checkout_single_arg_defaults_to_store_and_auto_import() {
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path();
+    let store_src = root.join("src-store");
+    let cas = root.join("cas");
+    let checkout_store = root.join("checkout-store");
+    let custom_dir = root.join("custom-dir");
+    let mock_bin = root.join("bin");
+    let args_log = root.join("nix-store-args.log");
+    let stdin_log = root.join("nix-store-stdin.log");
+
+    let entry = format!("{}-demo", "a".repeat(32));
+    let src_pkg = store_src.join(&entry);
+    write_file_mode(&src_pkg.join("bin/demo"), b"#!/bin/sh\necho demo\n", 0o755);
+
+    std::fs::create_dir_all(&mock_bin).unwrap();
+    let shim = mock_bin.join("nix-store");
+    std::fs::write(
+        &shim,
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "$MOCK_NIX_ARGS_LOG"
+case "$*" in
+  *--load-db*) cat >> "$MOCK_NIX_STDIN_LOG" ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    build(&[StorePath::parse(&entry).unwrap()], &BuildOptions {
+        store: store_src.clone(),
+        cas: cas.clone(),
+        image: "demo.cfs".into(),
+        threads: 1,
+        mode: BuildMode::Copy,
+        native_redirects: false,
+        verify_existing: false,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let path_env = match std::env::var_os("PATH") {
+        Some(orig) => format!("{}:{}", mock_bin.display(), orig.to_string_lossy()),
+        None => mock_bin.display().to_string(),
+    };
+
+    // 1. Single-arg `nix-cfs checkout <IMAGE>`: defaults DEST to `--store` and auto-imports DB.
+    let single = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+        .args([
+            "checkout",
+            "--cas",
+            cas.to_str().unwrap(),
+            "--store",
+            checkout_store.to_str().unwrap(),
+            "demo",
+        ])
+        .env("PATH", &path_env)
+        .env("NIX_CONFIG", "")
+        .env("MOCK_NIX_ARGS_LOG", &args_log)
+        .env("MOCK_NIX_STDIN_LOG", &stdin_log)
+        .output()
+        .unwrap();
+    assert!(
+        single.status.success(),
+        "single-arg checkout failed: {}",
+        String::from_utf8_lossy(&single.stderr)
+    );
+    assert!(checkout_store.join(&entry).join("bin/demo").exists());
+    let recorded_args = std::fs::read_to_string(&args_log).unwrap();
+    assert!(
+        recorded_args.contains("--store local --load-db"),
+        "expected `--store local --load-db`, got: {recorded_args}"
+    );
+    let recorded_stdin = std::fs::read_to_string(&stdin_log).unwrap();
+    assert!(
+        recorded_stdin.contains(&format!("{}/{entry}", checkout_store.display())),
+        "expected registered store path in stdin, got: {recorded_stdin}"
+    );
+
+    // 2. Single-arg with `--no-import`: materializes into `--store`, skips DB import.
+    std::fs::remove_dir_all(&checkout_store).unwrap();
+    std::fs::remove_file(&args_log).unwrap();
+    std::fs::remove_file(&stdin_log).unwrap();
+    let no_import = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+        .args([
+            "checkout",
+            "--cas",
+            cas.to_str().unwrap(),
+            "--store",
+            checkout_store.to_str().unwrap(),
+            "--no-import",
+            "demo",
+        ])
+        .env("PATH", &path_env)
+        .env("NIX_CONFIG", "")
+        .env("MOCK_NIX_ARGS_LOG", &args_log)
+        .env("MOCK_NIX_STDIN_LOG", &stdin_log)
+        .output()
+        .unwrap();
+    assert!(
+        no_import.status.success(),
+        "--no-import checkout failed: {}",
+        String::from_utf8_lossy(&no_import.stderr)
+    );
+    assert!(checkout_store.join(&entry).join("bin/demo").exists());
+    assert!(!args_log.exists(), "nix-store should not run with --no-import");
+
+    // 3. Explicit 2-arg `nix-cfs checkout <IMAGE> <DEST>`: unpacks full container rootfs, skips DB import.
+    let custom = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+        .args([
+            "checkout",
+            "--cas",
+            cas.to_str().unwrap(),
+            "demo",
+            custom_dir.to_str().unwrap(),
+        ])
+        .env("PATH", &path_env)
+        .env("NIX_CONFIG", "")
+        .env("MOCK_NIX_ARGS_LOG", &args_log)
+        .env("MOCK_NIX_STDIN_LOG", &stdin_log)
+        .output()
+        .unwrap();
+    assert!(
+        custom.status.success(),
+        "two-arg checkout failed: {}",
+        String::from_utf8_lossy(&custom.stderr)
+    );
+    assert!(custom_dir.join("nix/store").join(&entry).join("bin/demo").exists());
+    assert_eq!(
+        std::fs::read_link(custom_dir.join("bin/demo")).unwrap(),
+        Path::new(&format!("/nix/store/{entry}/bin/demo"))
+    );
+    assert_eq!(
+        std::fs::read_link(custom_dir.join("opt/demo")).unwrap(),
+        Path::new(&format!("/nix/store/{entry}"))
+    );
+    assert_eq!(
+        std::fs::read_link(custom_dir.join("nix/var/nix/profiles/default")).unwrap(),
+        Path::new(&format!("/nix/store/{entry}"))
+    );
+    assert!(custom_dir.join("home/demo").is_dir());
+    assert!(!custom_dir.join("home/app").exists());
+    assert_eq!(
+        std::fs::metadata(custom_dir.join("var/tmp")).unwrap().mode() & 0o7777,
+        0o1777
+    );
+    assert!(custom_dir.join("etc/passwd").is_file());
+    assert!(!args_log.exists(), "nix-store should not run with explicit DEST");
+}
+
+#[test]
+fn export_cli_creates_independent_rw_copies_and_preserves_cas() {
+    let td = std::env::var_os("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| !p.starts_with("/build") && p.is_dir())
+        .and_then(|p| tempfile::tempdir_in(p).ok())
+        .unwrap_or_else(|| tempfile::tempdir().unwrap());
+
+    let root = td.path();
+    let src = root.join("src-bundle");
+    let cas = root.join("cas");
+    let exported = root.join("exported");
+    let checked_out = root.join("checked-out");
+
+    let inline_data = b"small inline file\n";
+    let blob_data = vec![0x5au8; 8192];
+    let script_data = format!("#!/bin/sh\n# {}\necho exported\n", "z".repeat(120)).into_bytes();
+
+    write_file_mode(&src.join("etc/inline.conf"), inline_data, 0o444);
+    write_file_mode(&src.join("share/blob1.bin"), &blob_data, 0o444);
+    write_file_mode(&src.join("share/blob2.bin"), &blob_data, 0o444);
+    write_file_mode(&src.join("bin/run"), &script_data, 0o555);
+    std::os::unix::fs::symlink("../bin/run", src.join("etc/run-link")).unwrap();
+
+    let imp = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+        .args(["import", "--cas", cas.to_str().unwrap(), src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        imp.status.success(),
+        "nix-cfs import failed: {}",
+        String::from_utf8_lossy(&imp.stderr)
+    );
+
+    // `nix-cfs import` seals CAS objects best-effort when kernel fs-verity is supported.
+    // Replace one CAS object with an unsealed `0444` copy to verify `export --require-verity` rejects it.
+    let unsealed_digest =
+        composefs::fsverity::compute_verity::<nix_composefs::Sha256HashValue>(&blob_data);
+    let unsealed_obj = cas
+        .join("objects")
+        .join(unsealed_digest.to_object_pathname());
+    if let Ok(Some(measured)) =
+        fs_verity::measure_verity_opt::<nix_composefs::Sha256HashValue>(
+            std::fs::File::open(&unsealed_obj).unwrap(),
+        )
+    {
+        assert_eq!(measured, unsealed_digest);
+        std::fs::remove_file(&unsealed_obj).unwrap();
+        std::fs::write(&unsealed_obj, &blob_data).unwrap();
+        std::fs::set_permissions(&unsealed_obj, std::fs::Permissions::from_mode(0o444)).unwrap();
+    }
+
+    // Backing CAS object lacks kernel verity; `--require-verity` must fail.
+    let req_fail = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+        .args([
+            "export",
+            "--cas",
+            cas.to_str().unwrap(),
+            "--require-verity",
+            "src-bundle",
+            root.join("should-fail").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !req_fail.status.success(),
+        "export --require-verity must fail when object lacks kernel fs-verity"
+    );
+
+    // Full export produces independent R/W copies (`st_nlink == 1`, `0644`/`0755`, no verity).
+    let out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+        .args([
+            "export",
+            "--cas",
+            cas.to_str().unwrap(),
+            "src-bundle",
+            exported.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "nix-cfs export failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("export:"), "stdout: {stdout}");
+    assert!(stdout.contains("copied=3"), "stdout: {stdout}");
+    assert!(stdout.contains("inline=1"), "stdout: {stdout}");
+    assert!(stdout.contains("symlinks=1"), "stdout: {stdout}");
+
+    assert_eq!(std::fs::read(exported.join("etc/inline.conf")).unwrap(), inline_data);
+    assert_eq!(std::fs::read(exported.join("share/blob1.bin")).unwrap(), blob_data);
+    assert_eq!(std::fs::read(exported.join("share/blob2.bin")).unwrap(), blob_data);
+    assert_eq!(std::fs::read(exported.join("bin/run")).unwrap(), script_data);
+    assert_eq!(
+        std::fs::read_link(exported.join("etc/run-link")).unwrap(),
+        Path::new("../bin/run")
+    );
+
+    for (rel, expected_mode) in [
+        ("etc/inline.conf", 0o644),
+        ("share/blob1.bin", 0o644),
+        ("share/blob2.bin", 0o644),
+        ("bin/run", 0o755),
+    ] {
+        let p = exported.join(rel);
+        let st = std::fs::metadata(&p).unwrap();
+        assert_eq!(st.mode() & 0o777, expected_mode, "{rel}");
+        assert_eq!(st.nlink(), 1, "{rel} should not be hardlinked");
+        assert!(
+            fs_verity::measure_verity_opt::<nix_composefs::Sha256HashValue>(
+                std::fs::File::open(&p).unwrap()
+            )
+            .unwrap()
+            .is_none(),
+            "exported file {rel} must not have kernel fs-verity enabled"
+        );
+    }
+
+    let blob_digest = composefs::fsverity::compute_verity::<nix_composefs::Sha256HashValue>(&blob_data);
+    let cas_obj = cas.join("objects").join(blob_digest.to_object_pathname());
+    let cas_st = std::fs::metadata(&cas_obj).unwrap();
+    assert_ne!(
+        (cas_st.dev(), cas_st.ino()),
+        (
+            std::fs::metadata(exported.join("share/blob1.bin")).unwrap().dev(),
+            std::fs::metadata(exported.join("share/blob1.bin")).unwrap().ino(),
+        )
+    );
+    assert_ne!(
+        std::fs::metadata(exported.join("share/blob1.bin")).unwrap().ino(),
+        std::fs::metadata(exported.join("share/blob2.bin")).unwrap().ino(),
+        "duplicate exported files must remain independent inodes"
+    );
+
+    // Mutate exported files in-place without chmod; CAS objects and `checkout` must stay intact.
+    std::fs::write(exported.join("share/blob1.bin"), vec![0x11u8; 8192]).unwrap();
+    std::fs::write(exported.join("etc/inline.conf"), b"edited").unwrap();
+    assert_eq!(std::fs::read(&cas_obj).unwrap(), blob_data);
+
+    // Subpath exports (directory and single leaf file).
+    let sub_dir = root.join("sub-share");
+    let sub_dir_out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+        .args([
+            "export",
+            "--cas",
+            cas.to_str().unwrap(),
+            "--subpath",
+            "share",
+            "src-bundle",
+            sub_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(sub_dir_out.status.success());
+    assert_eq!(std::fs::read(sub_dir.join("blob1.bin")).unwrap(), blob_data);
+    assert_eq!(std::fs::metadata(sub_dir.join("blob1.bin")).unwrap().mode() & 0o777, 0o644);
+
+    let sub_file = root.join("single-run");
+    let sub_file_out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+        .args([
+            "export",
+            "--cas",
+            cas.to_str().unwrap(),
+            "--subpath",
+            "bin/run",
+            "src-bundle",
+            sub_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(sub_file_out.status.success());
+    assert_eq!(std::fs::read(&sub_file).unwrap(), script_data);
+    assert_eq!(std::fs::metadata(&sub_file).unwrap().mode() & 0o777, 0o755);
+
+    // Run `checkout` (enabling kernel fs-verity if supported), then verify `--require-verity` export.
+    let ck = checkout(&CheckoutOptions {
+        cas: cas.clone(),
+        image: "src-bundle".into(),
+        dest: checked_out.clone(),
+        subpath: None,
+        require_verity: false,
+        register_nix_db: false,
+        force: false,
+        print_nix_db: false,
+        nix_store_prefix: "/nix/store".into(),
+    })
+    .unwrap();
+    assert_eq!(std::fs::metadata(checked_out.join("share/blob1.bin")).unwrap().mode() & 0o777, 0o444);
+    assert_eq!(std::fs::metadata(checked_out.join("bin/run")).unwrap().nlink(), 2);
+
+    if ck.verity_enabled > 0 {
+        let verified_rw = root.join("verified-rw");
+        let vout = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+            .args([
+                "export",
+                "--cas",
+                cas.to_str().unwrap(),
+                "--require-verity",
+                "src-bundle",
+                verified_rw.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            vout.status.success(),
+            "export --require-verity after checkout failed: {}",
+            String::from_utf8_lossy(&vout.stderr)
+        );
+        // Even with FICLONE on verity-enabled btrfs CAS objects, exported copies remain R/W and non-verity.
+        let p = verified_rw.join("share/blob1.bin");
+        assert_eq!(std::fs::metadata(&p).unwrap().mode() & 0o777, 0o644);
+        assert_eq!(std::fs::metadata(&p).unwrap().nlink(), 1);
+        assert!(
+            fs_verity::measure_verity_opt::<nix_composefs::Sha256HashValue>(
+                std::fs::File::open(&p).unwrap()
+            )
+            .unwrap()
+            .is_none(),
+            "FICLONE from verity CAS object must not mark exported R/W copy with fs-verity"
+        );
+        std::fs::write(&p, b"rewritten after verity ficlone").unwrap();
+    }
+
+    // Cross-FS export (streaming copy fallback + fd rewind after userspace verity verification).
+    let shm = Path::new("/dev/shm");
+    if shm.is_dir() && std::fs::metadata(shm).unwrap().dev() != std::fs::metadata(root).unwrap().dev()
+    {
+        if let Ok(shm_td) = tempfile::tempdir_in(shm) {
+            let cross_dest = shm_td.path().join("cross-export");
+            let cross = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+                .args([
+                    "export",
+                    "--cas",
+                    cas.to_str().unwrap(),
+                    "src-bundle",
+                    cross_dest.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                cross.status.success(),
+                "cross-FS export failed: {}",
+                String::from_utf8_lossy(&cross.stderr)
+            );
+            let cross_stdout = String::from_utf8_lossy(&cross.stdout);
+            assert!(cross_stdout.contains("reflinked=0"), "stdout: {cross_stdout}");
+            assert_eq!(std::fs::read(cross_dest.join("share/blob1.bin")).unwrap(), blob_data);
+            assert_eq!(std::fs::read(cross_dest.join("share/blob2.bin")).unwrap(), blob_data);
+            assert_eq!(std::fs::read(cross_dest.join("bin/run")).unwrap(), script_data);
+            assert_eq!(std::fs::metadata(cross_dest.join("bin/run")).unwrap().mode() & 0o777, 0o755);
+        }
+    }
 }

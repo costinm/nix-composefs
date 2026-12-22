@@ -4,6 +4,7 @@
 
 mod layers;
 pub mod prune;
+pub mod pull;
 mod stream;
 #[cfg(test)]
 mod tests;

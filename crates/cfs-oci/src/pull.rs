@@ -33,6 +33,94 @@ use fs_verity::{
 
 const OCI_ACCEPT: &str = "application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json";
 const MAX_IMAGE_CANDIDATES: usize = 16;
+
+/// Return `true` when `spec` starts with an explicit OCI transport scheme.
+pub fn has_oci_scheme(spec: &str) -> bool {
+    spec.starts_with("ocidir://")
+        || spec.starts_with("http://")
+        || spec.starts_with("https://")
+        || spec.starts_with("oci://")
+        || spec.starts_with("oci+http://")
+        || spec.starts_with("oci+https://")
+        || spec.starts_with("docker://")
+}
+
+/// Return `true` when `spec` looks like `<host.domain[:port]>/<path>` or `<host:port>/<path>`.
+pub fn is_bare_oci_base(spec: &str) -> bool {
+    if spec.starts_with('/')
+        || spec.starts_with("./")
+        || spec.starts_with("../")
+        || spec.contains("://")
+    {
+        return false;
+    }
+    let Some((head, tail)) = spec.split_once('/') else {
+        return false;
+    };
+    if head.is_empty() || tail.is_empty() || head.contains('@') || head.ends_with(':') {
+        return false;
+    }
+    let has_port = if let Some(rest) = head
+        .strip_prefix('[')
+        .and_then(|s| s.split_once(']'))
+        .map(|(_, rest)| rest)
+    {
+        if !rest.is_empty()
+            && !rest
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return false;
+        }
+        return true;
+    } else if let Some((h, p)) = head.split_once(':') {
+        if h.is_empty() || p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        true
+    } else {
+        false
+    };
+    head.contains('.') || has_port
+}
+
+/// Return `true` when `spec` is an OCI remote base (explicit scheme or bare host/prefix).
+pub fn is_oci_remote(spec: &str) -> bool {
+    has_oci_scheme(spec) || is_bare_oci_base(spec)
+}
+
+/// Normalize an OCI `<image>[:tag]` ref name, preserving the `:tag` suffix.
+pub fn normalize_oci_image_spec(spec: &str) -> String {
+    if let Some((name, tag)) = spec.rsplit_once(':') {
+        if !tag.is_empty() && !tag.contains('/') {
+            return format!("{}:{tag}", normalize_ref_name(name));
+        }
+    }
+    normalize_ref_name(spec)
+}
+
+/// Split an OCI pull target `<base>/<image>[:tag]` into `(base, normalized_image)`.
+pub fn split_oci_target(spec: &str) -> Result<Option<(String, String)>> {
+    if has_oci_scheme(spec) {
+        let (base, ref_part) = spec.rsplit_once('/').with_context(|| {
+            format!("OCI target {spec:?} must include an image name (`<base>/<image>[:tag]`)")
+        })?;
+        ensure!(
+            !ref_part.is_empty() && !base.ends_with(":/") && base != "ocidir://",
+            "OCI target {spec:?} must include an image name (`<base>/<image>[:tag]`)"
+        );
+        return Ok(Some((base.to_owned(), normalize_oci_image_spec(ref_part))));
+    }
+    if is_bare_oci_base(spec) {
+        let (base, ref_part) = spec.rsplit_once('/').expect("checked `/`");
+        ensure!(
+            !ref_part.is_empty(),
+            "OCI target {spec:?} must include an image name (`<base>/<image>[:tag]`)"
+        );
+        return Ok(Some((base.to_owned(), normalize_oci_image_spec(ref_part))));
+    }
+    Ok(None)
+}
 const MAX_RAW_SIDECARS: usize = 64;
 const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -138,8 +226,8 @@ pub fn pull_oci_with_expected(
     expected_digest: Option<[u8; 32]>,
 ) -> Result<SyncReport> {
     ensure!(
-        !(opts.insecure && opts.require_verity),
-        "--unsigned/--insecure and --require-verity cannot be used together"
+        !(opts.unsigned && opts.require_verity),
+        "--unsigned and --require-verity cannot be used together"
     );
     let (raw_ref, tag) = split_image_tag(&opts.image);
     validate_ref_name(raw_ref)?;
@@ -233,7 +321,7 @@ pub fn pull_oci_with_expected(
             &plan,
             opts.require_verity,
             opts.verify_existing,
-            opts.insecure,
+            opts.unsigned,
         )?;
         let mut missing: HashSet<[u8; 32]> = missing_vec.into_iter().collect();
 
@@ -260,7 +348,7 @@ pub fn pull_oci_with_expected(
                             target,
                             digest,
                             opts.require_verity,
-                            opts.insecure,
+                            opts.unsigned,
                             |w| {
                                 io::copy(r, w)?;
                                 Ok(())
@@ -285,14 +373,13 @@ pub fn pull_oci_with_expected(
             &native_root,
             &native_root_fd,
             &plan,
-            opts.insecure,
+            opts.unsigned,
         )?;
         store.commit_ref_native(
             dest_ref,
             &bundle,
-            &native_root,
             opts.require_verity,
-            opts.insecure,
+            opts.unsigned,
         )?;
         plan.required.len()
     } else {
@@ -301,7 +388,7 @@ pub fn pull_oci_with_expected(
             &required,
             opts.require_verity,
             opts.verify_existing,
-            opts.insecure,
+            opts.unsigned,
         )?;
         let mut missing: HashSet<[u8; 32]> = missing_vec.into_iter().collect();
 
@@ -324,7 +411,7 @@ pub fn pull_oci_with_expected(
                                 digest,
                                 r,
                                 opts.require_verity,
-                                opts.insecure,
+                                opts.unsigned,
                             )
                             .map(|_| ())
                     })?;
@@ -341,7 +428,7 @@ pub fn pull_oci_with_expected(
             missing.len()
         );
 
-        store.commit_ref_and_sidecars(dest_ref, &bundle, opts.require_verity, opts.insecure)?;
+        store.commit_ref_and_sidecars(dest_ref, &bundle, opts.require_verity, opts.unsigned)?;
         required.len()
     };
 
@@ -388,7 +475,8 @@ pub fn fetch_oci_bundle(base: &str, image: &str) -> Result<RefBundle> {
     );
 }
 
-fn split_image_tag(spec: &str) -> (&str, &str) {
+/// Split `<image>[:tag]` into `(image, tag)` (defaulting tag to `"latest"`).
+pub fn split_image_tag(spec: &str) -> (&str, &str) {
     if let Some((name, tag)) = spec.rsplit_once(':') {
         if !tag.is_empty() && !tag.contains('/') {
             return (name, tag);
@@ -622,17 +710,6 @@ fn candidate_ref_names(raw_ref: &str) -> Vec<String> {
     let norm = normalize_ref_name(raw_ref);
     if !out.contains(&norm) {
         out.push(norm);
-    }
-    if !raw_ref.ends_with(".cfs")
-        && !raw_ref.ends_with(".composefs")
-        && !raw_ref.ends_with(".erofs")
-    {
-        let legacy = format!("{raw_ref}.composefs");
-        if !out.contains(&legacy) {
-            out.push(legacy);
-        }
-    } else if let Some(stem) = raw_ref.strip_suffix(".cfs") {
-        out.push(format!("{stem}.composefs"));
     }
     out
 }
@@ -1028,10 +1105,6 @@ fn scan_layer_for_bundle(
     let mut tar = Archive::new(reader);
 
     let norm_ref = normalize_ref_name(raw_ref);
-    let legacy_ref = raw_ref
-        .strip_suffix(".cfs")
-        .map(|s| format!("{s}.composefs"))
-        .unwrap_or_else(|| format!("{raw_ref}.composefs"));
     let ref_leaf = Path::new(raw_ref)
         .file_name()
         .and_then(|n| n.to_str())
@@ -1067,7 +1140,7 @@ fn scan_layer_for_bundle(
             }
             continue;
         }
-        if looks_like_image_entry(clean, raw_ref, &norm_ref, &legacy_ref, ref_leaf) {
+        if looks_like_image_entry(clean, raw_ref, &norm_ref, ref_leaf) {
             let size = entry.header().size()?;
             ensure!(
                 size <= MAX_CONTROL_FRAME as u64,
@@ -1088,7 +1161,7 @@ fn scan_layer_for_bundle(
         }
     }
 
-    let selected = pick_image_candidate(&image_candidates, raw_ref, &norm_ref, &legacy_ref, ref_leaf)?;
+    let selected = pick_image_candidate(&image_candidates, raw_ref, &norm_ref, ref_leaf)?;
     let Some((img_path, erofs)) = selected else {
         return Ok(None);
     };
@@ -1120,35 +1193,28 @@ fn looks_like_image_entry(
     clean: &str,
     raw_ref: &str,
     norm_ref: &str,
-    legacy_ref: &str,
     ref_leaf: &str,
 ) -> bool {
     let want_paths = [
         format!("images/refs/{raw_ref}"),
         format!("images/refs/{norm_ref}"),
-        format!("images/refs/{legacy_ref}"),
         format!("images/{raw_ref}"),
         format!("images/{norm_ref}"),
-        format!("images/{legacy_ref}"),
         raw_ref.to_owned(),
         norm_ref.to_owned(),
-        legacy_ref.to_owned(),
     ];
     if want_paths.iter().any(|p| p == clean) {
         return true;
     }
     clean == format!("images/{ref_leaf}")
         || clean.ends_with(&format!("/{norm_ref}"))
-        || clean.ends_with(&format!("/{legacy_ref}"))
         || clean.ends_with(".cfs")
-        || clean.ends_with(".composefs")
 }
 
 fn pick_image_candidate(
     candidates: &[(String, Vec<u8>)],
     raw_ref: &str,
     norm_ref: &str,
-    legacy_ref: &str,
     ref_leaf: &str,
 ) -> Result<Option<(String, Vec<u8>)>> {
     if candidates.is_empty() {
@@ -1157,13 +1223,10 @@ fn pick_image_candidate(
     let exact_prefs = [
         format!("images/refs/{raw_ref}"),
         format!("images/refs/{norm_ref}"),
-        format!("images/refs/{legacy_ref}"),
         format!("images/{raw_ref}"),
         format!("images/{norm_ref}"),
-        format!("images/{legacy_ref}"),
         raw_ref.to_owned(),
         norm_ref.to_owned(),
-        legacy_ref.to_owned(),
         format!("images/{ref_leaf}"),
     ];
     for pref in &exact_prefs {
@@ -1171,10 +1234,9 @@ fn pick_image_candidate(
             return Ok(Some(found.clone()));
         }
     }
-    for suffix in [format!("/{norm_ref}"), format!("/{legacy_ref}")] {
-        if let Some(found) = candidates.iter().find(|(p, _)| p.ends_with(&suffix)) {
-            return Ok(Some(found.clone()));
-        }
+    let suffix = format!("/{norm_ref}");
+    if let Some(found) = candidates.iter().find(|(p, _)| p.ends_with(&suffix)) {
+        return Ok(Some(found.clone()));
     }
     let names: Vec<&str> = candidates.iter().map(|(p, _)| p.as_str()).collect();
     bail!(
@@ -1185,7 +1247,7 @@ fn pick_image_candidate(
 }
 
 fn is_sidecar_tar_path(clean: &str) -> bool {
-    clean.ends_with(".sig") || clean.ends_with(".db.sig") || clean.ends_with(".basedir")
+    clean.ends_with(".sig") || clean.ends_with(".db.sig")
 }
 
 fn extract_missing_objects(
@@ -1959,9 +2021,8 @@ mod tests {
                 native_dir: None,
                 require_verity: false,
                 verify_existing: false,
-                insecure: true,
+                unsigned: true,
                 verify: VerifyConfig::default(),
-                compress: false,
             },
         )
         .unwrap_err();
@@ -1987,9 +2048,8 @@ mod tests {
                 native_dir: None,
                 require_verity: false,
                 verify_existing: false,
-                insecure: true,
+                unsigned: true,
                 verify: VerifyConfig::default(),
-                compress: false,
             },
         )
         .unwrap();
@@ -2010,9 +2070,8 @@ mod tests {
                 native_dir: None,
                 require_verity: false,
                 verify_existing: false,
-                insecure: true,
+                unsigned: true,
                 verify: VerifyConfig::default(),
-                compress: false,
             },
         )
         .unwrap();
@@ -2310,15 +2369,52 @@ mod tests {
                 native_dir: None,
                 require_verity: false,
                 verify_existing: false,
-                insecure: true,
+                unsigned: true,
                 verify: VerifyConfig::default(),
-                compress: false,
             },
         )
         .unwrap_err();
         assert!(
             format!("{err:#}").contains("size mismatch"),
             "expected blob size mismatch error, got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn oci_target_splitting_handles_schemes_and_bare_hosts() {
+        assert_eq!(
+            split_oci_target("ocidir:///srv/layout/app").unwrap(),
+            Some(("ocidir:///srv/layout".into(), "app.cfs".into()))
+        );
+        assert_eq!(
+            split_oci_target("ocidir:///srv/layout/app.cfs:v2").unwrap(),
+            Some(("ocidir:///srv/layout".into(), "app.cfs:v2".into()))
+        );
+        assert!(split_oci_target("ocidir:///app").is_err());
+        assert!(split_oci_target("https://example.com/").is_err());
+
+        assert_eq!(
+            split_oci_target("ghcr.io/org/app").unwrap(),
+            Some(("ghcr.io/org".into(), "app.cfs".into()))
+        );
+        assert_eq!(
+            split_oci_target("builder.example/app").unwrap(),
+            Some(("builder.example".into(), "app.cfs".into()))
+        );
+        for non_oci in [
+            "ssh://host",
+            "ssh://host/app",
+            "tcp://127.0.0.1:4567/app",
+            "unix:///run/cfs.sock",
+            "signer:costinm/ssh-mesh/ssh-mesh-2",
+            "signer.example:costinm/ssh-mesh/ssh-mesh-2",
+        ] {
+            assert!(!is_oci_remote(non_oci), "{non_oci}");
+            assert_eq!(split_oci_target(non_oci).unwrap(), None, "{non_oci}");
+        }
+        assert_eq!(
+            split_oci_target("localhost:5000/org/app").unwrap(),
+            Some(("localhost:5000/org".into(), "app.cfs".into()))
         );
     }
 }

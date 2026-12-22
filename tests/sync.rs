@@ -108,6 +108,7 @@ fn build_fixture(source: &Path, cas: &Path, image: &str) {
             mode: BuildMode::Copy,
             native_redirects: false,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -200,12 +201,10 @@ fn real_v1_erofs_pull_push_verify_and_checkout_roundtrip() {
         base64::engine::general_purpose::STANDARD.encode(signing_key.verifying_key().as_bytes());
     let sig_v1 = signing_key.sign(&digest_v1).to_bytes();
     let db_sig_v1 = b"mock-rsa-db-sig-v1";
-    let basedir_v1 = b"/z/composefs/objects\n";
 
     let src_ref = src_cas.join("images/refs").join(ref_name);
     fs::write(format!("{}.sig", src_ref.display()), sig_v1).unwrap();
     fs::write(format!("{}.0123456789abcdef.db.sig", src_ref.display()), db_sig_v1).unwrap();
-    fs::write(format!("{}.basedir", src_ref.display()), basedir_v1).unwrap();
 
     // Serve src_cas on a Unix socket until stopped.
     let src_sock = tmp.path().join("src.sock");
@@ -216,7 +215,7 @@ fn real_v1_erofs_pull_push_verify_and_checkout_roundtrip() {
             read_only: true,
             require_verity: false,
             verify_existing: true,
-            insecure: false,
+            unsigned: false,
             verify: VerifyConfig::default(),
         },
     );
@@ -231,17 +230,16 @@ fn real_v1_erofs_pull_push_verify_and_checkout_roundtrip() {
             native_dir: None,
             require_verity: false,
             verify_existing: false,
-            insecure: false,
+            unsigned: false,
             verify: VerifyConfig {
                 pub_key_b64: Some(pub_key_b64.clone()),
                 ..Default::default()
             },
-            compress: true,
         },
     )
     .unwrap();
     assert_eq!(report1.objects_transferred, 2);
-    assert_eq!(report1.sidecars_transferred, 3);
+    assert_eq!(report1.sidecars_transferred, 2);
 
     let keep_obj = dst_cas
         .join("objects")
@@ -256,6 +254,7 @@ fn real_v1_erofs_pull_push_verify_and_checkout_roundtrip() {
         subpath: None,
         require_verity: false,
         register_nix_db: false,
+        force: false,
         print_nix_db: false,
         nix_store_prefix: "/nix/store".into(),
     })
@@ -282,12 +281,11 @@ fn real_v1_erofs_pull_push_verify_and_checkout_roundtrip() {
             native_dir: None,
             require_verity: false,
             verify_existing: false,
-            insecure: false,
+            unsigned: false,
             verify: VerifyConfig {
                 pub_key_b64: Some(pub_key_b64.clone()),
                 ..Default::default()
             },
-            compress: true,
         },
     )
     .unwrap();
@@ -304,7 +302,7 @@ fn real_v1_erofs_pull_push_verify_and_checkout_roundtrip() {
             read_only: false,
             require_verity: false,
             verify_existing: false,
-            insecure: false,
+            unsigned: false,
             verify: VerifyConfig {
                 pub_key_b64: Some(pub_key_b64),
                 ..Default::default()
@@ -319,8 +317,7 @@ fn real_v1_erofs_pull_push_verify_and_checkout_roundtrip() {
             cas: dst_cas,
             image: ref_name.to_owned(),
             dest_image: Some("pushed/fw.erofs".into()),
-            insecure: false,
-            compress: true,
+            unsigned: false,
         },
     )
     .unwrap();
@@ -387,7 +384,7 @@ fn end_to_end_builder_signer_worker() {
     assert!(builder_cas.join("images/refs/app.cfs").exists());
     assert!(builder_cas.join("images/refs/app.cfs.sig").exists());
 
-    // Direct `--no-copy` build writes `sources.fval` with zero backing-object copies in CAS.
+    // Direct `--no-copy` build writes `sources.redb` with zero backing-object copies in CAS.
     let direct_tree = root.join("direct-tree");
     let direct_cas = root.join("direct-cas");
     fs::create_dir_all(&direct_tree).unwrap();
@@ -406,7 +403,7 @@ fn end_to_end_builder_signer_worker() {
         "nix-cfs build --no-copy failed: {}",
         String::from_utf8_lossy(&direct_out.stderr)
     );
-    assert!(direct_cas.join("sources.fval").exists());
+    assert!(direct_cas.join("sources.redb").exists());
     assert!(
         !direct_cas
             .join("objects")
@@ -415,7 +412,7 @@ fn end_to_end_builder_signer_worker() {
         "--no-copy should not duplicate payload objects into CAS"
     );
 
-    // Pull `direct-app` over a socket served directly from `direct_tree` via `sources.fval`.
+    // Pull `direct-app` over a socket served directly from `direct_tree` via `sources.redb`.
     let direct_sock = root.join("direct.sock");
     let direct_srv = TestUnixServer::spawn(
         &direct_sock,
@@ -424,7 +421,7 @@ fn end_to_end_builder_signer_worker() {
             read_only: true,
             require_verity: false,
             verify_existing: false,
-            insecure: true,
+            unsigned: true,
             verify: VerifyConfig::default(),
         },
     );
@@ -438,12 +435,11 @@ fn end_to_end_builder_signer_worker() {
             native_dir: None,
             require_verity: false,
             verify_existing: false,
-            insecure: true,
+            unsigned: true,
             verify: VerifyConfig {
                 pub_keys_b64: vec![direct_cas.join("builder.pub").display().to_string()],
                 ..Default::default()
             },
-            compress: true,
         },
     )
     .unwrap();
@@ -467,7 +463,7 @@ fn end_to_end_builder_signer_worker() {
             read_only: true,
             require_verity: false,
             verify_existing: false,
-            insecure: true,
+            unsigned: true,
             verify: VerifyConfig::default(),
         },
     );
@@ -476,7 +472,7 @@ fn end_to_end_builder_signer_worker() {
     fs::write(
         signer_cas.join("config"),
         format!(
-            "remote = unix://{}\npub_key = {}\ninsecure = true\n",
+            "remote = unix://{}\npub_key = {}\nunsigned = true\n",
             b_sock.display(),
             builder_cas.join("builder.pub").display()
         ),
@@ -493,12 +489,11 @@ fn end_to_end_builder_signer_worker() {
             native_dir: None,
             require_verity: false,
             verify_existing: false,
-            insecure: s_cfg.insecure.unwrap_or(false),
+            unsigned: s_cfg.unsigned.unwrap_or(false),
             verify: VerifyConfig {
                 pub_keys_b64: s_cfg.pub_keys.clone(),
                 ..Default::default()
             },
-            compress: true,
         },
     )
     .unwrap();
@@ -598,7 +593,7 @@ fn end_to_end_builder_signer_worker() {
             read_only: true,
             require_verity: false,
             verify_existing: false,
-            insecure: true,
+            unsigned: true,
             verify: VerifyConfig::default(),
         },
     );
@@ -624,13 +619,12 @@ fn end_to_end_builder_signer_worker() {
             native_dir: None,
             require_verity: false,
             verify_existing: false,
-            insecure: false,
+            unsigned: false,
             verify: VerifyConfig {
                 verify_db: w_cfg.verify_db.unwrap_or(false),
                 efi_path: w_cfg.efi_path.clone(),
                 ..Default::default()
             },
-            compress: true,
         },
     )
     .unwrap();
@@ -679,11 +673,12 @@ fn direct_no_copy_stat_cache_invalidation_and_multipath_fallback() {
         mode: BuildMode::Direct,
         native_redirects: false,
         verify_existing: false,
+        ..Default::default()
     };
     let report1 = build_source_dir(&tree_a, &opts_a).unwrap();
     assert_eq!(report1.direct_indexed, 2);
     assert_eq!(report1.direct_cache_hits, 0);
-    assert!(cas.join("sources.fval").exists());
+    assert!(cas.join("sources.redb").exists());
     assert!(
         !cas.join("objects")
             .join(digest_to_object_pathname(&dup_digest))
@@ -705,6 +700,7 @@ fn direct_no_copy_stat_cache_invalidation_and_multipath_fallback() {
         mode: BuildMode::Direct,
         native_redirects: false,
         verify_existing: false,
+        ..Default::default()
     };
     let report_b = build_source_dir(&tree_b, &opts_b).unwrap();
     assert_eq!(report_b.direct_indexed, 1);
@@ -719,7 +715,7 @@ fn direct_no_copy_stat_cache_invalidation_and_multipath_fallback() {
             read_only: true,
             require_verity: false,
             verify_existing: false,
-            insecure: true,
+            unsigned: true,
             verify: VerifyConfig::default(),
         },
     );
@@ -733,9 +729,8 @@ fn direct_no_copy_stat_cache_invalidation_and_multipath_fallback() {
             native_dir: None,
             require_verity: false,
             verify_existing: false,
-            insecure: true,
+            unsigned: true,
             verify: VerifyConfig::default(),
-            compress: true,
         },
     )
     .unwrap();
@@ -762,6 +757,7 @@ fn direct_no_copy_stat_cache_invalidation_and_multipath_fallback() {
         mode: BuildMode::Direct,
         native_redirects: false,
         verify_existing: false,
+        ..Default::default()
     };
     let report3 = build_source_dir(&tree_a, &opts_a2).unwrap();
     assert_eq!(report3.direct_indexed, 2);
@@ -775,7 +771,7 @@ fn direct_no_copy_stat_cache_invalidation_and_multipath_fallback() {
             read_only: true,
             require_verity: false,
             verify_existing: false,
-            insecure: true,
+            unsigned: true,
             verify: VerifyConfig::default(),
         },
     );
@@ -789,9 +785,8 @@ fn direct_no_copy_stat_cache_invalidation_and_multipath_fallback() {
             native_dir: None,
             require_verity: false,
             verify_existing: false,
-            insecure: true,
+            unsigned: true,
             verify: VerifyConfig::default(),
-            compress: true,
         },
     )
     .unwrap();
@@ -843,13 +838,14 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
             mode: BuildMode::Direct,
             native_redirects: true,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
     assert_eq!(report_b1.unique_objects, 2);
     assert_eq!(report_b1.external_files, 3);
     assert_eq!(count_files_under(&builder_cas.join("objects")), 0);
-    assert!(builder_cas.join("sources.fval").exists());
+    assert!(builder_cas.join("sources.redb").exists());
     assert!(!builder_cas.join("images/refs/pkg.cfs.basedir").exists());
 
     let erofs1 = fs::read(builder_cas.join("images/refs/pkg.cfs")).unwrap();
@@ -873,6 +869,7 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
             mode: BuildMode::Direct,
             native_redirects: true,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -906,7 +903,7 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
             read_only: true,
             require_verity: false,
             verify_existing: true,
-            insecure: false,
+            unsigned: false,
             verify: VerifyConfig::default(),
         },
     );
@@ -920,27 +917,19 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
             native_dir: Some(worker_data.clone()),
             require_verity: false,
             verify_existing: false,
-            insecure: false,
+            unsigned: false,
             verify: VerifyConfig {
                 pub_key_b64: Some(pub_b64.clone()),
                 ..Default::default()
             },
-            compress: true,
         },
     )
     .unwrap();
     assert_eq!(pull1.objects_required, 2);
     assert_eq!(pull1.objects_transferred, 2);
     assert_eq!(count_files_under(&worker_cas.join("objects")), 0);
-    assert!(worker_cas.join("sources.fval").exists());
-
-    let canon_worker_data = worker_data.canonicalize().unwrap();
-    assert_eq!(
-        fs::read_to_string(worker_cas.join("images/refs/pkg.cfs.basedir"))
-            .unwrap()
-            .trim(),
-        canon_worker_data.display().to_string()
-    );
+    assert!(worker_cas.join("sources.redb").exists());
+    assert!(!worker_cas.join("images/refs/pkg.cfs.basedir").exists());
     assert_eq!(fs::read(worker_data.join("bin/app")).unwrap(), app_bytes);
     assert_eq!(fs::read(worker_data.join("bin/app-dup")).unwrap(), app_bytes);
     assert_eq!(fs::read(worker_data.join("etc/big.conf")).unwrap(), conf_v1);
@@ -958,7 +947,7 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
         "duplicate digest within native dir must be deduplicated by hardlink"
     );
 
-    // Upgrade v2: modify big.conf, move bin/app -> bin/app-v2 (same bytes, local reuse via sources.fval).
+    // Upgrade v2: modify big.conf, move bin/app -> bin/app-v2 (same bytes, local reuse via sources.redb).
     let conf_v2 = b"# config v2\nsetting=beta-updated\n".repeat(120);
     fs::remove_file(src_dir.join("bin/app")).unwrap();
     fs::remove_file(src_dir.join("bin/app-dup")).unwrap();
@@ -976,6 +965,7 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
             mode: BuildMode::Direct,
             native_redirects: true,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -998,12 +988,11 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
             native_dir: Some(worker_data.clone()),
             require_verity: false,
             verify_existing: false,
-            insecure: false,
+            unsigned: false,
             verify: VerifyConfig {
                 pub_key_b64: Some(pub_b64.clone()),
                 ..Default::default()
             },
-            compress: true,
         },
     )
     .unwrap();
@@ -1011,7 +1000,7 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
     assert_eq!(pull2.objects_required, 2);
     assert_eq!(
         pull2.objects_transferred, 1,
-        "renamed bin/app -> bin/app-v2 must reuse existing digest via sources.fval"
+        "renamed bin/app -> bin/app-v2 must reuse existing digest via sources.redb"
     );
     assert_eq!(fs::read(worker_data.join("etc/big.conf")).unwrap(), conf_v2);
     assert_eq!(fs::read(worker_data.join("bin/app-v2")).unwrap(), app_bytes);
@@ -1026,7 +1015,7 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
             read_only: true,
             require_verity: false,
             verify_existing: true,
-            insecure: false,
+            unsigned: false,
             verify: VerifyConfig::default(),
         },
     );
@@ -1040,12 +1029,11 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
             native_dir: Some(peer2_data.clone()),
             require_verity: false,
             verify_existing: false,
-            insecure: false,
+            unsigned: false,
             verify: VerifyConfig {
                 pub_key_b64: Some(pub_b64),
                 ..Default::default()
             },
-            compress: true,
         },
     )
     .unwrap();
@@ -1077,7 +1065,7 @@ fn native_pull_rejects_standard_cas_redirect_image() {
             read_only: true,
             require_verity: false,
             verify_existing: false,
-            insecure: true,
+            unsigned: true,
             verify: VerifyConfig::default(),
         },
     );
@@ -1091,9 +1079,8 @@ fn native_pull_rejects_standard_cas_redirect_image() {
             native_dir: Some(dst_data),
             require_verity: false,
             verify_existing: false,
-            insecure: true,
+            unsigned: true,
             verify: VerifyConfig::default(),
-            compress: true,
         },
     )
     .unwrap_err();

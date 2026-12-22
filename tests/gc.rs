@@ -72,6 +72,7 @@ fn gc_keeps_referenced_and_removes_unreferenced_single_link_objects() {
             mode: BuildMode::Copy,
             native_redirects: false,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -86,6 +87,7 @@ fn gc_keeps_referenced_and_removes_unreferenced_single_link_objects() {
             mode: BuildMode::Copy,
             native_redirects: false,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -150,6 +152,7 @@ fn gc_preserves_hardlinked_checked_out_files_until_unlinked() {
             mode: BuildMode::Copy,
             native_redirects: false,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -212,11 +215,12 @@ fn gc_tolerates_sig_sidecars_and_optional_meta_json() {
         &BuildOptions {
             store: store.clone(),
             cas: cas.clone(),
-            image: "fw.composefs".into(),
+            image: "fw.cfs".into(),
             threads: 1,
             mode: BuildMode::Copy,
             native_redirects: false,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -226,22 +230,23 @@ fn gc_tolerates_sig_sidecars_and_optional_meta_json() {
         &BuildOptions {
             store,
             cas: cas.clone(),
-            image: "old.composefs".into(),
+            image: "old.cfs".into(),
             threads: 1,
             mode: BuildMode::Copy,
             native_redirects: false,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
 
-    let sig_file = cas.join("images/refs/fw.composefs.sig");
-    let db_sig_file = cas.join("images/refs/fw.composefs.1234abcd.db.sig");
+    let sig_file = cas.join("images/refs/fw.cfs.sig");
+    let db_sig_file = cas.join("images/refs/fw.cfs.1234abcd.db.sig");
     std::fs::write(&sig_file, b"sig").unwrap();
     std::fs::write(&db_sig_file, b"dbsig").unwrap();
 
-    // Works without meta.json and keeps anchored fw.composefs + sidecars.
-    std::fs::remove_file(cas.join("images/refs/old.composefs")).unwrap();
+    // Keeps anchored fw.cfs + signature sidecars while pruning unanchored old.cfs.
+    std::fs::remove_file(cas.join("images/refs/old.cfs")).unwrap();
     let first = gc(&GcOptions {
         cas: cas.clone(),
         dry_run: false,
@@ -252,28 +257,6 @@ fn gc_tolerates_sig_sidecars_and_optional_meta_json() {
     assert_eq!(first.images_pruned, 1);
     assert!(sig_file.exists());
     assert!(db_sig_file.exists());
-
-    // Also works when a compatible meta.json is present (even without v1_erofs / fs-verity).
-    std::fs::write(
-        cas.join("meta.json"),
-        r#"{"version":1,"algorithm":"fsverity-sha256-12"}"#,
-    )
-    .unwrap();
-    let second = gc(&GcOptions {
-        cas: cas.clone(),
-        dry_run: true,
-    })
-    .unwrap();
-    assert_eq!(second.objects_reachable, 2);
-    assert_eq!(second.objects_removed, 0);
-
-    // Rejects incompatible algorithm in meta.json.
-    std::fs::write(
-        cas.join("meta.json"),
-        r#"{"version":1,"algorithm":"fsverity-sha512-12"}"#,
-    )
-    .unwrap();
-    assert!(gc(&GcOptions { cas, dry_run: true }).is_err());
 }
 
 #[test]
@@ -297,6 +280,7 @@ fn gc_prunes_unanchored_direct_native_images() {
             mode: BuildMode::Direct,
             native_redirects: true,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -310,6 +294,7 @@ fn gc_prunes_unanchored_direct_native_images() {
             mode: BuildMode::Direct,
             native_redirects: true,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -366,4 +351,111 @@ fn gc_refuses_non_empty_streams_refs() {
         "unexpected error: {err:#}"
     );
     assert!(unreferenced_obj.exists());
+}
+
+#[test]
+fn gc_preserves_slotted_versions_and_prunes_after_promote() {
+    use cfs_cas::slots::{
+        parse_app_ref, promote_active, stage_next_slot, switch_to_next, SlotActionOptions,
+        SlotPromoteOptions,
+    };
+    use cfs_cas::verify::VerifyConfig;
+
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path();
+    let store = root.join("store");
+    let cas = root.join("cas");
+
+    let entry_v1 = "a1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-ssh-mesh-v1";
+    let entry_v2 = "b2w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-ssh-mesh-v2";
+    write(&store.join(entry_v1).join("bin/mesh"), &[0x31; 8192]);
+    write(&store.join(entry_v2).join("bin/mesh"), &[0x32; 8192]);
+
+    build(
+        &[StorePath::parse(entry_v1).unwrap()],
+        &BuildOptions {
+            store: store.clone(),
+            cas: cas.clone(),
+            image: "costinm/ssh-mesh/ssh-mesh-1.cfs".into(),
+            threads: 1,
+            mode: BuildMode::Copy,
+            native_redirects: false,
+            verify_existing: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    build(
+        &[StorePath::parse(entry_v2).unwrap()],
+        &BuildOptions {
+            store,
+            cas: cas.clone(),
+            image: "costinm/ssh-mesh/ssh-mesh-2.cfs".into(),
+            threads: 1,
+            mode: BuildMode::Copy,
+            native_redirects: false,
+            verify_existing: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let app = parse_app_ref("costinm/ssh-mesh/ssh-mesh").unwrap();
+    stage_next_slot(&cas, "costinm/ssh-mesh/ssh-mesh-1.cfs").unwrap();
+    switch_to_next(&SlotActionOptions {
+        cas: cas.clone(),
+        app: app.clone(),
+        verify: VerifyConfig::default(),
+        mount: false,
+        link_mnt: false,
+        link_opt: false,
+        restricted: false,
+        require_verity: false,
+    })
+    .unwrap();
+    stage_next_slot(&cas, "costinm/ssh-mesh/ssh-mesh-2.cfs").unwrap();
+    switch_to_next(&SlotActionOptions {
+        cas: cas.clone(),
+        app: app.clone(),
+        verify: VerifyConfig::default(),
+        mount: false,
+        link_mnt: false,
+        link_opt: false,
+        restricted: false,
+        require_verity: false,
+    })
+    .unwrap();
+
+    // v1 (stable) and v2 (active/next) must both survive GC while slot symlinks anchor them.
+    let before = gc(&GcOptions {
+        cas: cas.clone(),
+        dry_run: false,
+    })
+    .unwrap();
+    assert_eq!(before.objects_removed, 0);
+    assert_eq!(before.images_pruned, 0);
+    assert_eq!(before.objects_reachable, 4);
+
+    // Promoting v2 prunes ssh-mesh-1.cfs; GC reclaims v1's EROFS + unshared payload (2 objects).
+    let prom = promote_active(&SlotPromoteOptions {
+        cas: cas.clone(),
+        app,
+        verify: VerifyConfig::default(),
+        mount: false,
+        link_mnt: false,
+        link_opt: false,
+        keep_old: false,
+        restricted: false,
+        require_verity: false,
+    })
+    .unwrap();
+    assert_eq!(prom.pruned_refs, vec!["costinm/ssh-mesh/ssh-mesh-1.cfs"]);
+
+    let after = gc(&GcOptions {
+        cas,
+        dry_run: false,
+    })
+    .unwrap();
+    assert_eq!(after.objects_reachable, 2);
+    assert_eq!(after.objects_removed, 2);
 }

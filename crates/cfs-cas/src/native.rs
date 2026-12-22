@@ -2,9 +2,9 @@
 //!
 //! Instead of writing content-addressed payload files into `<cas>/objects/xx/<62-hex>`,
 //! `--native` validates a native-redirect EROFS image, deduplicates against local
-//! files via `<cas>/sources.fval` and existing verified files, writes missing objects
+//! files via `<cas>/sources.redb` and existing verified files, writes missing objects
 //! directly to their canonical tree paths under `--native <DIR>` with kernel `fs-verity`,
-//! hardlinks any duplicate paths within `<DIR>`, and updates `<cas>/sources.fval`.
+//! hardlinks any duplicate paths within `<DIR>`, and updates `<cas>/sources.redb`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -23,7 +23,9 @@ use rustix::fs::{
 use rustix::io::Errno;
 
 use crate::erofs::collect_external_files;
-use crate::index::{IndexedSource, ObjectIndex, SourceRecord, SourcesIndex};
+#[cfg(feature = "index")]
+use crate::index::{IndexedSource, SourceRecord};
+use crate::index::{ObjectIndex, SourcesIndex};
 use crate::store::{CasStore, HashingWriter};
 use fs_verity::{
     digest_to_object_pathname, enable_verity_with_retry, enable_verity_with_temp_write,
@@ -55,7 +57,7 @@ pub struct NativePlan {
 }
 
 /// Validate a `--native <DIR>` root path and normalize it to a canonical path safe
-/// for `.basedir` sidecars and composefs `basedir=...` mount options.
+/// for composefs `basedir=...` mount options.
 pub fn validate_basedir_path(dir: &Path) -> Result<PathBuf> {
     fs::create_dir_all(dir)
         .with_context(|| format!("creating native data directory {:?}", dir))?;
@@ -347,7 +349,7 @@ fn check_existing_native_target(
     sources: &SourcesIndex,
     require_verity: bool,
     verify_existing: bool,
-    insecure: bool,
+    unsigned: bool,
 ) -> Result<bool> {
     let st = fstat(fd).with_context(|| format!("statting native file {:?}", rel))?;
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
@@ -389,7 +391,7 @@ fn check_existing_native_target(
 
     let exec_matches = (st.st_mode & 0o111 != 0) == (target_mode & 0o111 != 0);
 
-    if insecure {
+    if unsigned {
         if !exec_matches {
             return Ok(false);
         }
@@ -472,7 +474,7 @@ fn try_reuse_local_digest(
     digest: &[u8; 32],
     target: &NativeDigestTarget,
     require_verity: bool,
-    insecure: bool,
+    unsigned: bool,
 ) -> Result<bool> {
     let mut candidates = sources.paths_for_digest(digest)?;
     let cas_obj = store
@@ -533,7 +535,7 @@ fn try_reuse_local_digest(
         let can_hardlink = cand_st.st_dev == parent_st.st_dev
             && (cand_st.st_mode & 0o222) == 0
             && ((cand_st.st_mode & 0o111 != 0) == (target.mode & 0o111 != 0))
-            && (has_verity || insecure);
+            && (has_verity || unsigned);
 
         if can_hardlink {
             let tmp_name = next_tmp_name("cfs-link");
@@ -556,7 +558,7 @@ fn try_reuse_local_digest(
                 })?;
                 cleanup.name = None;
                 drop(cleanup);
-                if !insecure {
+                if !unsigned {
                     File::from(parent_fd).sync_all()?;
                 }
                 return Ok(true);
@@ -570,7 +572,7 @@ fn try_reuse_local_digest(
             target,
             digest,
             require_verity,
-            insecure,
+            unsigned,
             |writer| {
                 if ioctl_ficlone(&writer.file, &cand_fd).is_ok() {
                     let mut f = File::from(cand_fd);
@@ -591,7 +593,7 @@ fn try_reuse_local_digest(
 }
 
 /// Inspect existing files under `native_root`, reuse/hardlink matching local files indexed in
-/// `<cas>/sources.fval` or `<cas>/objects`, and return only digests missing locally.
+/// `<cas>/sources.redb` or `<cas>/objects`, and return only digests missing locally.
 pub fn prepare_native_objects(
     store: &CasStore,
     native_root: &Path,
@@ -599,7 +601,7 @@ pub fn prepare_native_objects(
     plan: &NativePlan,
     require_verity: bool,
     verify_existing: bool,
-    insecure: bool,
+    unsigned: bool,
 ) -> Result<Vec<[u8; 32]>> {
     let sources = SourcesIndex::open(store.root());
     let mut missing = Vec::new();
@@ -614,7 +616,7 @@ pub fn prepare_native_objects(
                 &sources,
                 require_verity,
                 verify_existing,
-                insecure,
+                unsigned,
             )? {
                 continue;
             }
@@ -628,7 +630,7 @@ pub fn prepare_native_objects(
             digest,
             target,
             require_verity,
-            insecure,
+            unsigned,
         )? {
             continue;
         }
@@ -640,14 +642,14 @@ pub fn prepare_native_objects(
 }
 
 /// Stream a verified object payload directly into a temporary file in its target native
-/// directory, set read-only permissions, enable kernel `fs-verity` (unless `insecure`),
+/// directory, set read-only permissions, enable kernel `fs-verity` (unless `unsigned`),
 /// and atomically publish via `renameat`.
 pub fn write_verified_native_object_with(
     native_root_fd: &OwnedFd,
     target: &NativeDigestTarget,
     expected: &[u8; 32],
     require_verity: bool,
-    insecure: bool,
+    unsigned: bool,
     fill: impl FnOnce(&mut HashingWriter) -> Result<()>,
 ) -> Result<()> {
     let (parent_fd, leaf_name) = ensure_parent_dir(native_root_fd, &target.canonical_rel)?;
@@ -682,7 +684,7 @@ pub fn write_verified_native_object_with(
         hex::encode(actual)
     );
 
-    if !insecure {
+    if !unsigned {
         writer
             .file
             .sync_all()
@@ -703,7 +705,7 @@ pub fn write_verified_native_object_with(
     })?;
     drop(writer);
 
-    if !insecure {
+    if !unsigned {
         match enable_verity_with_retry::<Sha256HashValue>(&ro_fd) {
             Ok(()) | Err(EnableVerityError::AlreadyEnabled) => {
                 let measured: [u8; 32] = measure_verity::<Sha256HashValue>(&ro_fd)
@@ -750,7 +752,7 @@ pub fn write_verified_native_object_with(
     cleanup.name = None;
     drop(cleanup);
 
-    if !insecure {
+    if !unsigned {
         File::from(parent_fd)
             .sync_all()
             .with_context(|| format!("syncing parent directory of {:?}", target.canonical_rel))?;
@@ -759,15 +761,18 @@ pub fn write_verified_native_object_with(
 }
 
 /// Hardlink all duplicate/alias native paths from their canonical native paths
-/// and batch-record every materialized native path into `<cas>/sources.fval`.
+/// and batch-record every materialized native path into `<cas>/sources.redb`.
 pub fn finalize_native_pull(
     store: &CasStore,
     native_root: &Path,
     native_root_fd: &OwnedFd,
     plan: &NativePlan,
-    insecure: bool,
+    unsigned: bool,
 ) -> Result<()> {
+    #[cfg(feature = "index")]
     let mut records = Vec::new();
+    #[cfg(not(feature = "index"))]
+    let _ = store;
 
     for (digest, target) in &plan.targets_by_digest {
         let canon_fd = open_rel_readonly_nofollow(native_root_fd, &target.canonical_rel)?
@@ -779,21 +784,24 @@ pub fn finalize_native_pull(
             })?;
         let canon_st = fstat(&canon_fd)
             .with_context(|| format!("statting canonical native file {:?}", target.canonical_rel))?;
-        let size = u64::try_from(canon_st.st_size).context("negative native file size")?;
-        let mtime_sec = canon_st.st_mtime;
-        let mtime_nsec = canon_st.st_mtime_nsec as u32;
 
-        records.push(SourceRecord {
-            digest: *digest,
-            source: IndexedSource {
-                path: native_root.join(&target.canonical_rel),
-                dev: canon_st.st_dev as u64,
-                ino: canon_st.st_ino as u64,
-                size,
-                mtime_sec,
-                mtime_nsec,
-            },
-        });
+        #[cfg(feature = "index")]
+        {
+            let size = u64::try_from(canon_st.st_size).context("negative native file size")?;
+            records.push(SourceRecord {
+                digest: *digest,
+                source: IndexedSource {
+                    path: native_root.join(&target.canonical_rel),
+                    dev: canon_st.st_dev as u64,
+                    ino: canon_st.st_ino as u64,
+                    size,
+                    mtime_sec: canon_st.st_mtime,
+                    mtime_nsec: canon_st.st_mtime_nsec as u32,
+                },
+            });
+        }
+        #[cfg(not(feature = "index"))]
+        let _ = (digest, native_root);
 
         let (canon_parent_fd, canon_leaf) = if !target.alias_rels.is_empty() {
             let (p, l) = ensure_parent_dir(native_root_fd, &target.canonical_rel)?;
@@ -832,25 +840,30 @@ pub fn finalize_native_pull(
                     .with_context(|| format!("publishing alias hardlink {:?}", alias_rel))?;
                 cleanup.name = None;
                 drop(cleanup);
-                if !insecure {
+                if !unsigned {
                     File::from(alias_parent_fd).sync_all()?;
                 }
             }
 
-            records.push(SourceRecord {
-                digest: *digest,
-                source: IndexedSource {
-                    path: native_root.join(alias_rel),
-                    dev: canon_st.st_dev as u64,
-                    ino: canon_st.st_ino as u64,
-                    size,
-                    mtime_sec,
-                    mtime_nsec,
-                },
-            });
+            #[cfg(feature = "index")]
+            {
+                let size = u64::try_from(canon_st.st_size).context("negative native file size")?;
+                records.push(SourceRecord {
+                    digest: *digest,
+                    source: IndexedSource {
+                        path: native_root.join(alias_rel),
+                        dev: canon_st.st_dev as u64,
+                        ino: canon_st.st_ino as u64,
+                        size,
+                        mtime_sec: canon_st.st_mtime,
+                        mtime_nsec: canon_st.st_mtime_nsec as u32,
+                    },
+                });
+            }
         }
     }
 
+    #[cfg(feature = "index")]
     if !records.is_empty() {
         SourcesIndex::record_batch(store.root(), &records)?;
     }

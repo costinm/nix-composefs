@@ -1,6 +1,8 @@
 [Service]
-ExecStart = "cfs-sync mount --restricted --"
+ExecStart = "cfs-sync ctl --restricted --"
 Restart = "no"
 NoNewPrivileges = true
-CapabilityBoundingSet = ["CAP_SYS_ADMIN"]
-ProtectHome = "true"
+CapabilityBoundingSet = ["CAP_SYS_ADMIN", "CAP_DAC_OVERRIDE", "CAP_FOWNER"]
+
+[Environment]
+PATH = "/opt/cfs/bin:/mnt/initos/opt/initos/bin:/opt/initos/bin:/usr/bin:/bin"

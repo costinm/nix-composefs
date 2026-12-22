@@ -15,14 +15,13 @@ use rustix::fs::{
     AtFlags, FileType, FlockOperation, Mode, OFlags, CWD,
 };
 use rustix::io::Errno;
-use tempfile::NamedTempFile;
 
 use super::index::{ObjectIndex, SourcesIndex};
 use fs_verity::{
     compute_verity_sha256 as compute_verity, digest_to_object_pathname, enable_verity_with_retry,
     enable_verity_with_temp_write, is_verity_unsupported_enable, is_verity_unsupported_measure,
-    measure_verity, measure_verity_opt, measure_verity_with_fallback, Algorithm, EnableVerityError,
-    FsVerityHasher, MeasureVerityError, Sha256HashValue,
+    measure_verity, measure_verity_opt, measure_verity_with_fallback, parse_object_pathname,
+    parse_sha256_digest, EnableVerityError, FsVerityHasher, MeasureVerityError, Sha256HashValue,
 };
 
 pub const MAX_CONTROL_FRAME: usize = 64 * 1024 * 1024;
@@ -44,10 +43,30 @@ pub struct RefPayload {
     pub sidecars: Vec<Sidecar>,
 }
 
+/// Result of resolving and opening an image ref once.
+pub struct OpenedRef {
+    pub resolved_ref: String,
+    pub leaf_ref: String,
+    pub backing_path: PathBuf,
+    pub file: File,
+    pub bundle: RefBundle,
+}
+
+/// Summary metadata for a ref discovered under `<cas>/images/refs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredRefEntry {
+    pub ref_name: String,
+    pub symlink_target: Option<String>,
+    pub leaf_ref: String,
+    pub erofs_digest: Option<[u8; 32]>,
+    pub erofs_size: Option<u64>,
+    pub sidecars: Vec<String>,
+}
+
 /// Validate a sidecar filename suffix against the protocol allowlist
-/// (`.sig`, `.db.sig`, `.basedir`, and `.<16-hex>.db.sig`).
+/// (`.sig`, `.db.sig`, and `.<16-hex>.db.sig`).
 pub fn is_valid_sidecar_suffix(suffix: &str) -> bool {
-    if matches!(suffix, ".sig" | ".db.sig" | ".basedir") {
+    if matches!(suffix, ".sig" | ".db.sig") {
         return true;
     }
     let Some(key_id) = suffix
@@ -151,19 +170,8 @@ pub fn replace_symlinkat(target: &Path, dirfd: impl AsFd, name: &Path) -> Result
     Ok(())
 }
 
-fn check_repo_metadata(root_fd: &OwnedFd) -> Result<()> {
-    if let Some(alg) = composefs::repository::read_repo_algorithm(root_fd)? {
-        ensure!(
-            alg == Algorithm::SHA256,
-            "repository algorithm {alg} does not match expected {}",
-            Algorithm::SHA256
-        );
-    }
-    Ok(())
-}
-
 impl CasStore {
-    /// Open an existing composefs repository and verify its fs-verity algorithm.
+    /// Open an existing composefs repository.
     pub fn open_existing(cas: &Path) -> Result<Self> {
         let root = cas
             .canonicalize()
@@ -174,7 +182,6 @@ impl CasStore {
             Mode::empty(),
         )
         .with_context(|| format!("opening composefs repository {:?}", root))?;
-        check_repo_metadata(&root_fd)?;
         Ok(Self {
             root,
             root_fd,
@@ -211,6 +218,20 @@ impl CasStore {
         Ok(file)
     }
 
+    /// Acquire an exclusive `flock` on the repository root across mutating slot transitions.
+    pub fn lock_exclusive(&self) -> Result<File> {
+        let fd = open(
+            &self.root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| format!("opening {:?} for exclusive flock", self.root))?;
+        let file = File::from(fd);
+        flock(&file, FlockOperation::LockExclusive)
+            .with_context(|| format!("acquiring exclusive flock on {:?}", self.root))?;
+        Ok(file)
+    }
+
     fn load_sources_index(&self) -> &SourcesIndex {
         self.sources_index
             .get_or_init(|| SourcesIndex::open(&self.root))
@@ -218,7 +239,7 @@ impl CasStore {
 
     fn resolve_ref_source(&self, ref_name: &str) -> Result<Option<PathBuf>> {
         validate_ref_name(ref_name)?;
-        if ref_name.ends_with(".sig") || ref_name.ends_with(".basedir") {
+        if ref_name.ends_with(".sig") {
             return Ok(None);
         }
         let ref_path = self.root.join("images/refs").join(ref_name);
@@ -237,22 +258,16 @@ impl CasStore {
         Ok(Some(source))
     }
 
-    /// Resolve a user-supplied image name (`app`, `app.cfs`, or `app.composefs`) to
+    /// Resolve a user-supplied image name (`app` or `app.cfs`) to
     /// the stored ref name under `<cas>/images/refs/`.
     pub fn resolve_ref_name(&self, ref_name: &str) -> Result<Option<String>> {
         validate_ref_name(ref_name)?;
-        if ref_name.ends_with(".sig") || ref_name.ends_with(".basedir") {
+        if ref_name.ends_with(".sig") {
             return Ok(None);
         }
         let mut candidates = vec![ref_name.to_owned()];
-        if !ref_name.ends_with(".cfs")
-            && !ref_name.ends_with(".composefs")
-            && !ref_name.ends_with(".erofs")
-        {
+        if !ref_name.ends_with(".cfs") && !ref_name.ends_with(".erofs") {
             candidates.push(format!("{ref_name}.cfs"));
-            candidates.push(format!("{ref_name}.composefs"));
-        } else if let Some(stem) = ref_name.strip_suffix(".cfs") {
-            candidates.push(format!("{stem}.composefs"));
         }
         for candidate in candidates {
             if self.resolve_ref_source(&candidate)?.is_some() {
@@ -262,20 +277,76 @@ impl CasStore {
         Ok(None)
     }
 
-    /// Open an image ref once, read its EROFS bytes and sidecars, and return
-    /// `(resolved_ref_name, resolved_backing_path, rewound_file, RefBundle)`.
-    pub fn open_ref_bundle(
-        &self,
-        ref_name: &str,
-    ) -> Result<Option<(String, PathBuf, File, RefBundle)>> {
+    /// Follow relative ref-to-ref symlinks staying strictly inside `<cas>/images/refs`
+    /// to resolve the concrete target ref (e.g., `app.cfs -> app-2.cfs`), stopping before
+    /// the symlink pointing out into `images/<hex>` or `objects/`.
+    pub fn resolve_leaf_ref(&self, ref_name: &str) -> Result<String> {
+        let refs_dir = self.root.join("images/refs");
+        let mut cur = PathBuf::from(ref_name);
+        for _ in 0..8 {
+            let full = refs_dir.join(&cur);
+            let Ok(meta) = fs::symlink_metadata(&full) else {
+                break;
+            };
+            if !meta.file_type().is_symlink() {
+                break;
+            }
+            let target = fs::read_link(&full)
+                .with_context(|| format!("reading symlink {:?}", full))?;
+            if target.is_absolute() {
+                break;
+            }
+            let parent_rel = cur.parent().unwrap_or_else(|| Path::new(""));
+            let joined = parent_rel.join(&target);
+            let mut normalized = Vec::new();
+            let mut escaped = false;
+            for comp in joined.components() {
+                match comp {
+                    Component::Normal(c) => normalized.push(c.to_owned()),
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        if normalized.pop().is_none() {
+                            escaped = true;
+                            break;
+                        }
+                    }
+                    Component::RootDir | Component::Prefix(_) => {
+                        escaped = true;
+                        break;
+                    }
+                }
+            }
+            if escaped || normalized.is_empty() {
+                break;
+            }
+            let next: PathBuf = normalized.into_iter().collect();
+            let next_str = next
+                .to_str()
+                .context("resolved ref path is not valid UTF-8")?
+                .to_owned();
+            if next_str == cur.to_string_lossy() {
+                break;
+            }
+            cur = next;
+        }
+        Ok(cur.to_string_lossy().into_owned())
+    }
+
+    /// Open an image ref once, resolve intra-refs symlinks, read its EROFS bytes
+    /// and sidecars, and return [`OpenedRef`].
+    pub fn open_ref_bundle(&self, ref_name: &str) -> Result<Option<OpenedRef>> {
         let Some(resolved) = self.resolve_ref_name(ref_name)? else {
             return Ok(None);
         };
-        let parts = validate_ref_name(&resolved)?;
+        let orig_parts = validate_ref_name(&resolved)?;
         let Some(source) = self.resolve_ref_source(&resolved)? else {
             return Ok(None);
         };
-        let ref_path = self.root.join("images/refs").join(&resolved);
+        let leaf_ref = self.resolve_leaf_ref(&resolved)?;
+        let leaf_parts = validate_ref_name(&leaf_ref)?;
+        let refs_dir = self.root.join("images/refs");
+        let orig_path = refs_dir.join(&resolved);
+        let leaf_path = refs_dir.join(&leaf_ref);
 
         let Some(mut file) = open_regular_optional(&source)? else {
             return Ok(None);
@@ -296,13 +367,18 @@ impl CasStore {
         let digest = compute_verity(&erofs);
         let hex = hex::encode(digest);
 
-        let refs_dir = self.root.join("images/refs");
-        let ref_parent = ref_path.parent().unwrap_or(&refs_dir);
-        let leaf = parts.last().expect("validated ref has leaf component");
+        let leaf_parent = leaf_path.parent().unwrap_or(&refs_dir);
+        let leaf_name = leaf_parts.last().expect("validated ref has leaf component");
 
         let mut sidecars = Vec::new();
         let mut seen = HashSet::new();
-        collect_sidecars_in_dir(ref_parent, leaf, &mut seen, &mut sidecars)?;
+        // Collect signatures/sidecars from the concrete target ref first (important when resolving a slot alias).
+        collect_sidecars_in_dir(leaf_parent, leaf_name, &mut seen, &mut sidecars)?;
+        if leaf_ref != resolved {
+            let orig_parent = orig_path.parent().unwrap_or(&refs_dir);
+            let orig_name = orig_parts.last().expect("validated ref has leaf component");
+            collect_sidecars_in_dir(orig_parent, orig_name, &mut seen, &mut sidecars)?;
+        }
         collect_sidecars_in_dir(
             &self.root.join("images"),
             &hex,
@@ -317,31 +393,125 @@ impl CasStore {
             sidecars.len()
         );
 
-        Ok(Some((
-            resolved,
-            source,
+        Ok(Some(OpenedRef {
+            resolved_ref: resolved,
+            leaf_ref,
+            backing_path: source,
             file,
-            RefBundle {
+            bundle: RefBundle {
                 digest,
                 erofs,
                 sidecars,
             },
-        )))
+        }))
     }
 
-    /// Read an image ref and any sidecars (`*.sig`, `*.db.sig`, `*.<key-id>.db.sig`, `*.basedir`).
+    /// Enumerate refs under `<cas>/images/refs` with optional prefix filter, resolving
+    /// slot symlink targets, EROFS digest/size (O(1) via canonical CAS path when possible),
+    /// and signature sidecar suffixes.
+    pub fn list_refs(&self, prefix: Option<&str>) -> Result<Vec<StoredRefEntry>> {
+        if let Some(p) = prefix {
+            ensure!(!p.is_empty(), "ref prefix cannot be empty");
+            validate_ref_name(p)?;
+        }
+        let refs_dir = self.root.join("images/refs");
+        if !refs_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut raw_refs = Vec::new();
+        collect_ref_paths_recursive(&refs_dir, "", &mut raw_refs)?;
+        raw_refs.sort();
+
+        let prefix_slash = prefix.map(|p| format!("{p}/"));
+        let mut out = Vec::new();
+        for ref_name in raw_refs {
+            if let Some(p) = prefix {
+                if ref_name != p
+                    && !prefix_slash
+                        .as_deref()
+                        .is_some_and(|ps| ref_name.starts_with(ps))
+                    && !ref_name.starts_with(p)
+                {
+                    continue;
+                }
+            }
+            let symlink_target = fs::read_link(refs_dir.join(&ref_name))
+                .ok()
+                .and_then(|t| t.to_str().map(str::to_owned))
+                .filter(|t| !t.starts_with("../"));
+            let leaf_ref = self.resolve_leaf_ref(&ref_name)?;
+            let source_opt = self.resolve_ref_source(&ref_name).unwrap_or(None);
+
+            let (erofs_digest, erofs_size) = match source_opt {
+                Some(ref src) => {
+                    if let Some(file) = open_regular_optional(src)? {
+                        let size = file.metadata()?.len();
+                        let digest = digest_from_backing_path(&self.root, src).or_else(|| {
+                            measure_verity_with_fallback::<Sha256HashValue>(&file)
+                                .ok()
+                                .map(Into::into)
+                        });
+                        (digest, Some(size))
+                    } else {
+                        (None, None)
+                    }
+                }
+                None => (None, None),
+            };
+
+            let mut sidecars = Vec::new();
+            let mut seen = HashSet::new();
+            let leaf_path = refs_dir.join(&leaf_ref);
+            let leaf_parent = leaf_path.parent().unwrap_or(&refs_dir);
+            if let Some(leaf_name) = leaf_path.file_name().and_then(|n| n.to_str()) {
+                for (sfx, _) in list_sidecar_paths_in_dir(leaf_parent, leaf_name, &mut seen)? {
+                    sidecars.push(sfx);
+                }
+            }
+            if leaf_ref != ref_name {
+                let orig_path = refs_dir.join(&ref_name);
+                let orig_parent = orig_path.parent().unwrap_or(&refs_dir);
+                if let Some(orig_name) = orig_path.file_name().and_then(|n| n.to_str()) {
+                    for (sfx, _) in list_sidecar_paths_in_dir(orig_parent, orig_name, &mut seen)? {
+                        sidecars.push(sfx);
+                    }
+                }
+            }
+            if let Some(dig) = erofs_digest {
+                let hex_dig = hex::encode(dig);
+                for (sfx, _) in
+                    list_sidecar_paths_in_dir(&self.root.join("images"), &hex_dig, &mut seen)?
+                {
+                    sidecars.push(sfx);
+                }
+            }
+            sidecars.sort();
+
+            out.push(StoredRefEntry {
+                ref_name,
+                symlink_target,
+                leaf_ref,
+                erofs_digest,
+                erofs_size,
+                sidecars,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Read an image ref and any sidecars (`*.sig`, `*.db.sig`, `*.<key-id>.db.sig`).
     pub fn read_ref_bundle(&self, ref_name: &str) -> Result<Option<RefBundle>> {
-        Ok(self.open_ref_bundle(ref_name)?.map(|(_, _, _, b)| b))
+        Ok(self.open_ref_bundle(ref_name)?.map(|opened| opened.bundle))
     }
 
     /// Return the subset of `required` digests missing from `<cas>/objects`,
-    /// verifying existing objects (and enabling verity opportunistically unless `insecure`).
+    /// verifying existing objects (and enabling verity opportunistically unless `unsigned`).
     pub fn find_missing_objects(
         &self,
         required: &BTreeSet<[u8; 32]>,
         require_verity: bool,
         verify_existing: bool,
-        insecure: bool,
+        unsigned: bool,
     ) -> Result<Vec<[u8; 32]>> {
         let objects_fd = match openat(
             &self.root_fd,
@@ -376,14 +546,13 @@ impl CasStore {
                 FileType::from_raw_mode(st.st_mode) == FileType::RegularFile,
                 "CAS entry {rel} is not a regular file"
             );
-            verify_existing_object(&fd, &rel, raw, st.st_mode, require_verity, verify_existing, insecure)?;
+            verify_existing_object(&fd, &rel, raw, st.st_mode, require_verity, verify_existing, unsigned)?;
         }
         Ok(missing)
     }
 
     /// Open a local CAS object for streaming over the wire (checking `<cas>/objects`
-    /// first, then `<cas>/sources.fval` / `sources.log` / legacy `sources.tsv` for
-    /// `--no-copy` builder indexes).
+    /// first, then `<cas>/sources.redb` for `--no-copy` builder indexes).
     pub fn open_object_for_send(&self, digest: &[u8; 32]) -> Result<Option<(File, u64)>> {
         if let Ok(objects_fd) = openat(
             &self.root_fd,
@@ -429,15 +598,15 @@ impl CasStore {
         expected: &[u8; 32],
         reader: &mut (impl Read + ?Sized),
         require_verity: bool,
-        insecure: bool,
+        unsigned: bool,
     ) -> Result<bool> {
-        self.write_verified_object_with(expected, require_verity, insecure, |writer| {
+        self.write_verified_object_with(expected, require_verity, unsigned, |writer| {
             io::copy(reader, writer)?;
             Ok(())
         })
     }
 
-    /// Stage, hash, verify, enable fs-verity (unless `insecure`), and atomically
+    /// Stage, hash, verify, enable fs-verity (unless `unsigned`), and atomically
     /// publish a CAS object populated by `fill`.
     ///
     /// Returns `true` if newly written, `false` if an identical object already existed.
@@ -445,7 +614,7 @@ impl CasStore {
         &self,
         expected: &[u8; 32],
         require_verity: bool,
-        insecure: bool,
+        unsigned: bool,
         fill: impl FnOnce(&mut HashingWriter) -> Result<()>,
     ) -> Result<bool> {
         let rel = digest_to_object_pathname(expected);
@@ -534,14 +703,13 @@ impl CasStore {
             hex::encode(actual)
         );
 
-        // Skipping `sync_all()` + kernel `FS_IOC_ENABLE_VERITY` in `--insecure` mode
+        // Skipping `sync_all()` + kernel `FS_IOC_ENABLE_VERITY` in `--unsigned` mode
         // dramatically cuts small-object write overhead while still verifying wire digests
         // and keeping 0444 read-only objects. Measured on host6 (/ws/remote-unlock, 1,902
         // objects / ~37 MB over ~4.5 MB/s SSH to ext4):
-        //   - cold push:        11.310s (verity+fsync) vs 2.916s (--insecure) vs 2.155s (rsync)
-        //   - incremental push:  0.348s (verity+verify-db) vs 0.265s (--insecure) vs 1.589s (nix rsync)
-        // A future fully-insecure dev mode could also skip userspace hashing if needed.
-        if !insecure {
+        //   - cold push:        11.310s (verity+fsync) vs 2.916s (--unsigned) vs 2.155s (rsync)
+        //   - incremental push:  0.348s (verity+verify-db) vs 0.265s (--unsigned) vs 1.589s (nix rsync)
+        if !unsigned {
             writer
                 .file
                 .sync_all()
@@ -565,7 +733,7 @@ impl CasStore {
         // Drop writable FD before enabling kernel fs-verity (kernel requires no open writers).
         drop(writer);
 
-        if !insecure {
+        if !unsigned {
             match enable_verity_with_retry::<Sha256HashValue>(&ro_fd) {
                 Ok(()) | Err(EnableVerityError::AlreadyEnabled) => {
                     let measured: [u8; 32] = measure_verity::<Sha256HashValue>(&ro_fd)
@@ -620,7 +788,7 @@ impl CasStore {
                 }
                 drop(cleanup);
                 drop(ro_fd);
-                if !insecure {
+                if !unsigned {
                     File::from(subdir_fd)
                         .sync_all()
                         .with_context(|| format!("syncing objects/{dir_name}"))?;
@@ -648,8 +816,8 @@ impl CasStore {
                     expected,
                     st.st_mode,
                     require_verity,
-                    !insecure,
-                    insecure,
+                    !unsigned,
+                    unsigned,
                 )?;
                 Ok(false)
             }
@@ -658,15 +826,13 @@ impl CasStore {
     }
 
     /// Store the verified EROFS blob directly in `<cas>/images/<digest>` (without writing into
-    /// `objects/xx/`), persist remote signature sidecars, write the local `<ref>.basedir`
-    /// sidecar pointing to `native_dir`, and atomically update `images/refs/<ref_name>`.
+    /// `objects/xx/`), persist remote signature sidecars, and atomically update `images/refs/<ref_name>`.
     pub fn commit_ref_native(
         &self,
         ref_name: &str,
         bundle: &RefBundle,
-        native_dir: &Path,
         require_verity: bool,
-        insecure: bool,
+        unsigned: bool,
     ) -> Result<()> {
         let parts = validate_ref_name(ref_name)?;
         let actual = compute_verity(&bundle.erofs);
@@ -714,7 +880,7 @@ impl CasStore {
         let mut file = File::from(tmp_fd);
         file.write_all(&bundle.erofs)
             .with_context(|| format!("writing EROFS image images/{hex}"))?;
-        if !insecure {
+        if !unsigned {
             file.sync_all()
                 .with_context(|| format!("syncing temporary EROFS image images/{hex}"))?;
         }
@@ -728,7 +894,7 @@ impl CasStore {
         .with_context(|| format!("re-opening temporary EROFS image images/{hex} read-only"))?;
         drop(file);
 
-        if !insecure {
+        if !unsigned {
             match enable_verity_with_retry::<Sha256HashValue>(&ro_fd) {
                 Ok(()) | Err(EnableVerityError::AlreadyEnabled) => {
                     let measured: [u8; 32] = measure_verity::<Sha256HashValue>(&ro_fd)
@@ -785,15 +951,8 @@ impl CasStore {
 
         let write_sidecar = |suffix: &str, data: &[u8]| -> Result<()> {
             let target_path = parent_dir_path.join(format!("{leaf_str}{suffix}"));
-            let mut tmp = NamedTempFile::new_in(&parent_dir_path)
-                .with_context(|| format!("staging sidecar {:?}", target_path))?;
-            tmp.write_all(data)?;
-            if !insecure {
-                tmp.as_file().sync_all()?;
-            }
-            fchmod(tmp.as_file(), Mode::from_raw_mode(0o444))?;
-            tmp.persist(&target_path)
-                .with_context(|| format!("persisting sidecar {:?}", target_path))?;
+            cfs_sig::sign::write_atomic_mode_sync(&target_path, data, 0o444, !unsigned)
+                .with_context(|| format!("writing sidecar {:?}", target_path))?;
             Ok(())
         };
 
@@ -803,15 +962,8 @@ impl CasStore {
                 "refusing invalid sidecar suffix {:?}",
                 sc.suffix
             );
-            // Ignore remote .basedir so the local --native directory owns the sidecar.
-            if sc.suffix == ".basedir" {
-                continue;
-            }
             write_sidecar(&sc.suffix, &sc.data)?;
         }
-
-        let basedir_payload = format!("{}\n", native_dir.display());
-        write_sidecar(".basedir", basedir_payload.as_bytes())?;
 
         let parent_fd = open(
             &parent_dir_path,
@@ -823,7 +975,7 @@ impl CasStore {
         replace_symlinkat(Path::new(&ref_target), &parent_fd, Path::new(leaf))
             .with_context(|| format!("linking images/refs/{ref_name}"))?;
 
-        if !insecure {
+        if !unsigned {
             File::from(parent_fd).sync_all()?;
             File::from(images_fd).sync_all()?;
         }
@@ -837,7 +989,7 @@ impl CasStore {
         ref_name: &str,
         bundle: &RefBundle,
         require_verity: bool,
-        insecure: bool,
+        unsigned: bool,
     ) -> Result<()> {
         let parts = validate_ref_name(ref_name)?;
         let actual = compute_verity(&bundle.erofs);
@@ -848,7 +1000,7 @@ impl CasStore {
             hex::encode(actual)
         );
 
-        self.write_verified_object_with(&bundle.digest, require_verity, insecure, |writer| {
+        self.write_verified_object_with(&bundle.digest, require_verity, unsigned, |writer| {
             writer.write_all(&bundle.erofs)?;
             Ok(())
         })?;
@@ -892,15 +1044,8 @@ impl CasStore {
                 sc.suffix
             );
             let target_path = parent_dir_path.join(format!("{leaf_str}{}", sc.suffix));
-            let mut tmp = NamedTempFile::new_in(&parent_dir_path)
-                .with_context(|| format!("staging sidecar {:?}", target_path))?;
-            tmp.write_all(&sc.data)?;
-            if !insecure {
-                tmp.as_file().sync_all()?;
-            }
-            fchmod(tmp.as_file(), Mode::from_raw_mode(0o444))?;
-            tmp.persist(&target_path)
-                .with_context(|| format!("persisting sidecar {:?}", target_path))?;
+            cfs_sig::sign::write_atomic_mode_sync(&target_path, &sc.data, 0o444, !unsigned)
+                .with_context(|| format!("writing sidecar {:?}", target_path))?;
         }
 
         let parent_fd = open(
@@ -919,19 +1064,73 @@ impl CasStore {
     }
 }
 
-fn collect_sidecars_in_dir(
+fn collect_ref_paths_recursive(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<()> {
+    for entry in fs::read_dir(dir).with_context(|| format!("reading {:?}", dir))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .with_context(|| format!("statting {:?}", path))?;
+        let rel = if prefix.is_empty() {
+            name_str.to_owned()
+        } else {
+            format!("{prefix}/{name_str}")
+        };
+        if meta.file_type().is_dir() {
+            collect_ref_paths_recursive(&path, &rel, out)?;
+        } else if (meta.file_type().is_file() || meta.file_type().is_symlink())
+            && !is_ref_sidecar_name(name_str)
+        {
+            out.push(rel);
+        }
+    }
+    Ok(())
+}
+
+fn is_ref_sidecar_name(name: &str) -> bool {
+    name.ends_with(".sig")
+}
+
+fn digest_from_backing_path(cas_root: &Path, source: &Path) -> Option<[u8; 32]> {
+    if let Ok(rel_obj) = source.strip_prefix(cas_root.join("objects")) {
+        if let Some(d) = parse_object_pathname(rel_obj.as_os_str().as_bytes()) {
+            return Some(d);
+        }
+    }
+    if let Ok(rel_img) = source.strip_prefix(cas_root.join("images")) {
+        if let Some(name) = rel_img.to_str() {
+            if !name.contains('/') {
+                if let Some(hex_str) = parse_sha256_digest(name) {
+                    let mut d = [0u8; 32];
+                    if hex::decode_to_slice(hex_str, &mut d).is_ok() {
+                        return Some(d);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn list_sidecar_paths_in_dir(
     dir: &Path,
     prefix: &str,
     seen: &mut HashSet<String>,
-    out: &mut Vec<Sidecar>,
-) -> Result<()> {
+) -> Result<Vec<(String, PathBuf)>> {
     let entries = match fs::read_dir(dir) {
         Ok(it) => it,
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            return Ok(());
+            return Ok(Vec::new());
         }
         Err(e) => return Err(e).with_context(|| format!("reading directory {:?}", dir)),
     };
+    let mut found = Vec::new();
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
@@ -941,23 +1140,31 @@ fn collect_sidecars_in_dir(
         let Some(suffix) = name_str.strip_prefix(prefix) else {
             continue;
         };
-        if !is_valid_sidecar_suffix(suffix) || seen.contains(suffix) {
+        if !is_valid_sidecar_suffix(suffix) || !seen.insert(suffix.to_owned()) {
             continue;
         }
-        if let Some(sc_file) = open_regular_optional(&entry.path())? {
+        found.push((suffix.to_owned(), entry.path()));
+    }
+    Ok(found)
+}
+
+fn collect_sidecars_in_dir(
+    dir: &Path,
+    prefix: &str,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<Sidecar>,
+) -> Result<()> {
+    for (suffix, path) in list_sidecar_paths_in_dir(dir, prefix, seen)? {
+        if let Some(sc_file) = open_regular_optional(&path)? {
             let mut data = Vec::new();
             sc_file
                 .take((MAX_SIDECAR_SIZE + 1) as u64)
                 .read_to_end(&mut data)?;
             ensure!(
                 data.len() <= MAX_SIDECAR_SIZE,
-                "sidecar {name_str} exceeds MAX_SIDECAR_SIZE ({MAX_SIDECAR_SIZE})"
+                "sidecar {prefix}{suffix} exceeds MAX_SIDECAR_SIZE ({MAX_SIDECAR_SIZE})"
             );
-            seen.insert(suffix.to_owned());
-            out.push(Sidecar {
-                suffix: suffix.to_owned(),
-                data,
-            });
+            out.push(Sidecar { suffix, data });
         }
     }
     Ok(())
@@ -987,9 +1194,9 @@ fn verify_existing_object(
     st_mode: u32,
     require_verity: bool,
     verify_existing: bool,
-    insecure: bool,
+    unsigned: bool,
 ) -> Result<()> {
-    if insecure {
+    if unsigned {
         if verify_existing {
             verify_userspace_fd(fd, rel, expected)?;
         }

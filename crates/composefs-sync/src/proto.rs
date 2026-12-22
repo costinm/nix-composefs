@@ -3,10 +3,10 @@
 use std::collections::HashSet;
 use std::io::{self, ErrorKind, Read, Write};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 
 pub const MAGIC: &[u8; 8] = b"CFSSYNC1";
-pub const FLAG_ZSTD: u32 = 1 << 0;
+// Bit 0 is reserved (formerly FLAG_ZSTD).
 pub const FLAG_READ_ONLY: u32 = 1 << 1;
 
 pub use cfs_cas::store::{
@@ -17,6 +17,7 @@ pub const IO_CHUNK_SIZE: usize = 64 * 1024;
 pub const MAX_CHUNK_LEN: usize = 1024 * 1024;
 pub const MAX_BATCH_DIGESTS: usize = 16_384;
 pub const MAX_MISSING_DIGESTS: usize = 524_288;
+pub const MAX_LIST_REFS: usize = 16_384;
 
 // Request opcodes (client -> server).
 pub const REQ_GET_REF: u8 = 0x01;
@@ -24,10 +25,12 @@ pub const REQ_GET_OBJECTS: u8 = 0x02;
 pub const REQ_STAGE_REF: u8 = 0x03;
 pub const REQ_PUT_OBJECTS: u8 = 0x04;
 pub const REQ_BYE: u8 = 0x05;
+pub const REQ_LIST_REFS: u8 = 0x06;
 
 // Response opcodes (server -> client).
 pub const RESP_OK: u8 = 0x10;
 pub const RESP_REF_DATA: u8 = 0x11;
+pub const RESP_REF_LIST: u8 = 0x12;
 pub const RESP_MISSING_OBJECTS: u8 = 0x13;
 
 // Object stream framing (bidirectional).
@@ -48,20 +51,17 @@ pub const ERR_VERIFY_FAILED: u8 = 4;
 pub const ERR_INTERNAL: u8 = 5;
 
 pub const ENC_RAW: u8 = 0;
-pub const ENC_ZSTD: u8 = 1;
 
 /// Negotiated session capabilities from the `CFSSYNC1` handshake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Negotiated {
-    pub zstd: bool,
     pub read_only: bool,
 }
 
 /// Perform client-side `CFSSYNC1` handshake.
-pub fn client_handshake(r: &mut impl Read, w: &mut impl Write, want_zstd: bool) -> Result<Negotiated> {
-    let flags = if want_zstd { FLAG_ZSTD } else { 0 };
+pub fn client_handshake(r: &mut impl Read, w: &mut impl Write) -> Result<Negotiated> {
     w.write_all(MAGIC)?;
-    w.write_all(&flags.to_le_bytes())?;
+    w.write_all(&0u32.to_le_bytes())?;
     w.flush()?;
 
     let mut greeting = [0u8; 12];
@@ -70,7 +70,6 @@ pub fn client_handshake(r: &mut impl Read, w: &mut impl Write, want_zstd: bool) 
     ensure!(&greeting[..8] == MAGIC, "unexpected server protocol header");
     let server_flags = u32::from_le_bytes(greeting[8..12].try_into().unwrap());
     Ok(Negotiated {
-        zstd: want_zstd && (server_flags & FLAG_ZSTD) != 0,
         read_only: (server_flags & FLAG_READ_ONLY) != 0,
     })
 }
@@ -79,25 +78,20 @@ pub fn client_handshake(r: &mut impl Read, w: &mut impl Write, want_zstd: bool) 
 pub fn server_handshake(
     r: &mut impl Read,
     w: &mut impl Write,
-    allow_zstd: bool,
     read_only: bool,
 ) -> Result<Negotiated> {
     let mut greeting = [0u8; 12];
     r.read_exact(&mut greeting)
         .context("reading client CFSSYNC1 handshake")?;
     ensure!(&greeting[..8] == MAGIC, "unexpected client protocol header");
-    let client_flags = u32::from_le_bytes(greeting[8..12].try_into().unwrap());
+    let _client_flags = u32::from_le_bytes(greeting[8..12].try_into().unwrap());
 
-    let zstd = allow_zstd && (client_flags & FLAG_ZSTD) != 0;
-    let mut neg_flags = if zstd { FLAG_ZSTD } else { 0 };
-    if read_only {
-        neg_flags |= FLAG_READ_ONLY;
-    }
+    let neg_flags = if read_only { FLAG_READ_ONLY } else { 0 };
     w.write_all(MAGIC)?;
     w.write_all(&neg_flags.to_le_bytes())?;
     w.flush()?;
 
-    Ok(Negotiated { zstd, read_only })
+    Ok(Negotiated { read_only })
 }
 
 /// Write one length-prefixed protocol frame without flushing.
@@ -265,6 +259,125 @@ pub fn decode_stage_ref(payload: &[u8]) -> Result<(String, RefPayload)> {
     Ok((ref_name, data))
 }
 
+/// Metadata entry returned in `RESP_REF_LIST` for `cfs-sync ls`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteRefEntry {
+    pub ref_name: String,
+    pub leaf_ref: Option<String>,
+    pub erofs_digest: [u8; 32],
+    pub erofs_size: u64,
+    pub sidecars: Vec<String>,
+}
+
+pub fn encode_list_refs_req(prefix: Option<&str>) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    if let Some(p) = prefix {
+        let len = u16::try_from(p.len()).context("ref prefix exceeds u16::MAX")?;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(p.as_bytes());
+    }
+    Ok(out)
+}
+
+pub fn decode_list_refs_req(payload: &[u8]) -> Result<Option<String>> {
+    if payload.is_empty() {
+        return Ok(None);
+    }
+    let mut cur = Cursor::new(payload);
+    let prefix = cur.read_str_u16("ref prefix")?;
+    cur.ensure_end()?;
+    ensure!(!prefix.is_empty(), "empty ref prefix in REQ_LIST_REFS");
+    Ok(Some(prefix))
+}
+
+pub fn encode_ref_list(entries: &[RemoteRefEntry]) -> Result<Vec<u8>> {
+    ensure!(
+        entries.len() <= MAX_LIST_REFS,
+        "ref count {} exceeds MAX_LIST_REFS ({MAX_LIST_REFS})",
+        entries.len()
+    );
+    let mut out = Vec::with_capacity(4 + entries.len() * 64);
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for entry in entries {
+        let name_len = u16::try_from(entry.ref_name.len()).context("ref_name exceeds u16::MAX")?;
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(entry.ref_name.as_bytes());
+
+        let leaf = entry.leaf_ref.as_deref().unwrap_or("");
+        let leaf_len = u16::try_from(leaf.len()).context("leaf_ref exceeds u16::MAX")?;
+        out.extend_from_slice(&leaf_len.to_le_bytes());
+        out.extend_from_slice(leaf.as_bytes());
+
+        out.extend_from_slice(&entry.erofs_digest);
+        out.extend_from_slice(&entry.erofs_size.to_le_bytes());
+
+        ensure!(
+            entry.sidecars.len() <= MAX_SIDECARS,
+            "too many sidecars on {:?}: {}",
+            entry.ref_name,
+            entry.sidecars.len()
+        );
+        out.push(entry.sidecars.len() as u8);
+        for sc in &entry.sidecars {
+            ensure!(
+                is_valid_sidecar_suffix(sc),
+                "invalid sidecar suffix {:?}",
+                sc
+            );
+            let sfx_len = u8::try_from(sc.len()).context("sidecar suffix exceeds u8::MAX")?;
+            out.push(sfx_len);
+            out.extend_from_slice(sc.as_bytes());
+        }
+    }
+    ensure!(
+        out.len() <= MAX_CONTROL_FRAME,
+        "RESP_REF_LIST exceeds MAX_CONTROL_FRAME ({} > {MAX_CONTROL_FRAME})",
+        out.len()
+    );
+    Ok(out)
+}
+
+pub fn decode_ref_list(payload: &[u8]) -> Result<Vec<RemoteRefEntry>> {
+    let mut cur = Cursor::new(payload);
+    let count = cur.read_u32("ref list count")? as usize;
+    ensure!(
+        count <= MAX_LIST_REFS,
+        "ref count {count} exceeds MAX_LIST_REFS ({MAX_LIST_REFS})"
+    );
+    let mut out = Vec::with_capacity(count.min(4096));
+    for _ in 0..count {
+        let ref_name = cur.read_str_u16("ref name")?;
+        let leaf_raw = cur.read_str_u16("leaf ref")?;
+        let leaf_ref = (!leaf_raw.is_empty()).then_some(leaf_raw);
+        let erofs_digest = cur.read_digest()?;
+        let erofs_size = cur.read_u64("erofs size")?;
+        let sc_count = cur.read_u8("sidecar count")? as usize;
+        ensure!(
+            sc_count <= MAX_SIDECARS,
+            "sidecar count {sc_count} exceeds MAX_SIDECARS"
+        );
+        let mut sidecars = Vec::with_capacity(sc_count);
+        for _ in 0..sc_count {
+            let sfx_len = cur.read_u8("sidecar suffix length")? as usize;
+            let suffix = cur.read_utf8(sfx_len, "sidecar suffix")?;
+            ensure!(
+                is_valid_sidecar_suffix(&suffix),
+                "unsupported sidecar suffix {suffix:?}"
+            );
+            sidecars.push(suffix);
+        }
+        out.push(RemoteRefEntry {
+            ref_name,
+            leaf_ref,
+            erofs_digest,
+            erofs_size,
+            sidecars,
+        });
+    }
+    cur.ensure_end()?;
+    Ok(out)
+}
+
 fn append_ref_payload(out: &mut Vec<u8>, data: &RefPayload) -> Result<()> {
     ensure!(
         data.sidecars.len() <= MAX_SIDECARS,
@@ -371,10 +484,7 @@ pub fn decode_obj_start(payload: &[u8]) -> Result<([u8; 32], u64, u8)> {
     let digest: [u8; 32] = payload[..32].try_into().unwrap();
     let size = u64::from_le_bytes(payload[32..40].try_into().unwrap());
     let encoding = payload[40];
-    ensure!(
-        encoding == ENC_RAW || encoding == ENC_ZSTD,
-        "unsupported object encoding {encoding}"
-    );
+    ensure!(encoding == ENC_RAW, "unsupported object encoding {encoding}");
     Ok((digest, size, encoding))
 }
 
@@ -384,27 +494,6 @@ pub fn decode_obj_missing(payload: &[u8]) -> Result<[u8; 32]> {
         "invalid MSG_OBJ_MISSING payload length"
     );
     Ok(payload.try_into().unwrap())
-}
-
-/// Skip zstd compression for tiny objects or already-compressed formats.
-pub fn should_compress(size: u64, head: &[u8]) -> bool {
-    if size < 256 {
-        return false;
-    }
-    const INCOMPRESSIBLE_MAGIC: [&[u8]; 9] = [
-        b"\x28\xB5\x2F\xFD",         // zstd
-        b"\x1F\x8B",                 // gzip
-        b"\xFD\x37\x7A\x58\x5A\x00", // xz
-        b"BZh",                      // bzip2
-        b"PK\x03\x04",               // zip
-        b"\x89PNG",                  // png
-        b"\xFF\xD8\xFF",             // jpeg
-        b"\x04\x22\x4D\x18",         // lz4
-        b"hsqs",                     // squashfs
-    ];
-    !INCOMPRESSIBLE_MAGIC
-        .iter()
-        .any(|magic| head.starts_with(magic))
 }
 
 struct ChunkFrameWriter<'a, W: Write> {
@@ -477,57 +566,21 @@ impl<W: Write> Write for ChunkFrameWriter<'_, W> {
 
 /// Stream one object's `MSG_OBJ_START` + `MSG_OBJ_CHUNK*` + `MSG_OBJ_END` sequence.
 ///
-/// Returns the number of payload bytes sent on the wire (compressed when `zstd`
-/// is used).
+/// Returns the number of payload bytes sent on the wire.
 pub fn send_object_stream(
     w: &mut impl Write,
     digest: &[u8; 32],
     source: &mut impl Read,
     size: u64,
-    use_zstd: bool,
 ) -> Result<u64> {
-    let peek_len = size.min(64) as usize;
-    let mut peek = vec![0u8; peek_len];
-    if peek_len > 0 {
-        source
-            .read_exact(&mut peek)
-            .context("reading object header bytes")?;
-    }
-    let encoding = if use_zstd && should_compress(size, &peek) {
-        ENC_ZSTD
-    } else {
-        ENC_RAW
-    };
-
-    write_frame(w, MSG_OBJ_START, &encode_obj_start(digest, size, encoding))?;
-    let rem = size - peek_len as u64;
-    let wire_bytes = if encoding == ENC_RAW {
-        let mut cw = ChunkFrameWriter::new(w);
-        if !peek.is_empty() {
-            cw.write_all(&peek)?;
-        }
-        let copied = io::copy(&mut source.take(rem), &mut cw)?;
-        ensure!(
-            copied == rem,
-            "object truncated while sending: expected {size} bytes, got {}",
-            peek_len as u64 + copied
-        );
-        cw.finish_chunks()?
-    } else {
-        let cw = ChunkFrameWriter::new(w);
-        let mut enc = zstd::stream::write::Encoder::new(cw, 3)?;
-        if !peek.is_empty() {
-            enc.write_all(&peek)?;
-        }
-        let copied = io::copy(&mut source.take(rem), &mut enc)?;
-        ensure!(
-            copied == rem,
-            "object truncated while sending: expected {size} bytes, got {}",
-            peek_len as u64 + copied
-        );
-        let cw = enc.finish()?;
-        cw.finish_chunks()?
-    };
+    write_frame(w, MSG_OBJ_START, &encode_obj_start(digest, size, ENC_RAW))?;
+    let mut cw = ChunkFrameWriter::new(w);
+    let copied = io::copy(&mut source.take(size), &mut cw)?;
+    ensure!(
+        copied == size,
+        "object truncated while sending: expected {size} bytes, got {copied}"
+    );
+    let wire_bytes = cw.finish_chunks()?;
     write_frame(w, MSG_OBJ_END, &[])?;
     Ok(wire_bytes)
 }
@@ -620,23 +673,11 @@ pub fn recv_object_payload(
     expected_size: u64,
     sink: &mut impl Write,
 ) -> Result<()> {
-    match encoding {
-        ENC_RAW => {
-            let mut cr = ChunkFrameReader::new(r);
-            copy_exact_bounded(&mut cr, expected_size, sink)?;
-            ensure!(cr.is_finished(), "object stream did not reach MSG_OBJ_END");
-            Ok(())
-        }
-        ENC_ZSTD => {
-            let cr = ChunkFrameReader::new(r);
-            let mut dec = zstd::stream::read::Decoder::new(cr)?;
-            copy_exact_bounded(&mut dec, expected_size, sink)?;
-            let cr = dec.finish().into_inner();
-            ensure!(cr.is_finished(), "object stream did not reach MSG_OBJ_END");
-            Ok(())
-        }
-        other => bail!("unsupported object encoding {other}"),
-    }
+    ensure!(encoding == ENC_RAW, "unsupported object encoding {encoding}");
+    let mut cr = ChunkFrameReader::new(r);
+    copy_exact_bounded(&mut cr, expected_size, sink)?;
+    ensure!(cr.is_finished(), "object stream did not reach MSG_OBJ_END");
+    Ok(())
 }
 
 fn copy_exact_bounded(

@@ -52,7 +52,7 @@ fn mount_and_umount_cli_validation_and_restricted_mode() {
     std::os::unix::fs::symlink(format!("../{unsigned_hex}"), refs.join("unsigned.cfs")).unwrap();
 
     // 1. Invalid image names rejected before touching filesystem.
-    for bad in ["../bad", "a/b", "-flag", "a..b"] {
+    for bad in ["../bad", "a//b", "-flag", "a..b"] {
         let out = Command::new(cfs_sync_bin())
             .args(["--cas", cas.to_str().unwrap(), "mount", "--", bad])
             .output()
@@ -64,6 +64,12 @@ fn mount_and_umount_cli_validation_and_restricted_mode() {
             "unexpected stderr for {bad:?}: {stderr}"
         );
     }
+    let too_deep = Command::new(cfs_sync_bin())
+        .args(["--cas", cas.to_str().unwrap(), "mount", "--", "a/b/c/d/e"])
+        .output()
+        .unwrap();
+    assert!(!too_deep.status.success());
+    assert!(String::from_utf8_lossy(&too_deep.stderr).contains("1..=4 path segments"));
 
     // 2. --restricted rejects custom mountpoint.
     let out = Command::new(cfs_sync_bin())
@@ -187,4 +193,57 @@ fn mount_and_umount_cli_validation_and_restricted_mode() {
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+
+    // 8. slot switch/promote/mount-all expose `--link-opt`.
+    for sub in ["switch", "rollback", "promote", "mount-all"] {
+        let help = Command::new(cfs_sync_bin())
+            .args(["slot", sub, "--help"])
+            .output()
+            .unwrap();
+        assert!(help.status.success(), "slot {sub} --help failed");
+        let stdout = String::from_utf8_lossy(&help.stdout);
+        assert!(
+            stdout.contains("--link-opt"),
+            "slot {sub} --help missing --link-opt: {stdout}"
+        );
+    }
+
+    // 9. `ctl --restricted --` validation and lockdown.
+    for args in [
+        vec!["ctl", "--restricted", "--", "--unsigned"],
+        vec!["ctl", "--restricted", "--", "switch"],
+        vec!["ctl", "--restricted", "--", "unknown-verb", "app"],
+        vec!["ctl", "--restricted", "--", "../bad"],
+        vec!["ctl", "--restricted", "--", "umount", "../bad"],
+        vec!["ctl", "--restricted", "--", "mount", "a/b/c/d/e"],
+    ] {
+        let out = Command::new(cfs_sync_bin()).args(&args).output().unwrap();
+        assert!(!out.status.success(), "expected ctl {args:?} to fail");
+    }
+
+    let out = Command::new(cfs_sync_bin())
+        .args(["--cas", cas.to_str().unwrap(), "ctl", "--restricted", "--", "app"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--cas is disallowed with --restricted"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = Command::new(cfs_sync_bin())
+        .env("CFS_UNSIGNED", "1")
+        .env("CFS_CAS", &cas)
+        .env("CFS_CONFIG", cas.join("nonexistent-cfg"))
+        .args(["ctl", "--restricted", "--", "unsigned"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("no signing key configured for restricted") || stderr.contains("/nix/var/cfs"),
+        "expected restricted ctl to ignore CFS_UNSIGNED/CFS_CAS and use /nix/var/cfs, got: {stderr}"
+    );
+    assert!(!stderr.contains(&cas.display().to_string()));
 }

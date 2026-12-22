@@ -9,7 +9,7 @@ use base64::Engine;
 
 pub use cfs_sig::decode_pem_block;
 pub use cfs_sig::sign::{
-    generate_ed25519_keypair, load_ed25519_signing_key, load_rsa_private_key,
+    generate_ed25519_keypair, load_ed25519_signing_key, load_rsa_private_key, remove_existing_sigs,
     sign_digest_sidecars, sign_ed25519_digest, sign_rsa_digest, write_atomic_mode, SignOptions,
     SignReport,
 };
@@ -59,7 +59,7 @@ pub fn ensure_builder_keypair(cas: &Path, cfg: &CfsConfig) -> Result<(PathBuf, S
     Ok((priv_path, pub_b64))
 }
 
-/// Sign an EROFS ref inside `<cas>/images/refs/` (accepting `.cfs`, `.composefs`, or a direct file path).
+/// Sign an EROFS ref inside `<cas>/images/refs/` (accepting `.cfs`, `.erofs`, or a direct file path).
 pub fn sign_ref_in_cas(cas: &Path, target: &str, opts: &SignOptions) -> Result<SignReport> {
     let direct = Path::new(target);
     if direct.components().count() > 1 && direct.is_file() {
@@ -67,8 +67,14 @@ pub fn sign_ref_in_cas(cas: &Path, target: &str, opts: &SignOptions) -> Result<S
     }
     let store = CasStore::open_existing(cas)?;
     if let Some(resolved) = store.resolve_ref_name(target)? {
-        let ref_path = store.root().join("images/refs").join(&resolved);
-        return sign_image_file(&ref_path, opts);
+        let leaf = store.resolve_leaf_ref(&resolved)?;
+        let refs_dir = store.root().join("images/refs");
+        let leaf_path = refs_dir.join(&leaf);
+        let report = sign_image_file(&leaf_path, opts)?;
+        if leaf != resolved && opts.replace_sigs {
+            remove_existing_sigs(&refs_dir.join(&resolved))?;
+        }
+        return Ok(report);
     }
     if direct.is_file() {
         return sign_image_file(direct, opts);

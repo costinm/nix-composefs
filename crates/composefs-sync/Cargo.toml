@@ -11,19 +11,17 @@ name = "cfs-sync"
 path = "src/main.rs"
 
 [features]
-default = []
-oci = ["dep:cfs-oci-pull"]
+default = ["index"]
+index = ["cfs-cas/index"]
 
 [dependencies]
 anyhow = { version = "1", default-features = false }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 cfs-cas = { path = "../cfs-cas", features = ["mount"] }
-cfs-oci-pull = { path = "../cfs-oci-pull", optional = true }
 cfs-sig = { path = "../cfs-sig" }
 fs-verity = { path = "../fs-verity", features = ["merkle", "ioctl"] }
 hex = "0.4"
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }
-zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 base64 = { version = "0.22", features = ["std"] }

@@ -167,6 +167,7 @@ fn cfs_oci_serve_xinetd_stdio_and_concurrent_pulls() {
             mode: BuildMode::Copy,
             native_redirects: false,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -234,6 +235,7 @@ fn cfs_oci_serve_xinetd_stdio_and_concurrent_pulls() {
             subpath: None,
             require_verity: false,
             register_nix_db: false,
+            force: false,
             print_nix_db: false,
             nix_store_prefix: "/nix/store".into(),
         })
@@ -269,6 +271,7 @@ fn oci_serve_and_native_pull_virtual_objects() {
             mode: BuildMode::Direct,
             native_redirects: true,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -307,12 +310,8 @@ fn oci_serve_and_native_pull_virtual_objects() {
 
     assert_eq!(count_files_under(&builder_cas.join("objects")), 0);
     assert_eq!(count_files_under(&worker_cas.join("objects")), 0);
-    assert_eq!(
-        fs::read_to_string(worker_cas.join("images/refs/oci-pkg.cfs.basedir"))
-            .unwrap()
-            .trim(),
-        worker_data.canonicalize().unwrap().display().to_string()
-    );
+    assert!(worker_cas.join("images/refs/oci-pkg.cfs").exists());
+    assert!(!worker_cas.join("images/refs/oci-pkg.cfs.basedir").exists());
     assert_eq!(fs::read(worker_data.join("bin/tool")).unwrap(), tool_bytes);
     assert_eq!(fs::read(worker_data.join("etc/cfg")).unwrap(), cfg_bytes);
     assert_eq!(
@@ -357,6 +356,7 @@ fn builder_signer_worker_oci_pull_and_checkout() {
             mode: BuildMode::Copy,
             native_redirects: false,
             verify_existing: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -482,6 +482,7 @@ fn builder_signer_worker_oci_pull_and_checkout() {
         subpath: None,
         require_verity: false,
         register_nix_db: false,
+        force: false,
         print_nix_db: false,
         nix_store_prefix: "/nix/store".into(),
     })

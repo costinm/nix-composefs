@@ -10,6 +10,7 @@ pub mod build;
 pub mod checkout;
 pub mod gc;
 mod inplace;
+pub mod inspect;
 pub mod store;
 
 pub use composefs::fsverity::{FsVerityHashValue, Sha256HashValue};

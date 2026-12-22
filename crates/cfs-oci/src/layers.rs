@@ -155,7 +155,7 @@ impl Registry {
         selector: TagSelector,
         publication: &Path,
     ) -> Result<Option<String>> {
-        if name.ends_with(".sig") || name.ends_with(".basedir") {
+        if name.ends_with(".sig") {
             return Ok(None);
         }
         {
