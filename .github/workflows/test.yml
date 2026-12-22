@@ -12,17 +12,46 @@ permissions:
 
 jobs:
   test:
-    name: Rust Tests
-    runs-on: ubuntu-latest
+    name: Static musl tests (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86_64
+            upper_arch: X86_64
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            upper_arch: AARCH64
+            target: aarch64-unknown-linux-musl
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install musl toolchain and composefs test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools linux-libc-dev erofs-utils fsverity
+          sudo mkdir -p "/usr/include/${{ matrix.arch }}-linux-musl"
+          sudo ln -sfn /usr/include/linux "/usr/include/${{ matrix.arch }}-linux-musl/linux"
+          sudo ln -sfn /usr/include/asm-generic "/usr/include/${{ matrix.arch }}-linux-musl/asm-generic"
+          sudo ln -sfn "/usr/include/${{ matrix.arch }}-linux-gnu/asm" "/usr/include/${{ matrix.arch }}-linux-musl/asm"
+
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Run workspace tests
-        run: cargo test --locked --workspace
+      - name: Run workspace tests (static musl)
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          env \
+            "CC_${{ matrix.arch }}_unknown_linux_musl=musl-gcc" \
+            "CARGO_TARGET_${{ matrix.upper_arch }}_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc" \
+            cargo test --locked --workspace --target "${{ matrix.target }}"

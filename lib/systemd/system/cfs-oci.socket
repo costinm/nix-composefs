@@ -1,0 +1,9 @@
+[Unit]
+Description=Read-only composefs OCI Distribution socket
+
+[Socket]
+ListenStream=[::]:15031
+Accept=yes
+
+[Install]
+WantedBy=sockets.target

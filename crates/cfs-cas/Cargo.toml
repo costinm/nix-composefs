@@ -2,7 +2,7 @@
 name = "cfs-cas"
 version = "0.1.0"
 edition = "2021"
-description = "OpenSSL-free CFS/EROFS CAS store, fs-verity, optional redb build index, signing, verification, and kernel mounting"
+description = "Pure-Rust CFS/EROFS CAS store, fs-verity, optional redb build index, signing, verification, and kernel mounting"
 license = "MIT"
 
 [features]

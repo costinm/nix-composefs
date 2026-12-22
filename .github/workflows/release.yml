@@ -1,0 +1,110 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build static musl tarball (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86_64
+            upper_arch: X86_64
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            upper_arch: AARCH64
+            target: aarch64-unknown-linux-musl
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools linux-libc-dev
+          sudo mkdir -p "/usr/include/${{ matrix.arch }}-linux-musl"
+          sudo ln -sfn /usr/include/linux "/usr/include/${{ matrix.arch }}-linux-musl/linux"
+          sudo ln -sfn /usr/include/asm-generic "/usr/include/${{ matrix.arch }}-linux-musl/asm-generic"
+          sudo ln -sfn "/usr/include/${{ matrix.arch }}-linux-gnu/asm" "/usr/include/${{ matrix.arch }}-linux-musl/asm"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build and package stripped static musl binaries
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          CARGO_PROFILE_RELEASE_STRIP: "symbols"
+        run: |
+          set -eu
+          env \
+            "CC_${{ matrix.arch }}_unknown_linux_musl=musl-gcc" \
+            "CARGO_TARGET_${{ matrix.upper_arch }}_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc" \
+            cargo build --locked --release --target "${{ matrix.target }}" --workspace --bins
+          STAGE="dist/stage"
+          mkdir -p "${STAGE}/bin" "${STAGE}/lib/systemd/system" "${STAGE}/etc/mesh-init"
+          for name in nix-cfs cfs-sync cfs-oci; do
+            bin="target/${{ matrix.target }}/release/${name}"
+            [ -x "$bin" ] || { echo "ERROR: missing $bin" >&2; exit 1; }
+            readelf -h "$bin" >/dev/null
+            if readelf -lW "$bin" | grep -F INTERP >/dev/null; then
+              echo "ERROR: $bin has PT_INTERP (dynamic loader)" >&2; exit 1
+            fi
+            if readelf -dW "$bin" | grep -F '(NEEDED)' >/dev/null; then
+              echo "ERROR: $bin has DT_NEEDED dependencies" >&2; exit 1
+            fi
+            if readelf -SW "$bin" | grep -E '[[:space:]]\.(symtab|debug_)' >/dev/null; then
+              echo "ERROR: $bin is not stripped" >&2; exit 1
+            fi
+            cp "$bin" "${STAGE}/bin/${name}"
+          done
+          cp lib/systemd/system/* "${STAGE}/lib/systemd/system/"
+          cp etc/mesh-init/cfs-mount.toml "${STAGE}/etc/mesh-init/cfs-mount.toml"
+          cp LICENSE README.md "${STAGE}/"
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          tar -C "${STAGE}" -czf "dist/nix-composefs-${VERSION}-${{ matrix.target }}.tar.gz" .
+
+      - name: Upload tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download tarballs
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Generate checksums and create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          cd dist
+          sha256sum nix-composefs-*.tar.gz > SHA256SUMS
+          gh release create "${GITHUB_REF_NAME}" --generate-notes nix-composefs-*.tar.gz SHA256SUMS

@@ -3,7 +3,7 @@ name = "composefs-sync"
 version = "0.1.0"
 edition = "2021"
 autobins = false
-description = "Serverless, OpenSSL-free sync service and CLI for composefs EROFS images and CAS objects"
+description = "Serverless, pure-Rust sync service and CLI for composefs EROFS images and CAS objects"
 license = "MIT"
 
 [[bin]]

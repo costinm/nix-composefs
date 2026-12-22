@@ -1,116 +1,85 @@
-# CFS Pull & Update Flow
+# Multi-Host Workflow
 
-Minimal workflow across `builders`, `signer`, `workers`, and `control`. See [container-layout.md](container-layout.md) for the default `nix-cfs build` container rootfs layout and `mesh-init` examples, [advanced.md](advanced.md) for `bwrap`, `--unsigned`, OCI remotes, serving modes, and config/env tuning, and [upgrades.md](upgrades.md) for optional automated A/B upgrades.
+Minimal workflow across `builder`, `signer`, `worker`, and `control`. See [container-layout.md](container-layout.md) to run mounted images, [upgrades.md](upgrades.md) for optional A/B slots, and [advanced.md](advanced.md) for CLI reference, OCI, `--no-copy`, `--native`, and config/env options.
 
-## Trust & Defaults
+## Defaults & Privilege Boundary
 
-- **One CAS per machine (`/nix/var/cfs`):** all projects built, imported, signed, or served on a host share `/nix/var/cfs` (override only via `--cas` / `$CFS_CAS` for isolated tests).
-- **Signed by default (recommended):** `workers` verify images against `signer`'s public key (default: InitOS UEFI `db`). Unsigned pulls remain supported (`--unsigned` — faster, no `fs-verity` needed).
-- **Split trust:** `builders` run without `root` and auto-generate builder Ed25519 keys (`keys/builder.key`); `signer` verifies builder signatures before re-signing with the prod UEFI `db` key (`cfs-sync sign`); prod `workers` trust only `signer`.
-- **Defaults:** `/nix/var/cfs/config` is auto-created on first run or `nix-cfs init`; `.cfs` suffix is omitted in CLI arguments (`app` resolves to `app.cfs`).
+- One CAS per host at `/nix/var/cfs` (override with `--cas` or `$CFS_CAS` outside `--restricted`).
+- `/nix/var/cfs/config` is auto-created by `nix-cfs init` or first run; `.cfs` suffix is optional (`app` -> `app.cfs`).
+- **No `sudo` for mounts:** root is only for one-time host provisioning (creating `/nix/var/cfs` and installing mount service units). Day-to-day builds, pulls, signing, GC, and `$HOME/opt` checkouts run unprivileged; mounts and slot switches run strictly via a locked-down service unit (`cfs-mount@.service`, `cfs-mount-all.service`, or `etc/mesh-init/cfs-mount.toml`) invoking `--restricted`.
 
-## One-time host setup
+## 1. One-time Host Setup
 
-### Build & install `nix-composefs`
+Install `nix-cfs`, `cfs-sync`, and `cfs-oci` on each host (Nix flake, release tarball, or static musl build):
 
-```sh
-nix build .#nix-composefs -o "$HOME/opt/cfs"          # use path:.#nix-composefs for uncommitted local changes
-```
+- **All hosts:** provision `/nix/var/cfs` (owned by the builder/signer/pull user; root creates it once if `/nix` is root-owned), then run `nix-cfs init`.
+- **Builders / signers:** serve read-only over SSH automatically (`cfs-sync serve --stdio`). Keep `keys/` private; make `/nix/var/cfs` (excluding `keys/`) and `/nix/store` readable by the pull user.
+- **Workers (root provisioning once):** install `lib/systemd/system/cfs-mount@.service` and optionally `cfs-mount-all.service` into `/etc/systemd/system/` (or deploy [etc/mesh-init/cfs-mount.toml](../etc/mesh-init/cfs-mount.toml) under your service manager). Delegate start/restart of those units via your service manager or polkit rather than granting `sudo cfs-sync`.
 
-Source the project `env.sh` (or add `"${DEV_ROOT:-$HOME/opt}/cfs/bin"` to `PATH` in each project's `env.sh`) so `nix-cfs`, `cfs-sync`, and `cfs-oci` are on `PATH`.
+## 2. Builder
 
-### Initialize `/nix/var/cfs` (once per machine)
-
-```sh
-sudo mkdir -p /nix/var/cfs && sudo chown "$USER" /nix/var/cfs   # only if /nix is root-owned
-nix-cfs init
-```
-
-Serving and mounting:
-
-- **Serving (`builders`, `signer`):** uses SSH like `git` (`cfs-sync pull` runs `cfs-sync serve --stdio` over SSH). `/nix/var/cfs` (except `keys/`) and `/nix/store` are world-readable; see [advanced.md](advanced.md) for OCI or socket-activated `mesh-init` units.
-- **Mounting (`workers`):** configure `mesh-init` ([cfs-mount.toml](../etc/mesh-init/cfs-mount.toml) or [cfs-mount-all.toml](../etc/mesh-init/cfs-mount-all.toml)) to verify signatures and mount `<NAME>.cfs` read-only at `/mnt/<NAME>`. See [advanced.md](advanced.md) for `systemd` (`cfs-mount@.service`).
-
-## 1. Build machines (`builders`)
-
-No `sudo` and no kernel `fs-verity` needed (digests are computed in userspace; works in CI / GitHub Actions). Can copy/`FICLONE` into `/nix/var/cfs`, or pass `--no-copy` to index `/nix/store` directly:
+Unprivileged, no kernel `fs-verity` needed (userspace hashing; pass `--no-copy` to index `/nix/store` directly without copying objects):
 
 ```sh
-nix build .#app -o target/app     # use path:.#app for uncommitted local changes
-nix-cfs build target/app          # packs closure -> /nix/var/cfs/images/refs/app.cfs + builder .sig
-```
+nix build .#app -o target/app
+nix-cfs build target/app          # -> /nix/var/cfs/images/refs/app.cfs + builder .sig
 
-Periodic cleanup (no `sudo`):
+# Or flat non-Nix static bundle:
+nix-cfs pack myapp --bin target/x86_64-unknown-linux-musl/release/myapp
 
-```sh
+# Periodic cleanup:
 nix store gc && nix-cfs gc
 ```
 
-## 2. Sign machine (`signer`)
+## 3. Signer
 
-Holds prod signing keys (default: `$XDG_CONFIG_HOME/initos/signing`, `$HOME/.config/initos/signing`, then `/var/run/secrets/uefi-keys`). Replaces builder `.sig` files automatically:
-
-```sh
-cfs-sync pull builder/app         # omit if signing on the build host
-cfs-sync sign app                 # signs app.cfs in /nix/var/cfs with prod keys
-```
-
-## 3. Worker machines (`workers`)
-
-Pull from `signer` (or OCI remote configured in `/nix/var/cfs/config`), verifying signatures and sealing objects with kernel `fs-verity` (`0444`), then mount at `/mnt/<NAME>` and run inside the verified rootfs (`RootDirectory = "/mnt/<NAME>"`; see [container-layout.md](container-layout.md)):
+Generate an Ed25519 keypair once (stored in `~/.config/cfs/keys`, or override with `--keys` / `$CFS_SIGN_KEYS` / `config.sign_keys`):
 
 ```sh
-cfs-sync pull app                  # uses default remote in /nix/var/cfs/config (or signer/app)
-mesh local mesh-init start cfs-mount app  # or auto-mounted at startup / pull -> /mnt/app
+cfs-sync keygen                   # prints `pub_key = <BASE64>` for workers
+cfs-sync pull --pub-key /path/to/builder.pub builder/app
+cfs-sync sign app                 # replaces builder .sig with signer signature
 ```
 
-> For optional automated A/B upgrades (`pull --next`, `slot switch/rollback/promote`), see [upgrades.md](upgrades.md). For host hardlink/export commands (`checkout`/`export`), see [advanced.md](advanced.md).
+Optional UEFI Secure Boot `db` RSA signing is supported when `db.key` + `db.crt` live in the signing directory.
 
-## 4. Control machine (`control`)
+## 4. Worker
 
-Orchestrates builds, signing, and fan-out pulls over `ssh` or `mesh` without `sudo` on `builders` or sharing signing keys:
+Add signer trust and default remote to `/nix/var/cfs/config`:
+
+```ini
+remote = signer
+pub_key = <BASE64>
+```
+
+Pull, verify, and seal `fs-verity` unprivileged, then trigger the restricted mount unit:
+
+```sh
+cfs-sync pull app
+# Activate via service manager (systemd/polkit or mesh-init cfs-mount unit):
+systemctl start cfs-mount@app     # mounts read-only at /mnt/app with --restricted
+```
+
+For unprivileged installs without mounting, skip the mount unit and run:
+
+```sh
+nix-cfs checkout --opt app        # -> $HOME/opt/app (+ $HOME/opt/app-stable)
+```
+
+For `cfs-sync pull --next` and atomic A/B slot switching, see [upgrades.md](upgrades.md).
+
+## 5. Control Host
 
 ```sh
 ssh builder "cd /ws/app && nix build .#app -o target/app && nix-cfs build target/app"
 ssh signer  "cfs-sync pull builder/app && cfs-sync sign app"
 for host in node1 node2 node3; do
-  mesh "$host" mesh-init start cfs-mount app
+  ssh "$host" "cfs-sync pull app && systemctl start cfs-mount@app"
 done
-
-# Equivalent with mesh (mesh DEST COMPONENT METHOD ARGS):
-# mesh builder cfs build /ws/app target/app
-# mesh signer  cfs pull builder/app
-# mesh signer  cfs sign app
-# for host in node1 node2 node3; do
-#   mesh "$host" cfs pull app
-#   mesh "$host" mesh-init start cfs-mount app
-# done
 ```
 
-## Non-Nix Static Apps & Layout (`/mnt`, `/opt`, `$HOME/opt`)
+## Layout (`/mnt`, `/opt`, `$HOME/opt`)
 
-- **`/mnt/<NAME>`:** verified read-only composefs mounts (OS/container `RootDirectory` images from `nix-cfs build`, and backing mounts for root-managed apps).
-- **`/opt/<NAME>` (Option B):** `cfs-sync ctl` / `slot {switch,rollback,promote,mount-all} --link-opt` inspects non-rootfs images for a top-level `opt/` entry (`opt/<NAME> -> ..` -> `/mnt/<app>`, or `opt/<NAME>/` -> `/mnt/<app>/opt/<NAME>`) and updates `/opt/<NAME>` atomically without nested mounts. Non-symlink directories under `/opt` are left untouched.
-- **`$HOME/opt/<NAME>`:** unprivileged user checkouts (`nix-cfs checkout --opt`) hardlink CAS files read-only into `$HOME/opt/.cfs/` and maintain `<name>` + `<name>-stable` symlinks.
-
-```sh
-# Static Rust (musl) / Go / Zig app bundle -> /opt/myapp (or $HOME/opt/myapp):
-nix-cfs pack myapp --bin target/x86_64-unknown-linux-musl/release/myapp
-cfs-sync sign myapp
-
-# Worker (sudo-free via mesh-init -> /mnt/myapp + /opt/myapp):
-mesh local mesh-init start cfs-mount switch myapp
-
-# Unprivileged user (-> $HOME/opt/myapp + $HOME/opt/myapp-stable):
-nix-cfs checkout --opt --prune myapp
-```
-
-## Optional Native Mode (`--native`, non-Nix backups)
-
-For static packages without `/nix/store`, `--native` keeps `objects/xx/` virtual on disk using canonical tree redirects (`/bin/app`), while still enforcing EROFS signatures and kernel `fs-verity`:
-
-```sh
-nix-cfs pack myapp --native --bin ./myapp
-cfs-sync pull --native /nix/var/cfs/native/myapp myapp
-mesh local mesh-init start cfs-mount switch myapp
-```
+- **`/mnt/<NAME>`:** verified read-only composefs mounts owned by the restricted mount unit.
+- **`/opt/<NAME>`:** `cfs-sync slot ... --link-opt` links non-rootfs images containing top-level `opt/` (`opt/<NAME> -> ..` -> `/mnt/<app>`, or `opt/<NAME>/` -> `/mnt/<app>/opt/<NAME>`); real directories under `/opt` are never overwritten.
+- **`$HOME/opt/<NAME>`:** unprivileged `nix-cfs checkout --opt [--prune] <app>` hardlinks CAS files into `$HOME/opt/.cfs/` and manages `<app>` + `<app>-stable` symlinks.

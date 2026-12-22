@@ -1749,3 +1749,129 @@ fn sign_versioned_and_pull_next_unversioned_automate_numbering() {
         Path::new("app-2.cfs")
     );
 }
+
+#[test]
+fn keygen_generates_keypair_signs_and_verifies() {
+    let td = tempfile::tempdir().unwrap();
+    let cas = td.path().join("cas");
+    let keys_dir = td.path().join("keys");
+    let home_dir = td.path().join("home");
+    fs::create_dir_all(&home_dir).unwrap();
+    populate_cas(&cas, "demo.cfs", &[("bin", &vec![0x42u8; 4096])], &[]);
+
+    // Explicit directory keygen creates 0600 private + 0644 public key and prints pub_key.
+    let gen1 = Command::new(BIN)
+        .args(["keygen", keys_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(gen1.status.success(), "{}", String::from_utf8_lossy(&gen1.stderr));
+    let out1 = String::from_utf8_lossy(&gen1.stdout);
+    assert!(out1.contains("pub_key = "), "missing pub_key line: {out1}");
+    let priv_path = keys_dir.join("image_key.raw");
+    let pub_path = keys_dir.join("image_key.pub");
+    assert_eq!(fs::metadata(&priv_path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::metadata(&pub_path).unwrap().permissions().mode() & 0o777, 0o644);
+    let pub1 = fs::read_to_string(&pub_path).unwrap();
+
+    // Re-running without --force fails; --force rotates the key.
+    let gen_dup = Command::new(BIN)
+        .args(["keygen", keys_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!gen_dup.status.success());
+    let gen_force = Command::new(BIN)
+        .args(["keygen", "--force", keys_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        gen_force.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gen_force.stderr)
+    );
+    let pub2 = fs::read_to_string(&pub_path).unwrap();
+    assert_ne!(pub1, pub2);
+
+    // Sign with --keys and verify with --pub-key.
+    let sign = Command::new(BIN)
+        .args([
+            "--cas",
+            cas.to_str().unwrap(),
+            "sign",
+            "--keys",
+            keys_dir.to_str().unwrap(),
+            "demo",
+        ])
+        .output()
+        .unwrap();
+    assert!(sign.status.success(), "{}", String::from_utf8_lossy(&sign.stderr));
+    let verify = Command::new(BIN)
+        .args([
+            "--cas",
+            cas.to_str().unwrap(),
+            "verify",
+            "--pub-key",
+            pub_path.to_str().unwrap(),
+            "demo",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verify.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+
+    // Default keygen directory ($HOME/.config/cfs/keys) is auto-discovered by `sign`.
+    let default_gen = Command::new(BIN)
+        .env("HOME", &home_dir)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["keygen"])
+        .output()
+        .unwrap();
+    assert!(
+        default_gen.status.success(),
+        "{}",
+        String::from_utf8_lossy(&default_gen.stderr)
+    );
+    assert!(home_dir.join(".config/cfs/keys/image_key.raw").is_file());
+    let default_pub = home_dir.join(".config/cfs/keys/image_key.pub");
+    let default_sign = Command::new(BIN)
+        .env("HOME", &home_dir)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("CFS_SIGN_KEYS")
+        .args(["--cas", cas.to_str().unwrap(), "sign", "demo"])
+        .output()
+        .unwrap();
+    assert!(
+        default_sign.status.success(),
+        "{}",
+        String::from_utf8_lossy(&default_sign.stderr)
+    );
+    let default_verify = Command::new(BIN)
+        .args([
+            "--cas",
+            cas.to_str().unwrap(),
+            "verify",
+            "--pub-key",
+            default_pub.to_str().unwrap(),
+            "demo",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        default_verify.status.success(),
+        "{}",
+        String::from_utf8_lossy(&default_verify.stderr)
+    );
+
+    // `ctl` is hidden from top-level --help, while `cfs-sync ctl --help` still works.
+    let help = Command::new(BIN).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    let help_out = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        !help_out.lines().any(|l| l.trim_start().starts_with("ctl ")),
+        "ctl should be hidden from top-level --help: {help_out}"
+    );
+    let ctl_help = Command::new(BIN).args(["ctl", "--help"]).output().unwrap();
+    assert!(ctl_help.status.success());
+}

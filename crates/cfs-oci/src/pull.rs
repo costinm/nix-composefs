@@ -1,5 +1,5 @@
 //! Pull composefs images and backing objects from OCI Distribution endpoints
-//! (`http://`, `https://`, `oci://`, `ocidir:///`) without OpenSSL.
+//! (`http://`, `https://`, `oci://`, `ocidir:///`).
 
 #![forbid(unsafe_code)]
 

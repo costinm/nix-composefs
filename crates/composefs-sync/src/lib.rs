@@ -1,8 +1,8 @@
-//! Serverless, OpenSSL-free composefs image and CAS object synchronization.
+//! Serverless, pure-Rust composefs image and CAS object synchronization.
 //!
 //! Designed to run over SSH stdio or xinetd/`mesh-init` `Accept = true`
 //! stdin/stdout streams (or direct `unix://` / `tcp://` client connects) without
-//! retaining long-lived daemons or OpenSSL dependencies.
+//! retaining long-lived daemons.
 
 #![forbid(unsafe_code)]
 

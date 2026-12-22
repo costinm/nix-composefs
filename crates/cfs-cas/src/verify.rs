@@ -1,5 +1,5 @@
 //! EROFS signature verification policy (`ed25519`, `rsa`, `x509-cert`, UEFI `db`)
-//! with zero OpenSSL.
+//! in pure Rust.
 
 use std::fs;
 use std::path::{Path, PathBuf};

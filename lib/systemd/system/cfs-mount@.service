@@ -7,6 +7,9 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/bin/cfs-sync mount --restricted -- %i
 ExecStop=/usr/bin/cfs-sync umount --restricted -- %i
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_FOWNER
+ProtectHome=yes
 
 [Install]
 WantedBy=multi-user.target

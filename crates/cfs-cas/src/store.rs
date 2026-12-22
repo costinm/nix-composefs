@@ -1,4 +1,4 @@
-//! Safe CAS repository operations for `composefs-sync` (zero OpenSSL).
+//! Safe CAS repository operations for `composefs-sync`.
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File};

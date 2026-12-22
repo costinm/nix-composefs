@@ -23,7 +23,7 @@ name = "nix-cfs"
 path = "src/main.rs"
 
 [dependencies]
-# Local OpenSSL-free fork of composefs-rs (pure-Rust sha2 digest backend).
+# Local pure-Rust fork of composefs-rs (sha2 digest backend).
 composefs = { path = "crates/composefs" }
 cfs-cas = { path = "crates/cfs-cas", features = ["index"] }
 fs-verity = { path = "crates/fs-verity", features = ["merkle", "ioctl"] }

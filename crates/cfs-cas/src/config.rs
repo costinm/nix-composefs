@@ -35,13 +35,21 @@ fn dir_has_signing_key(dir: &Path) -> bool {
 /// Resolve the default signing keys directory when no CLI/env/config override is set.
 ///
 /// Checks in order:
-/// 1. `$XDG_CONFIG_HOME/initos/signing`
-/// 2. `$HOME/.config/initos/signing`
-/// 3. `/var/run/secrets/uefi-keys`
+/// 1. `$XDG_CONFIG_HOME/cfs/keys`
+/// 2. `$HOME/.config/cfs/keys`
+/// 3. `$XDG_CONFIG_HOME/initos/signing`
+/// 4. `$HOME/.config/initos/signing`
+/// 5. `/var/run/secrets/uefi-keys`
 ///
 /// Returns the first directory that contains recognizable signing keys.
 pub fn default_sign_keys_dir() -> Option<PathBuf> {
     let mut candidates = Vec::new();
+    if let Some(xdg) = env_path(&["XDG_CONFIG_HOME"]) {
+        candidates.push(xdg.join("cfs/keys"));
+    }
+    if let Some(home) = env_path(&["HOME"]) {
+        candidates.push(home.join(".config/cfs/keys"));
+    }
     if let Some(xdg) = env_path(&["XDG_CONFIG_HOME"]) {
         candidates.push(xdg.join("initos/signing"));
     }
@@ -51,6 +59,18 @@ pub fn default_sign_keys_dir() -> Option<PathBuf> {
     candidates.push(PathBuf::from("/var/run/secrets/uefi-keys"));
 
     candidates.into_iter().find(|dir| dir_has_signing_key(dir))
+}
+
+/// Resolve the default output directory for `cfs-sync keygen`
+/// (`$XDG_CONFIG_HOME/cfs/keys` or `$HOME/.config/cfs/keys`).
+pub fn default_keygen_dir() -> Result<PathBuf> {
+    if let Some(xdg) = env_path(&["XDG_CONFIG_HOME"]) {
+        return Ok(xdg.join("cfs/keys"));
+    }
+    if let Some(home) = env_path(&["HOME"]) {
+        return Ok(home.join(".config/cfs/keys"));
+    }
+    bail!("cannot determine default key directory: neither XDG_CONFIG_HOME nor HOME is set (pass DIR explicitly)");
 }
 
 /// Parsed settings from `<cas>/config` (or `$CFS_CONFIG`).
@@ -315,7 +335,7 @@ pub fn ensure_default_config(
     match &overrides.sign_keys {
         Some(d) => content.push_str(&format!("sign_keys = {}\n", d.display())),
         None => content.push_str(
-            "# sign_keys = /path/to/keys  # default: ~/.config/initos/signing, then /var/run/secrets/uefi-keys\n",
+            "# sign_keys = /path/to/keys  # default: ~/.config/cfs/keys, ~/.config/initos/signing, /var/run/secrets/uefi-keys\n",
         ),
     }
     match &overrides.builder_key {

@@ -4,7 +4,7 @@ version = "0.9.2"
 edition = "2024"
 rust-version = "1.88.0"
 publish = false
-description = "Pure-Rust, OpenSSL-free fork of composefs-rs for EROFS metadata trees and fs-verity stores"
+description = "Pure-Rust fork of composefs-rs for EROFS metadata trees and fs-verity stores"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 

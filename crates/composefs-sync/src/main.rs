@@ -1,5 +1,5 @@
 //! Standalone serverless CLI for sync, signing, and verification of composefs
-//! EROFS images and CAS objects (zero OpenSSL).
+//! EROFS images and CAS objects.
 
 #![forbid(unsafe_code)]
 
@@ -11,11 +11,12 @@ use anyhow::{bail, ensure, Context, Result};
 use clap::{ArgAction, Args, Parser, Subcommand};
 
 use cfs_cas::config::{
-    default_sign_keys_dir, ensure_default_config, env_bool, env_path, env_string,
-    normalize_ref_name, resolve_cas_dir, CfsConfig, InitConfigOverrides, DEFAULT_CAS_DIR,
+    default_keygen_dir, default_sign_keys_dir, ensure_default_config, env_bool, env_path,
+    env_string, normalize_ref_name, resolve_cas_dir, CfsConfig, InitConfigOverrides,
+    DEFAULT_CAS_DIR,
 };
 use cfs_cas::mount::{mount_image, mount_image_with_opt, umount_image, validate_mount_name, MountOptions};
-use cfs_cas::sign::{sign_ref_in_cas, SignOptions};
+use cfs_cas::sign::{generate_ed25519_keypair, sign_ref_in_cas, SignOptions};
 use cfs_cas::slots::{
     format_slot_status_json, list_slot_apps, mount_all_slots, parse_app_ref, promote_active,
     publish_versioned_signed_ref, resolve_next_pull_dest, rollback_to_stable, slot_status,
@@ -37,7 +38,7 @@ use fs_verity::compute_verity_sha256 as compute_verity;
 #[command(
     name = "cfs-sync",
     version,
-    about = "Serverless, OpenSSL-free sync, signing, and verification for composefs CAS"
+    about = "Serverless, pure-Rust sync, signing, and verification for composefs CAS"
 )]
 struct Cli {
     /// Composefs repository root (default: $CFS_CAS or /nix/var/cfs).
@@ -58,6 +59,8 @@ enum Commands {
     Pull(PullArgs),
     /// Push a composefs image ref, sidecars, and missing CAS objects to a remote peer.
     Push(PushArgs),
+    /// Generate an Ed25519 signing keypair (`image_key.raw` + `image_key.pub`) for `cfs-sync sign`.
+    Keygen(KeygenArgs),
     /// Sign a composefs EROFS image in CAS (or by file path) using UEFI db RSA and/or Ed25519 keys.
     Sign(SignArgs),
     /// Verify a composefs EROFS image in CAS (or by file path) against trusted keys / UEFI db.
@@ -70,6 +73,7 @@ enum Commands {
     /// Manage A/B (`stable`/`next`) versioned image slots.
     Slot(SlotArgs),
     /// Restricted service entrypoint for `mesh-init` (`cfs-mount`): mount, umount, switch, rollback, promote, mount-all.
+    #[command(hide = true)]
     Ctl(CtlArgs),
 }
 
@@ -248,6 +252,18 @@ struct PushArgs {
     /// Pass `--unsigned` to remote `cfs-sync serve` over SSH (skip kernel fs-verity and per-object fsync).
     #[arg(long, conflicts_with = "remote_cmd")]
     unsigned: bool,
+}
+
+#[derive(Args)]
+struct KeygenArgs {
+    /// Output directory for `image_key.raw` (0600) and `image_key.pub` (0644)
+    /// (default: $XDG_CONFIG_HOME/cfs/keys or $HOME/.config/cfs/keys).
+    #[arg(value_name = "DIR")]
+    dir: Option<PathBuf>,
+
+    /// Overwrite existing `image_key.raw` / `image_key.pub` if present.
+    #[arg(long)]
+    force: bool,
 }
 
 #[derive(Args)]
@@ -470,6 +486,7 @@ fn main() -> ExitCode {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Commands::Keygen(args) => run_keygen(args),
         Commands::Mount(args) => run_mount(cli.cas, args),
         Commands::Umount(args) => run_umount(cli.cas, args),
         Commands::Slot(args) => run_slot(cli.cas, args),
@@ -483,12 +500,37 @@ fn run() -> Result<()> {
                 Commands::Push(args) => run_push(cas, args),
                 Commands::Sign(args) => run_sign(cas, args),
                 Commands::Verify(args) => run_verify(cas, args),
-                Commands::Mount(_) | Commands::Umount(_) | Commands::Slot(_) | Commands::Ctl(_) => {
+                Commands::Keygen(_)
+                | Commands::Mount(_)
+                | Commands::Umount(_)
+                | Commands::Slot(_)
+                | Commands::Ctl(_) => {
                     unreachable!()
                 }
             }
         }
     }
+}
+
+fn run_keygen(args: KeygenArgs) -> Result<()> {
+    let dir = match args.dir {
+        Some(d) => d,
+        None => default_keygen_dir()?,
+    };
+    let priv_path = dir.join("image_key.raw");
+    let pub_path = dir.join("image_key.pub");
+    if !args.force && (priv_path.exists() || pub_path.exists()) {
+        bail!(
+            "signing key already exists in {:?} (pass --force to overwrite)",
+            dir
+        );
+    }
+    let pub_b64 = generate_ed25519_keypair(&priv_path, &pub_path)?;
+    println!("private: {}", priv_path.display());
+    println!("public:  {}", pub_path.display());
+    println!("sign_keys = {}", dir.display());
+    println!("pub_key = {pub_b64}");
+    Ok(())
 }
 
 fn json_escape(s: &str) -> String {

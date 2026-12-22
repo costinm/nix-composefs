@@ -1,4 +1,4 @@
-# composefs (Pure-Rust, OpenSSL-free Fork)
+# composefs (Pure-Rust Fork)
 
 This crate is a pure-Rust fork of the `composefs` crate from
 [`containers/composefs-rs`](https://github.com/containers/composefs-rs)

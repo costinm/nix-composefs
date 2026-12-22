@@ -1,4 +1,4 @@
-//! OpenSSL-free composefs CAS repository, fs-verity, optional `redb` object indexing,
+//! Pure-Rust composefs CAS repository, fs-verity, optional `redb` object indexing,
 //! EROFS inspection, native-redirect materialization, signing, verification,
 //! and optional kernel mounting.
 

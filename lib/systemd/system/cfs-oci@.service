@@ -1,0 +1,18 @@
+[Unit]
+Description=Read-only composefs OCI Distribution server
+
+[Service]
+User=cfs
+Group=cfs
+WorkingDirectory=/nix/var/cfs
+ExecStart=/usr/bin/cfs-oci serve
+StandardInput=socket
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ReadWritePaths=/nix/var/cfs/cache/oci
+MemoryMax=256M
