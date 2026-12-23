@@ -674,7 +674,7 @@ fn cleanup_dir_links(
                         }
                     }
                 }
-                // Leave regular signature sidecars (e.g. .sig, .db.sig) intact.
+                // Leave regular detached signature files (e.g. .<key-id>.sig) intact.
             }
             _ => {}
         }

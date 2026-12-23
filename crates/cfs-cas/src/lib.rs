@@ -28,8 +28,26 @@ pub struct PullOptions {
     pub native_dir: Option<PathBuf>,
     pub require_verity: bool,
     pub verify_existing: bool,
-    pub unsigned: bool,
+    pub unverified: bool,
+    /// Skip userspace `fsverity-sha256-12` hashing on incoming objects and EROFS images
+    /// (authenticated regular-user transport mode without `--verify`).
+    pub skip_hash: bool,
     pub verify: VerifyConfig,
+}
+
+impl PullOptions {
+    /// Resolve the object write/verification mode for this pull.
+    pub fn write_mode(&self) -> store::ObjectWriteMode {
+        if self.skip_hash {
+            store::ObjectWriteMode::Unchecked
+        } else if self.unverified {
+            store::ObjectWriteMode::VerifyDigestOnly
+        } else {
+            store::ObjectWriteMode::SealVerity {
+                require_verity: self.require_verity,
+            }
+        }
+    }
 }
 
 /// Transfer summary returned by `pull` and `push`.

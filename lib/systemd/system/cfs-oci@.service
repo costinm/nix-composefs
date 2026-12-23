@@ -5,6 +5,7 @@ Description=Read-only composefs OCI Distribution server
 User=cfs
 Group=cfs
 WorkingDirectory=/nix/var/cfs
+Environment=CFS_CAS=/nix/var/cfs
 ExecStart=/usr/bin/cfs-oci serve
 StandardInput=socket
 NoNewPrivileges=yes

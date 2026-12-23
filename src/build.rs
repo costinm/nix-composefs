@@ -88,6 +88,9 @@ pub struct BuildOptions {
     pub native_redirects: bool,
     /// Re-hash existing CAS objects in userspace when kernel fs-verity is not enabled.
     pub verify_existing: bool,
+    /// Skip kernel `FS_IOC_ENABLE_VERITY` ioctls and per-object `sync_all()` while
+    /// keeping userspace `fsverity-sha256-12` hashing (regular-user mode).
+    pub skip_verity: bool,
     /// Normalize POSIX metadata (`uid=0`, `gid=0`, normalized modes, uniform mtime, stripped xattrs).
     pub normalize: bool,
     /// Optional timestamp used when `normalize` is enabled (defaults to `$SOURCE_DATE_EPOCH` or `0`).
@@ -113,6 +116,7 @@ pub struct PackOptions {
     pub mode: BuildMode,
     pub native_redirects: bool,
     pub verify_existing: bool,
+    pub skip_verity: bool,
     pub normalize: bool,
     pub mtime: Option<i64>,
 }
@@ -273,6 +277,7 @@ struct ReflinkObjectStore {
     concurrency: usize,
     verify_existing: bool,
     try_reflink: bool,
+    skip_verity: bool,
     verity_unsupported: AtomicBool,
     objects_added: AtomicUsize,
     objects_reused: AtomicUsize,
@@ -287,13 +292,15 @@ impl ReflinkObjectStore {
         concurrency: usize,
         verify_existing: bool,
         try_reflink: bool,
+        skip_verity: bool,
     ) -> Self {
         Self {
             root: Arc::new(objects_fd),
             concurrency: concurrency.max(1),
             verify_existing,
             try_reflink,
-            verity_unsupported: AtomicBool::new(false),
+            skip_verity,
+            verity_unsupported: AtomicBool::new(skip_verity),
             objects_added: AtomicUsize::new(0),
             objects_reused: AtomicUsize::new(0),
             reflinked: AtomicUsize::new(0),
@@ -434,27 +441,29 @@ impl ReflinkObjectStore {
             "existing CAS object {obj_path:?} size mismatch: expected {size}, got {actual_size}"
         );
         let mut verity_missing = false;
-        match measure_verity::<Sha256HashValue>(&fd) {
-            Ok(actual_id) => {
-                ensure!(
-                    &actual_id == expected,
-                    "existing CAS object {obj_path:?} digest mismatch: expected {}, got {}",
-                    expected.to_hex(),
-                    actual_id.to_hex()
-                );
-                self.verity_already_enabled.fetch_add(1, Ordering::Relaxed);
-                return Ok(true);
-            }
-            Err(MeasureVerityError::VerityMissing) => {
-                verity_missing = true;
-            }
-            Err(ref e) if is_verity_unsupported_measure(e) => {
-                self.verity_unsupported.store(true, Ordering::Relaxed);
-            }
-            Err(e) => {
-                return Err(anyhow::Error::new(e)).with_context(|| {
-                    format!("measuring fs-verity on existing CAS object {obj_path:?}")
-                });
+        if !self.verity_unsupported.load(Ordering::Relaxed) {
+            match measure_verity::<Sha256HashValue>(&fd) {
+                Ok(actual_id) => {
+                    ensure!(
+                        &actual_id == expected,
+                        "existing CAS object {obj_path:?} digest mismatch: expected {}, got {}",
+                        expected.to_hex(),
+                        actual_id.to_hex()
+                    );
+                    self.verity_already_enabled.fetch_add(1, Ordering::Relaxed);
+                    return Ok(true);
+                }
+                Err(MeasureVerityError::VerityMissing) => {
+                    verity_missing = true;
+                }
+                Err(ref e) if is_verity_unsupported_measure(e) => {
+                    self.verity_unsupported.store(true, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    return Err(anyhow::Error::new(e)).with_context(|| {
+                        format!("measuring fs-verity on existing CAS object {obj_path:?}")
+                    });
+                }
             }
         }
         if verity_missing && !self.verity_unsupported.load(Ordering::Relaxed) {
@@ -526,10 +535,15 @@ impl ReflinkObjectStore {
 
 impl ObjectStore<Sha256HashValue> for ReflinkObjectStore {
     fn ensure_object_from_fd(&self, fd: OwnedFd, size: u64) -> Result<Sha256HashValue> {
-        let id = match measure_verity_opt::<Sha256HashValue>(&fd)? {
-            Some(id) => id,
-            None => compute_verity_from_fd::<Sha256HashValue>(&fd, Some(size))
-                .context("computing fs-verity digest")?,
+        let id = if self.skip_verity {
+            compute_verity_from_fd::<Sha256HashValue>(&fd, Some(size))
+                .context("computing fs-verity digest")?
+        } else {
+            match measure_verity_opt::<Sha256HashValue>(&fd)? {
+                Some(id) => id,
+                None => compute_verity_from_fd::<Sha256HashValue>(&fd, Some(size))
+                    .context("computing fs-verity digest")?,
+            }
         };
 
         let obj_path = id.to_object_pathname();
@@ -546,13 +560,15 @@ impl ObjectStore<Sha256HashValue> for ReflinkObjectStore {
         ) {
             Ok(tmpfile_fd) => {
                 self.clone_or_copy_into(&tmpfile_fd, fd, size)?;
-                File::from(
-                    tmpfile_fd
-                        .try_clone()
-                        .context("cloning tmpfile fd for sync")?,
-                )
-                .sync_all()
-                .context("syncing object tmpfile before link")?;
+                if !self.skip_verity {
+                    File::from(
+                        tmpfile_fd
+                            .try_clone()
+                            .context("cloning tmpfile fd for sync")?,
+                    )
+                    .sync_all()
+                    .context("syncing object tmpfile before link")?;
+                }
                 let proc_path = format!("/proc/self/fd/{}", tmpfile_fd.as_raw_fd());
                 let ro = open(&proc_path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
                     .context("reopening reflink tmpfile read-only")?;
@@ -575,13 +591,15 @@ impl ObjectStore<Sha256HashValue> for ReflinkObjectStore {
                 .with_context(|| format!("creating temporary object file {}", tmp_name))?;
 
                 let prep = self.clone_or_copy_into(&tmpfile_fd, fd, size).and_then(|()| {
-                    File::from(
-                        tmpfile_fd
-                            .try_clone()
-                            .context("cloning tmpfile fd for sync")?,
-                    )
-                    .sync_all()
-                    .context("syncing object tmpfile before link")?;
+                    if !self.skip_verity {
+                        File::from(
+                            tmpfile_fd
+                                .try_clone()
+                                .context("cloning tmpfile fd for sync")?,
+                        )
+                        .sync_all()
+                        .context("syncing object tmpfile before link")?;
+                    }
                     Ok(())
                 });
                 let ro = openat(
@@ -693,6 +711,7 @@ fn select_copy_object_store(
     _flat_store: &Arc<FlatDigestStore>,
     threads: usize,
     verify_existing: bool,
+    skip_verity: bool,
 ) -> Result<(Arc<dyn ObjectStore<Sha256HashValue>>, Option<Arc<ReflinkObjectStore>>)> {
     // Use `ReflinkObjectStore` for both same-FS reflinks and cross-FS copies so
     // `nix-cfs build` / `import` seals CAS objects with kernel `fs-verity`
@@ -703,6 +722,7 @@ fn select_copy_object_store(
         threads,
         verify_existing,
         same_fs,
+        skip_verity,
     ));
     Ok((
         Arc::clone(&reflink_store) as Arc<dyn ObjectStore<Sha256HashValue>>,
@@ -764,6 +784,7 @@ pub fn build_closure(
             &cas,
             opts.threads,
             opts.verify_existing,
+            opts.skip_verity,
         )?;
         let (tree, symlinks) = scan_completion(completion, &opts.store, &store_fd, &obj_store)?;
         (tree, symlinks, InPlaceStats::default(), reflink_store, None)
@@ -795,6 +816,7 @@ pub fn build_closure(
         direct_indexed,
         direct_cache_hits,
         opts.native_redirects,
+        opts.skip_verity,
         &opts.cas,
         &cas_fd,
         &cas,
@@ -859,6 +881,7 @@ pub fn build_source_dir(source: &Path, opts: &BuildOptions) -> Result<BuildRepor
             &cas,
             opts.threads,
             opts.verify_existing,
+            opts.skip_verity,
         )?;
         let tree = read_filesystem_with_opts(
             source_fd,
@@ -904,6 +927,7 @@ pub fn build_source_dir(source: &Path, opts: &BuildOptions) -> Result<BuildRepor
         direct_indexed,
         direct_cache_hits,
         opts.native_redirects,
+        opts.skip_verity,
         &opts.cas,
         &cas_fd,
         &cas,
@@ -1172,6 +1196,7 @@ pub fn build_pack(opts: &PackOptions) -> Result<BuildReport> {
             opts.threads,
             opts.verify_existing,
             true,
+            opts.skip_verity,
         ));
         (
             Arc::clone(&rs) as Arc<dyn ObjectStore<Sha256HashValue>>,
@@ -1303,6 +1328,7 @@ pub fn build_pack(opts: &PackOptions) -> Result<BuildReport> {
         direct_indexed,
         direct_cache_hits,
         opts.native_redirects,
+        opts.skip_verity,
         &opts.cas,
         &cas_fd,
         &cas,
@@ -1361,6 +1387,7 @@ fn publish_tree(
     direct_indexed: usize,
     direct_cache_hits: usize,
     native_redirects: bool,
+    skip_verity: bool,
     cas_path: &Path,
     cas_fd: &OwnedFd,
     cas: &FlatDigestStore,
@@ -1374,10 +1401,10 @@ fn publish_tree(
     };
     let image = mkfs_erofs_with_redirect(&validated, redirect);
     if native_redirects {
-        write_image_direct(cas_path, cas_fd, image_name, &image)
+        write_image_direct(cas_path, cas_fd, image_name, &image, skip_verity)
             .context("recording native image in composefs repository")?;
     } else {
-        write_image_to_cas(cas_path, cas_fd, cas, image_name, &image)
+        write_image_to_cas(cas_path, cas_fd, cas, image_name, &image, skip_verity)
             .context("recording image in composefs repository")?;
     }
 
@@ -1480,6 +1507,7 @@ fn write_image_direct(
     cas_fd: &OwnedFd,
     ref_name: &str,
     image: &[u8],
+    skip_verity: bool,
 ) -> Result<Sha256HashValue> {
     let image_id: Sha256HashValue = compute_verity(image);
     let hex = image_id.to_hex();
@@ -1519,8 +1547,10 @@ fn write_image_direct(
     let mut file = std::fs::File::from(tmp_fd);
     file.write_all(image)
         .context("writing native EROFS image to tempfile")?;
-    file.sync_all()
-        .context("syncing native EROFS image tempfile")?;
+    if !skip_verity {
+        file.sync_all()
+            .context("syncing native EROFS image tempfile")?;
+    }
     let ro_fd = openat(
         &images_fd,
         &tmp_name,
@@ -1529,7 +1559,9 @@ fn write_image_direct(
     )
     .context("re-opening native EROFS image tempfile read-only")?;
     drop(file);
-    enable_erofs_verity_best_effort(&ro_fd, &image_id)?;
+    if !skip_verity {
+        enable_erofs_verity_best_effort(&ro_fd, &image_id)?;
+    }
     fchmod(&ro_fd, Mode::from_raw_mode(0o444))
         .context("chmod 0444 on native EROFS image tempfile")?;
     drop(ro_fd);
@@ -1549,6 +1581,7 @@ fn write_image_to_cas(
     store: &FlatDigestStore,
     ref_name: &str,
     image: &[u8],
+    skip_verity: bool,
 ) -> Result<Sha256HashValue> {
     let objects_dir = cas_path.join("objects");
     let objects_fd = openat(
@@ -1608,14 +1641,16 @@ fn write_image_to_cas(
     let image_id: Sha256HashValue =
         ObjectStore::<Sha256HashValue>::ensure_object_from_fd(store, ro_fd, image.len() as u64)?;
     let hex = image_id.to_hex();
-    let obj_rel = image_id.to_object_pathname();
-    if let Ok(img_ro_fd) = openat(
-        &objects_fd,
-        &obj_rel,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        enable_erofs_verity_best_effort(&img_ro_fd, &image_id)?;
+    if !skip_verity {
+        let obj_rel = image_id.to_object_pathname();
+        if let Ok(img_ro_fd) = openat(
+            &objects_fd,
+            &obj_rel,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            enable_erofs_verity_best_effort(&img_ro_fd, &image_id)?;
+        }
     }
 
     let images_fd = openat(

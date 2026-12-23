@@ -402,12 +402,8 @@ fn commit_cli_in_place_preexisting_hardlinks_and_cross_fs_rejection() {
     write_file_mode(&src.join("b/inline.txt"), b"hi\n", 0o644);
 
     let out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
-        .args([
-            "commit",
-            "--cas",
-            cas.to_str().unwrap(),
-            src.to_str().unwrap(),
-        ])
+        .env("CFS_CAS", &cas)
+        .args(["commit", src.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(
@@ -439,12 +435,8 @@ fn commit_cli_in_place_preexisting_hardlinks_and_cross_fs_rejection() {
         if let Ok(shm_td) = tempfile::tempdir_in(shm) {
             let shm_cas = shm_td.path().join("cas");
             let cross = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
-                .args([
-                    "commit",
-                    "--cas",
-                    shm_cas.to_str().unwrap(),
-                    src.to_str().unwrap(),
-                ])
+                .env("CFS_CAS", &shm_cas)
+                .args(["commit", src.to_str().unwrap()])
                 .output()
                 .unwrap();
             assert!(!cross.status.success());
@@ -473,13 +465,15 @@ fn import_cli_leaves_source_rw_and_rejects_in_place() {
     write_file_mode(&src.join("b/inline.txt"), b"rw\n", 0o644);
 
     let rejected = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
-        .args(["import", "--in-place", "--cas", cas.to_str().unwrap(), src.to_str().unwrap()])
+        .env("CFS_CAS", &cas)
+        .args(["import", "--in-place", src.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!rejected.status.success(), "`import --in-place` must be rejected");
 
     let out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
-        .args(["import", "--cas", cas.to_str().unwrap(), src.to_str().unwrap()])
+        .env("CFS_CAS", &cas)
+        .args(["import", src.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(
@@ -608,10 +602,9 @@ fn build_cli_target_symlink_resolves_closure_and_auto_in_place() {
     let nix_cfg = format!("store = local?root={}", cli_root.display());
 
     let ck = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+        .env("CFS_CAS", &seed_cas)
         .args([
             "checkout",
-            "--cas",
-            seed_cas.to_str().unwrap(),
             "seed.cfs",
             cli_store.to_str().unwrap(),
             "--import",
@@ -668,11 +661,10 @@ fn build_cli_target_symlink_resolves_closure_and_auto_in_place() {
     // Explicit `--copy` avoids linking to the store.
     let copy_cas = root.join("copy-cas");
     let copy_out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+        .env("CFS_CAS", &copy_cas)
         .args([
             "build",
             "--copy",
-            "--cas",
-            copy_cas.to_str().unwrap(),
             "--store",
             cli_store.to_str().unwrap(),
             symlink_target.to_str().unwrap(),
@@ -699,10 +691,9 @@ fn build_cli_target_symlink_resolves_closure_and_auto_in_place() {
     // Explicit `nix-cfs commit` also commits the closure in-place (linking into commit-cas too).
     let commit_cas = root.join("commit-cas");
     let commit_out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+        .env("CFS_CAS", &commit_cas)
         .args([
             "commit",
-            "--cas",
-            commit_cas.to_str().unwrap(),
             "--store",
             cli_store.to_str().unwrap(),
             symlink_target.to_str().unwrap(),
@@ -742,7 +733,8 @@ fn build_cli_target_directory_packs_tree_without_mutating_source() {
     std::os::unix::fs::symlink(&raw, &link).unwrap();
 
     let out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
-        .args(["build", "--cas", cas.to_str().unwrap(), link.to_str().unwrap()])
+        .env("CFS_CAS", &cas)
+        .args(["build", link.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(
@@ -862,6 +854,7 @@ fn reflink_copy_preserves_source_and_avoids_copy_on_btrfs() {
         dest: dest.clone(),
         subpath: None,
         require_verity: false,
+        skip_verity: false,
         register_nix_db: false,
         force: false,
         print_nix_db: false,

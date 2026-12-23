@@ -20,9 +20,9 @@
 - `nix-cfs commit` hardlinks source files into CAS in-place (`fs-verity`); `nix-cfs import <DIR>` copies/CoWs arbitrary directories unchanged with no synthetic rootfs wrapper.
 - `nix-cfs checkout <IMAGE>` (1 arg, or `--import`) hardlinks `/nix/store/*` read-only and registers paths via `nix-store --load-db`; `nix-cfs checkout <IMAGE> <DIR>` hardlinks the full rootfs; `nix-cfs export <IMAGE> <DIR>` writes independent R/W copies (`FICLONE`/copy).
 
-## 2. Running a Mounted Image (`/mnt/app`)
+## 2. Running an Image
 
-Ensure the verified image is mounted at `/mnt/app` by your restricted mount unit (e.g. `cfs-mount@app.service`).
+Point the examples below at either a verified `/mnt/app` mount (via `cfs-mount@app.service`) or a rootless checkout/export directory (`nix-cfs checkout app ~/apps/app` or `nix-cfs export app ~/apps/app` — no mount, no root, and no host `/nix` needed for `bwrap`).
 
 ### `bwrap`
 

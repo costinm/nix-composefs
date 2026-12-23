@@ -226,9 +226,14 @@ pub fn pull_oci_with_expected(
     expected_digest: Option<[u8; 32]>,
 ) -> Result<SyncReport> {
     ensure!(
-        !(opts.unsigned && opts.require_verity),
-        "--unsigned and --require-verity cannot be used together"
+        !(opts.unverified && opts.require_verity),
+        "--unverified and --require-verity cannot be used together"
     );
+    ensure!(
+        !(opts.skip_hash && (opts.require_verity || opts.verify.is_enabled())),
+        "skip_hash cannot be combined with require_verity or signature verification"
+    );
+    let write_mode = opts.write_mode();
     let (raw_ref, tag) = split_image_tag(&opts.image);
     validate_ref_name(raw_ref)?;
     validate_oci_tag(tag)?;
@@ -321,7 +326,7 @@ pub fn pull_oci_with_expected(
             &plan,
             opts.require_verity,
             opts.verify_existing,
-            opts.unsigned,
+            opts.unverified,
         )?;
         let mut missing: HashSet<[u8; 32]> = missing_vec.into_iter().collect();
 
@@ -347,8 +352,7 @@ pub fn pull_oci_with_expected(
                             &native_root_fd,
                             target,
                             digest,
-                            opts.require_verity,
-                            opts.unsigned,
+                            write_mode,
                             |w| {
                                 io::copy(r, w)?;
                                 Ok(())
@@ -373,14 +377,9 @@ pub fn pull_oci_with_expected(
             &native_root,
             &native_root_fd,
             &plan,
-            opts.unsigned,
+            opts.unverified,
         )?;
-        store.commit_ref_native(
-            dest_ref,
-            &bundle,
-            opts.require_verity,
-            opts.unsigned,
-        )?;
+        store.commit_ref_native(dest_ref, &bundle, write_mode)?;
         plan.required.len()
     } else {
         let required = collect_objects(&bundle.erofs)?;
@@ -388,7 +387,7 @@ pub fn pull_oci_with_expected(
             &required,
             opts.require_verity,
             opts.verify_existing,
-            opts.unsigned,
+            opts.unverified,
         )?;
         let mut missing: HashSet<[u8; 32]> = missing_vec.into_iter().collect();
 
@@ -407,12 +406,7 @@ pub fn pull_oci_with_expected(
                 let (count, bytes) =
                     extract_missing_objects(blob, &layer.media_type, &mut missing, |digest, r| {
                         store
-                            .write_verified_object_from_reader(
-                                digest,
-                                r,
-                                opts.require_verity,
-                                opts.unsigned,
-                            )
+                            .write_verified_object_from_reader(digest, r, write_mode)
                             .map(|_| ())
                     })?;
                 objects_transferred += count;
@@ -428,7 +422,7 @@ pub fn pull_oci_with_expected(
             missing.len()
         );
 
-        store.commit_ref_and_sidecars(dest_ref, &bundle, opts.require_verity, opts.unsigned)?;
+        store.commit_ref_and_sidecars(dest_ref, &bundle, write_mode)?;
         required.len()
     };
 
@@ -1247,7 +1241,7 @@ fn pick_image_candidate(
 }
 
 fn is_sidecar_tar_path(clean: &str) -> bool {
-    clean.ends_with(".sig") || clean.ends_with(".db.sig")
+    clean.ends_with(".sig")
 }
 
 fn extract_missing_objects(
@@ -1296,7 +1290,6 @@ fn extract_missing_objects(
 fn initial_token_for_base(
     base_url: &str,
     cfs_oci_token: Option<&str>,
-    github_token: Option<&str>,
 ) -> Result<Option<ScopedToken>> {
     let Some(origin) = https_origin(base_url) else {
         // Never attach Bearer tokens to plain http:// endpoints.
@@ -1305,22 +1298,15 @@ fn initial_token_for_base(
     if let Some(tok) = cfs_oci_token {
         return Ok(Some(ScopedToken::new(origin, tok.to_owned())?));
     }
-    if origin == "https://ghcr.io" {
-        if let Some(tok) = github_token {
-            return Ok(Some(ScopedToken::new(origin, tok.to_owned())?));
-        }
-    }
     Ok(None)
 }
 
 fn initial_token_for_source(src: &OciSource) -> Result<Option<ScopedToken>> {
     match &src.backend {
         OciBackend::Dir(_) => Ok(None),
-        OciBackend::Http { base } => initial_token_for_base(
-            base,
-            env_string(&["CFS_OCI_TOKEN"]).as_deref(),
-            env_string(&["GITHUB_TOKEN"]).as_deref(),
-        ),
+        OciBackend::Http { base } => {
+            initial_token_for_base(base, env_string(&["CFS_OCI_TOKEN"]).as_deref())
+        }
     }
 }
 
@@ -2021,7 +2007,8 @@ mod tests {
                 native_dir: None,
                 require_verity: false,
                 verify_existing: false,
-                unsigned: true,
+                unverified: true,
+                skip_hash: false,
                 verify: VerifyConfig::default(),
             },
         )
@@ -2048,7 +2035,8 @@ mod tests {
                 native_dir: None,
                 require_verity: false,
                 verify_existing: false,
-                unsigned: true,
+                unverified: true,
+                skip_hash: false,
                 verify: VerifyConfig::default(),
             },
         )
@@ -2070,7 +2058,8 @@ mod tests {
                 native_dir: None,
                 require_verity: false,
                 verify_existing: false,
-                unsigned: true,
+                unverified: true,
+                skip_hash: false,
                 verify: VerifyConfig::default(),
             },
         )
@@ -2110,41 +2099,20 @@ mod tests {
     #[test]
     fn initial_token_scoping_enforces_https_and_host() {
         assert_eq!(
-            initial_token_for_base("http://127.0.0.1:5000", Some("t1"), Some("ghp")).unwrap(),
+            initial_token_for_base("http://127.0.0.1:5000", Some("t1")).unwrap(),
             None
         );
         assert_eq!(
-            initial_token_for_base("http://ghcr.io", Some("t1"), Some("ghp")).unwrap(),
+            initial_token_for_base("http://ghcr.io", Some("t1")).unwrap(),
             None
         );
         assert_eq!(
-            initial_token_for_base("https://evil.example", None, Some("ghp")).unwrap(),
+            initial_token_for_base("https://evil.example", None).unwrap(),
             None
         );
-
-        let ghcr_tok = initial_token_for_base("https://GHCR.IO:443", None, Some("ghp_123"))
-            .unwrap()
-            .expect("GITHUB_TOKEN should apply to https://ghcr.io");
-        assert_eq!(
-            ghcr_tok.for_url("https://ghcr.io/v2/org/app/manifests/latest"),
-            Some("ghp_123")
-        );
-        assert_eq!(
-            ghcr_tok.for_url("https://GHCR.IO:443/v2/org/app/manifests/latest"),
-            Some("ghp_123")
-        );
-        assert_eq!(
-            ghcr_tok.for_url("http://ghcr.io/v2/org/app/manifests/latest"),
-            None
-        );
-        assert_eq!(
-            ghcr_tok.for_url("https://ghcr.io:8443/v2/org/app/manifests/latest"),
-            None
-        );
-        assert_eq!(ghcr_tok.for_url("https://cdn.example/blob"), None);
 
         let custom_tok =
-            initial_token_for_base("https://registry.example:8443", Some("cfs_tok"), Some("ghp"))
+            initial_token_for_base("https://registry.example:8443", Some("cfs_tok"))
                 .unwrap()
                 .expect("CFS_OCI_TOKEN should apply to explicit HTTPS registry");
         assert_eq!(
@@ -2369,7 +2337,8 @@ mod tests {
                 native_dir: None,
                 require_verity: false,
                 verify_existing: false,
-                unsigned: true,
+                unverified: true,
+                skip_hash: false,
                 verify: VerifyConfig::default(),
             },
         )

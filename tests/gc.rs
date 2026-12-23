@@ -241,11 +241,11 @@ fn gc_tolerates_sig_sidecars_and_optional_meta_json() {
     .unwrap();
 
     let sig_file = cas.join("images/refs/fw.cfs.sig");
-    let db_sig_file = cas.join("images/refs/fw.cfs.1234abcd.db.sig");
+    let keyed_sig_file = cas.join("images/refs/fw.cfs.0123456789abcdef.sig");
     std::fs::write(&sig_file, b"sig").unwrap();
-    std::fs::write(&db_sig_file, b"dbsig").unwrap();
+    std::fs::write(&keyed_sig_file, b"keyedsig").unwrap();
 
-    // Keeps anchored fw.cfs + signature sidecars while pruning unanchored old.cfs.
+    // Keeps anchored fw.cfs + detached signature files while pruning unanchored old.cfs.
     std::fs::remove_file(cas.join("images/refs/old.cfs")).unwrap();
     let first = gc(&GcOptions {
         cas: cas.clone(),
@@ -256,7 +256,7 @@ fn gc_tolerates_sig_sidecars_and_optional_meta_json() {
     assert_eq!(first.objects_removed, 2);
     assert_eq!(first.images_pruned, 1);
     assert!(sig_file.exists());
-    assert!(db_sig_file.exists());
+    assert!(keyed_sig_file.exists());
 }
 
 #[test]

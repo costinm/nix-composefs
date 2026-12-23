@@ -8,11 +8,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{bail, ensure, Context, Result};
-use clap::{ArgAction, Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 use cfs_cas::config::{
-    default_keygen_dir, default_sign_keys_dir, ensure_default_config, env_bool, env_path,
-    env_string, normalize_ref_name, resolve_cas_dir, CfsConfig, InitConfigOverrides,
+    default_keygen_dir, default_sign_keys_dir, ensure_default_config_for_mode, env_string,
+    normalize_ref_name, resolve_cas, CfsConfig, InitConfigOverrides, SignerConfig,
     DEFAULT_CAS_DIR,
 };
 use cfs_cas::mount::{mount_image, mount_image_with_opt, umount_image, validate_mount_name, MountOptions};
@@ -25,8 +25,8 @@ use cfs_cas::slots::{
 };
 use cfs_cas::store::{is_valid_sidecar_suffix, CasStore, RefBundle, Sidecar, MAX_SIDECAR_SIZE};
 use cfs_cas::verify::{
-    resolve_restricted_verify_config, resolve_verify_config, verify_bundle, VerifyConfig,
-    VerifyInput,
+    resolve_restricted_verify_config, resolve_trust_dir, resolve_trust_dir_for_mode,
+    resolve_unverified, verify_bundle, VerifyConfig,
 };
 use composefs_sync::{
     list_refs, pull, pull_multi, push, serve_stdio, PullOptions, PushOptions, RemoteTarget,
@@ -41,10 +41,6 @@ use fs_verity::compute_verity_sha256 as compute_verity;
     about = "Serverless, pure-Rust sync, signing, and verification for composefs CAS"
 )]
 struct Cli {
-    /// Composefs repository root (default: $CFS_CAS or /nix/var/cfs).
-    #[arg(long, global = true)]
-    cas: Option<PathBuf>,
-
     #[command(subcommand)]
     command: Commands,
 }
@@ -55,20 +51,19 @@ enum Commands {
     Serve(ServeArgs),
     /// List available refs and versions on a remote `cfs-sync serve` peer.
     Ls(LsArgs),
-    /// Pull composefs image ref(s), sidecars, and missing CAS objects from a remote peer.
+    /// Pull composefs image ref(s), detached signatures, and missing CAS objects from a remote peer.
     Pull(PullArgs),
-    /// Push a composefs image ref, sidecars, and missing CAS objects to a remote peer.
+    /// Push a composefs image ref, detached signatures, and missing CAS objects to a remote peer.
     Push(PushArgs),
     /// Generate an Ed25519 signing keypair (`image_key.raw` + `image_key.pub`) for `cfs-sync sign`.
     Keygen(KeygenArgs),
-    /// Sign a composefs EROFS image in CAS (or by file path) using UEFI db RSA and/or Ed25519 keys.
+    /// Sign a composefs EROFS image in CAS (or by file path) using Ed25519 and/or RSA X.509 keys.
     Sign(SignArgs),
-    /// Verify a composefs EROFS image in CAS (or by file path) against trusted keys / UEFI db.
+    /// Verify a composefs EROFS image in CAS (or by file path) against trusted keys in `/run/trust/cfs` or `<cas>/trust`.
     Verify(VerifyCmdArgs),
     /// Verify and mount a composefs image read-only (`/mnt/<NAME>` or `/mnt/cfs/<NAME>` or `MOUNTPOINT`).
     Mount(MountArgs),
     /// Unmount a composefs mountpoint (`/mnt/<NAME>`, `/mnt/cfs/<NAME>`, or `MOUNTPOINT`).
-    #[command(visible_alias = "unmount")]
     Umount(UmountArgs),
     /// Manage A/B (`stable`/`next`) versioned image slots.
     Slot(SlotArgs),
@@ -77,60 +72,27 @@ enum Commands {
     Ctl(CtlArgs),
 }
 
-#[derive(Args, Default)]
-struct VerifyArgs {
-    /// Base64-encoded 32-byte Ed25519 public key or key file path (repeatable; verifies `.sig`).
-    #[arg(long = "pub-key", value_name = "KEY_OR_PATH", action = ArgAction::Append)]
-    pub_keys: Vec<String>,
-
-    /// Verify `.<key-id>.db.sig` against X.509 RSA certificates in UEFI `db`.
-    #[arg(long)]
-    verify_db: bool,
-
-    /// EFI variables directory used with `--verify-db`.
-    #[arg(long, value_name = "DIR")]
-    efi_path: Option<PathBuf>,
-
-    /// X.509 certificate file (DER or PEM) to verify `.<key-id>.db.sig` or `.db.sig` (repeatable).
-    #[arg(long = "cert", value_name = "PATH", action = ArgAction::Append)]
-    certs: Vec<PathBuf>,
-}
-
-impl VerifyArgs {
-    fn has_explicit_cli_verifier(&self) -> bool {
-        !self.pub_keys.is_empty() || self.verify_db || !self.certs.is_empty()
-    }
-}
-
 #[derive(Args)]
 struct LsArgs {
-    /// Remote peer (`ssh://`, `[user@]host`, `unix://`, `tcp://`, or prefix when `--remote` / default `remote` is used).
+    /// Remote peer (`ssh://`, `[user@]host`, `unix://`, `tcp://`), or ref prefix when `--remote` is set.
     #[arg(value_name = "REMOTE")]
-    remote_or_prefix: Option<String>,
+    first: Option<String>,
 
-    /// Optional ref prefix filter (e.g. `remote-unlock` or `costinm/ssh-mesh`).
-    #[arg(long)]
-    prefix: Option<String>,
+    /// Optional ref prefix filter when `REMOTE` is passed positionally (e.g. `costinm/ssh-mesh`).
+    #[arg(value_name = "PREFIX", conflicts_with = "remote")]
+    second: Option<String>,
 
     /// Override remote peer (`ssh://`, `[user@]host`, `unix://`, `tcp://`).
     #[arg(long)]
     remote: Option<String>,
 
-    /// Override remote CAS root passed over SSH (default: server's own CAS root).
-    #[arg(long)]
-    remote_cas: Option<PathBuf>,
-
     /// Override the remote command executed over SSH.
     #[arg(long)]
     remote_cmd: Option<String>,
 
-    /// Override the transport command (`ssh` for `ssh://`, `mesh` for `mux://`), e.g. `ssh -i ~/.ssh/key` or `mesh -S /run/mux.sock` (default: $CFS_SYNC_SSH).
-    #[arg(long = "ssh", alias = "rsh", value_name = "CMD")]
+    /// Override the transport command (`ssh` for `ssh://`, `mesh` for `mux://`), e.g. `ssh -i ~/.ssh/key` or `mesh -S /run/mux.sock`.
+    #[arg(long = "ssh", value_name = "CMD")]
     ssh_cmd: Option<String>,
-
-    /// Extra option passed to `ssh` (repeatable).
-    #[arg(long = "ssh-opt", action = ArgAction::Append)]
-    ssh_opts: Vec<String>,
 
     /// Output JSON instead of a formatted table.
     #[arg(long)]
@@ -147,20 +109,13 @@ struct ServeArgs {
     #[arg(long)]
     require_verity: bool,
 
-    /// Re-hash existing CAS objects in userspace when kernel fs-verity is unsupported.
-    #[arg(long)]
-    verify_existing: bool,
-
-    /// Skip enabling/checking kernel fs-verity and per-object fsync on CAS objects (mount without `verity`).
+    /// Skip signature verification, kernel fs-verity, and per-object fsync (dev/unverified mode).
     #[arg(long, conflicts_with = "require_verity")]
-    unsigned: bool,
+    unverified: bool,
 
-    #[command(flatten)]
-    verify: VerifyArgs,
-
-    /// Speak CFSSYNC1 directly on stdin/stdout (default; accepted for SSH compatibility).
-    #[arg(long)]
-    stdio: bool,
+    /// Require signature verification and download-time digest checks (overrides user-mode/config/env defaults).
+    #[arg(long, conflicts_with = "unverified")]
+    verify: bool,
 }
 
 #[derive(Args)]
@@ -183,36 +138,25 @@ struct PullArgs {
     #[arg(long)]
     remote: Option<String>,
 
-    /// Override remote CAS root passed over SSH (default: server's own CAS root).
-    #[arg(long)]
-    remote_cas: Option<PathBuf>,
-
     /// Override the remote command executed over SSH.
     #[arg(long)]
     remote_cmd: Option<String>,
 
-    /// Override the transport command (`ssh` for `ssh://`, `mesh` for `mux://`), e.g. `ssh -i ~/.ssh/key` or `mesh -S /run/mux.sock` (default: $CFS_SYNC_SSH).
-    #[arg(long = "ssh", alias = "rsh", value_name = "CMD")]
+    /// Override the transport command (`ssh` for `ssh://`, `mesh` for `mux://`), e.g. `ssh -i ~/.ssh/key` or `mesh -S /run/mux.sock`.
+    #[arg(long = "ssh", value_name = "CMD")]
     ssh_cmd: Option<String>,
 
-    /// Extra option passed to `ssh` (repeatable).
-    #[arg(long = "ssh-opt", action = ArgAction::Append)]
-    ssh_opts: Vec<String>,
-
-    /// Skip signature verification, kernel fs-verity, and per-object fsync (dev/trusted-transport pull).
+    /// Skip signature verification, kernel fs-verity, and per-object fsync (dev/unverified pull).
     #[arg(long, conflicts_with = "require_verity")]
-    unsigned: bool,
+    unverified: bool,
+
+    /// Require signature verification and download-time digest checks (overrides user-mode/config/env defaults).
+    #[arg(long, conflicts_with = "unverified")]
+    verify: bool,
 
     /// Require kernel fs-verity to be supported and enabled on every CAS object.
     #[arg(long)]
     require_verity: bool,
-
-    /// Re-hash existing CAS objects in userspace when kernel fs-verity is unsupported.
-    #[arg(long)]
-    verify_existing: bool,
-
-    #[command(flatten)]
-    verify: VerifyArgs,
 
     /// Stage the pulled ref into `<name>-next.cfs` (auto-assigns `<name>-<N>.cfs` locally if unversioned).
     #[arg(long)]
@@ -233,25 +177,17 @@ struct PushArgs {
     #[arg(long)]
     remote: Option<String>,
 
-    /// Override remote CAS root passed over SSH (default: server's own CAS root).
-    #[arg(long)]
-    remote_cas: Option<PathBuf>,
-
     /// Override the remote command executed over SSH.
     #[arg(long)]
     remote_cmd: Option<String>,
 
-    /// Override the transport command (`ssh` for `ssh://`, `mesh` for `mux://`), e.g. `ssh -i ~/.ssh/key` or `mesh -S /run/mux.sock` (default: $CFS_SYNC_SSH).
-    #[arg(long = "ssh", alias = "rsh", value_name = "CMD")]
+    /// Override the transport command (`ssh` for `ssh://`, `mesh` for `mux://`), e.g. `ssh -i ~/.ssh/key` or `mesh -S /run/mux.sock`.
+    #[arg(long = "ssh", value_name = "CMD")]
     ssh_cmd: Option<String>,
 
-    /// Extra option passed to `ssh` (repeatable).
-    #[arg(long = "ssh-opt", action = ArgAction::Append)]
-    ssh_opts: Vec<String>,
-
-    /// Pass `--unsigned` to remote `cfs-sync serve` over SSH (skip kernel fs-verity and per-object fsync).
+    /// Pass `--unverified` to remote `cfs-sync serve` over SSH (skip signature check, kernel fs-verity, and per-object fsync).
     #[arg(long, conflicts_with = "remote_cmd")]
-    unsigned: bool,
+    unverified: bool,
 }
 
 #[derive(Args)]
@@ -272,22 +208,10 @@ struct SignArgs {
     #[arg(value_name = "REF_OR_PATH")]
     target: String,
 
-    /// Directory containing `db.key`/`db.crt` (and optional `<key-id>/db.{key,crt}` rotation subdirs)
-    /// and/or `image_key.pem`/`image_key.raw`/`builder.key`.
+    /// Directory containing Ed25519 keys (`image_key.{pem,raw}` plus `<subdir>/` rotation subdirs)
+    /// and/or RSA X.509 pairs (`rsa.{key,crt}` plus `<subdir>/` rotation subdirs).
     #[arg(long = "keys", value_name = "DIR")]
     sign_keys: Option<PathBuf>,
-
-    /// Explicit RSA private key (`db.key`, PEM or DER). Requires `--db-cert`.
-    #[arg(long, value_name = "PATH")]
-    db_key: Option<PathBuf>,
-
-    /// Explicit X.509 certificate (`db.crt`, PEM or DER) matching `--db-key`.
-    #[arg(long, value_name = "PATH")]
-    db_cert: Option<PathBuf>,
-
-    /// Explicit Ed25519 private key (32-byte raw, base64 seed, or PKCS#8 PEM).
-    #[arg(long, value_name = "PATH")]
-    ed25519_key: Option<PathBuf>,
 
     /// Publish as auto-incremented `<name>-<N>.cfs`, sign it, and point `<name>.cfs` at it.
     #[arg(long)]
@@ -299,9 +223,6 @@ struct VerifyCmdArgs {
     /// Composefs ref name in `<cas>/images/refs` (`.cfs` optional) or direct path to an EROFS image.
     #[arg(value_name = "REF_OR_PATH")]
     target: String,
-
-    #[command(flatten)]
-    verify: VerifyArgs,
 }
 
 #[derive(Args)]
@@ -315,16 +236,13 @@ struct MountArgs {
     mountpoint: Option<PathBuf>,
 
     /// Service-restricted mode: require signature verification + kernel fs-verity,
-    /// force `/nix/var/cfs` + `<cas>/config`, force `/mnt/<NAME>`, and ignore `--cas`/`CFS_*`.
+    /// force `/nix/var/cfs`, force `/mnt/<NAME>`, and ignore `CFS_*`/`--unverified`.
     #[arg(long)]
     restricted: bool,
 
-    /// Skip signature verification and kernel fs-verity enforcement on mount.
+    /// Skip signature verification and kernel fs-verity enforcement on mount (dev only).
     #[arg(long, conflicts_with = "restricted")]
-    unsigned: bool,
-
-    #[command(flatten)]
-    verify: VerifyArgs,
+    unverified: bool,
 }
 
 #[derive(Args)]
@@ -395,12 +313,9 @@ struct SlotSwitchArgs {
     #[arg(long)]
     restricted: bool,
 
-    /// Skip signature verification and kernel fs-verity checks.
+    /// Skip signature verification and kernel fs-verity checks (dev only).
     #[arg(long, conflicts_with = "restricted")]
-    unsigned: bool,
-
-    #[command(flatten)]
-    verify: VerifyArgs,
+    unverified: bool,
 }
 
 #[derive(Args)]
@@ -421,7 +336,7 @@ struct SlotPromoteArgs {
     #[arg(long)]
     link_opt: bool,
 
-    /// Retain superseded `<name>-<old>.cfs` refs and sidecars instead of unlinking them.
+    /// Retain superseded `<name>-<old>.cfs` refs and detached signatures instead of unlinking them.
     #[arg(long)]
     keep_old: bool,
 
@@ -429,12 +344,9 @@ struct SlotPromoteArgs {
     #[arg(long)]
     restricted: bool,
 
-    /// Skip signature verification and kernel fs-verity checks.
+    /// Skip signature verification and kernel fs-verity checks (dev only).
     #[arg(long, conflicts_with = "restricted")]
-    unsigned: bool,
-
-    #[command(flatten)]
-    verify: VerifyArgs,
+    unverified: bool,
 }
 
 #[derive(Args)]
@@ -451,20 +363,13 @@ struct SlotMountAllArgs {
     #[arg(long)]
     restricted: bool,
 
-    /// Skip signature verification and kernel fs-verity checks.
+    /// Skip signature verification and kernel fs-verity checks (dev only).
     #[arg(long, conflicts_with = "restricted")]
-    unsigned: bool,
-
-    #[command(flatten)]
-    verify: VerifyArgs,
+    unverified: bool,
 }
 
 #[derive(Args)]
 struct CtlArgs {
-    /// Enforce restricted service policy (always active for `ctl`; accepted for explicit unit clarity).
-    #[arg(long)]
-    restricted: bool,
-
     /// Operation and optional target ref (`mount <NAME>`, `<NAME>`, `umount <NAME>`, `switch <APP>`, `rollback <APP>`, `promote <APP>`, `mount-all`).
     #[arg(
         value_name = "ARGS",
@@ -487,19 +392,21 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Keygen(args) => run_keygen(args),
-        Commands::Mount(args) => run_mount(cli.cas, args),
-        Commands::Umount(args) => run_umount(cli.cas, args),
-        Commands::Slot(args) => run_slot(cli.cas, args),
-        Commands::Ctl(args) => run_ctl(cli.cas, args),
+        Commands::Mount(args) => run_mount(args),
+        Commands::Umount(args) => run_umount(args),
+        Commands::Slot(args) => run_slot(args),
+        Commands::Ctl(args) => run_ctl(args),
         cmd => {
-            let cas = resolve_cas_dir(cli.cas);
+            let resolved = resolve_cas();
+            let cas = resolved.path;
+            let user_mode = resolved.user_mode;
             match cmd {
-                Commands::Serve(args) => run_serve(cas, args),
-                Commands::Ls(args) => run_ls(cas, args),
-                Commands::Pull(args) => run_pull(cas, args),
-                Commands::Push(args) => run_push(cas, args),
+                Commands::Serve(args) => run_serve(cas, user_mode, args),
+                Commands::Ls(args) => run_ls(cas, user_mode, args),
+                Commands::Pull(args) => run_pull(cas, user_mode, args),
+                Commands::Push(args) => run_push(cas, user_mode, args),
                 Commands::Sign(args) => run_sign(cas, args),
-                Commands::Verify(args) => run_verify(cas, args),
+                Commands::Verify(args) => run_verify(cas, user_mode, args),
                 Commands::Keygen(_)
                 | Commands::Mount(_)
                 | Commands::Umount(_)
@@ -526,10 +433,12 @@ fn run_keygen(args: KeygenArgs) -> Result<()> {
         );
     }
     let pub_b64 = generate_ed25519_keypair(&priv_path, &pub_path)?;
+    let key_id = cfs_sig::verify::ed25519_key_id_from_b64(&pub_b64)?;
     println!("private: {}", priv_path.display());
     println!("public:  {}", pub_path.display());
-    println!("sign_keys = {}", dir.display());
-    println!("pub_key = {pub_b64}");
+    println!("key_id:  {key_id}");
+    println!("config:  sign_keys = {} (default; or set in ~/.config/cfs/signer.conf)", dir.display());
+    println!("install: install -Dm644 {} /nix/var/cfs/trust/{key_id}", pub_path.display());
     Ok(())
 }
 
@@ -551,30 +460,26 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn run_ls(cas: PathBuf, args: LsArgs) -> Result<()> {
-    let cfg = CfsConfig::load_for_cas(&cas)?;
-    let ssh_cmd = merged_ssh_cmd(args.ssh_cmd.as_deref(), &cfg);
-    let ssh_opts = merged_ssh_opts(&args.ssh_opts, &cfg);
-    let config_or_env_remote = env_string(&["CFS_REMOTE"]).or(cfg.remote);
+fn run_ls(cas: PathBuf, user_mode: bool, args: LsArgs) -> Result<()> {
+    let worker_cfg = CfsConfig::load_for_mode(&cas, user_mode)?;
+    let signer_cfg = SignerConfig::load()?;
+    let ssh_cmd = merged_ssh_cmd(args.ssh_cmd.as_deref());
+    let default_remote = env_string(&["CFS_REMOTE"])
+        .or(worker_cfg.remote)
+        .or(signer_cfg.remote);
 
-    let (remote_spec, prefix) = match (args.remote, args.remote_or_prefix) {
-        (Some(r), Some(pos)) => (r, Some(args.prefix.unwrap_or(pos))),
-        (Some(r), None) => (r, args.prefix),
-        (None, Some(pos)) => (pos, args.prefix),
-        (None, None) => {
-            let fallback = config_or_env_remote
+    let (remote_spec, prefix) = match (args.remote, args.first, args.second) {
+        (Some(r), p, None) => (r, p),
+        (None, Some(r), p) => (r, p),
+        (None, None, None) => {
+            let fallback = default_remote
                 .context("remote target is required (`cfs-sync ls <REMOTE>`, `--remote`, or config `remote`)")?;
-            (fallback, args.prefix)
+            (fallback, None)
         }
+        _ => unreachable!("clap enforces second positional conflicts with --remote"),
     };
 
-    let target = RemoteTarget::parse(
-        Some(&remote_spec),
-        args.remote_cas,
-        args.remote_cmd,
-        ssh_opts,
-    )?
-    .with_ssh_cmd(ssh_cmd);
+    let target = RemoteTarget::parse(Some(&remote_spec), args.remote_cmd)?.with_ssh_cmd(ssh_cmd);
     let entries = list_refs(&target, prefix.as_deref())?;
 
     if args.json {
@@ -627,51 +532,32 @@ fn run_ls(cas: PathBuf, args: LsArgs) -> Result<()> {
     Ok(())
 }
 
-fn build_verify_config(
-    cas: &Path,
-    args: &VerifyArgs,
-    cfg: &CfsConfig,
-    cli_unsigned: bool,
-    enforce_default_verify: bool,
-) -> Result<VerifyConfig> {
-    let input = VerifyInput {
-        pub_keys: args.pub_keys.clone(),
-        verify_db: args.verify_db,
-        efi_path: args.efi_path.clone(),
-        certs: args.certs.clone(),
-    };
-    resolve_verify_config(cas, &input, cfg, cli_unsigned, enforce_default_verify)
-}
-
-fn merged_ssh_opts(cli_opts: &[String], cfg: &CfsConfig) -> Vec<String> {
-    if !cli_opts.is_empty() {
-        return cli_opts.to_vec();
-    }
-    cfg.ssh_opts.clone()
-}
-
-fn merged_ssh_cmd(cli_cmd: Option<&str>, cfg: &CfsConfig) -> Option<String> {
+fn merged_ssh_cmd(cli_cmd: Option<&str>) -> Option<String> {
     cli_cmd
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .or_else(|| env_string(&["CFS_SYNC_SSH"]))
-        .or_else(|| cfg.ssh_cmd.clone())
 }
 
-fn run_serve(cas: PathBuf, args: ServeArgs) -> Result<()> {
-    let cfg = CfsConfig::load_for_cas(&cas)?;
-    let unsigned = args.unsigned || cfg.unsigned.unwrap_or(false);
-    let verify = build_verify_config(&cas, &args.verify, &cfg, false, false)?;
+fn run_serve(cas: PathBuf, user_mode: bool, args: ServeArgs) -> Result<()> {
+    let cfg = CfsConfig::load_for_mode(&cas, user_mode)?;
+    let unverified_mode = resolve_unverified(args.verify, args.unverified, &cfg, user_mode)?;
+    let skip_verity = !args.require_verity && (unverified_mode || user_mode);
+    let skip_hash = user_mode && unverified_mode && !args.require_verity;
+    let verify = if unverified_mode {
+        VerifyConfig::default()
+    } else {
+        VerifyConfig::for_dir(resolve_trust_dir_for_mode(&cas, user_mode))
+    };
     let read_only = !args.allow_push;
-    let _ = args.stdio;
 
     let opts = ServeOptions {
         cas,
         read_only,
         require_verity: args.require_verity,
-        verify_existing: args.verify_existing,
-        unsigned,
+        verify_existing: false,
+        unverified: skip_verity,
+        skip_hash,
         verify,
     };
 
@@ -682,12 +568,10 @@ fn split_target_spec(
     spec: &str,
     explicit_remote: Option<&str>,
     default_remote: Option<&str>,
-    remote_cas: Option<PathBuf>,
     remote_cmd: Option<String>,
-    ssh_opts: Vec<String>,
 ) -> Result<(RemoteTarget, String)> {
     if let Some(remote) = explicit_remote {
-        let target = RemoteTarget::parse(Some(remote), remote_cas, remote_cmd, ssh_opts)?;
+        let target = RemoteTarget::parse(Some(remote), remote_cmd)?;
         return Ok((target, normalize_ref_name(spec)));
     }
 
@@ -696,7 +580,7 @@ fn split_target_spec(
             format!("ssh:// target must be `ssh://[user@]host[:port]/<ref>`: {spec:?}")
         })?;
         let remote = format!("ssh://{authority}");
-        let target = RemoteTarget::parse(Some(&remote), remote_cas, remote_cmd, ssh_opts)?;
+        let target = RemoteTarget::parse(Some(&remote), remote_cmd)?;
         return Ok((target, normalize_ref_name(ref_part)));
     }
 
@@ -705,7 +589,7 @@ fn split_target_spec(
             format!("tcp:// target must be `tcp://host:port/<ref>`: {spec:?}")
         })?;
         let remote = format!("tcp://{authority}");
-        let target = RemoteTarget::parse(Some(&remote), remote_cas, remote_cmd, ssh_opts)?;
+        let target = RemoteTarget::parse(Some(&remote), remote_cmd)?;
         return Ok((target, normalize_ref_name(ref_part)));
     }
 
@@ -720,7 +604,7 @@ fn split_target_spec(
                 && !ref_part.starts_with('/')
                 && !looks_like_host_port
             {
-                let target = RemoteTarget::parse(Some(host), remote_cas, remote_cmd, ssh_opts)?;
+                let target = RemoteTarget::parse(Some(host), remote_cmd)?;
                 return Ok((target, normalize_ref_name(ref_part)));
             }
         }
@@ -730,11 +614,11 @@ fn split_target_spec(
         ensure!(!head.is_empty() && !tail.is_empty(), "invalid target {spec:?}");
         if tail.contains('/') && !head.contains('.') && !head.contains('@') {
             if let Some(remote) = default_remote {
-                let target = RemoteTarget::parse(Some(remote), remote_cas, remote_cmd, ssh_opts)?;
+                let target = RemoteTarget::parse(Some(remote), remote_cmd)?;
                 return Ok((target, normalize_ref_name(spec)));
             }
         }
-        let target = RemoteTarget::parse(Some(head), remote_cas, remote_cmd, ssh_opts)?;
+        let target = RemoteTarget::parse(Some(head), remote_cmd)?;
         return Ok((target, normalize_ref_name(tail)));
     }
 
@@ -743,15 +627,13 @@ fn split_target_spec(
             "no pull remote specified for {spec:?}; pass `HOST/{spec}`, `--remote <REMOTE>`, or set `remote = ...` in config"
         )
     })?;
-    let target = RemoteTarget::parse(Some(remote), remote_cas, remote_cmd, ssh_opts)?;
+    let target = RemoteTarget::parse(Some(remote), remote_cmd)?;
     Ok((target, normalize_ref_name(spec)))
 }
 
-fn run_pull(cas: PathBuf, args: PullArgs) -> Result<()> {
-    let cfg = CfsConfig::load_for_cas(&cas)?;
-    let ssh_cmd = merged_ssh_cmd(args.ssh_cmd.as_deref(), &cfg);
-    let ssh_opts = merged_ssh_opts(&args.ssh_opts, &cfg);
-    let remote_cas = args.remote_cas;
+fn run_pull(cas: PathBuf, user_mode: bool, args: PullArgs) -> Result<()> {
+    let cfg = CfsConfig::load_for_mode(&cas, user_mode)?;
+    let ssh_cmd = merged_ssh_cmd(args.ssh_cmd.as_deref());
     let explicit_remote = args.remote.as_deref();
     let default_remote = explicit_remote
         .map(str::to_owned)
@@ -764,19 +646,23 @@ fn run_pull(cas: PathBuf, args: PullArgs) -> Result<()> {
             spec,
             explicit_remote,
             default_remote.as_deref(),
-            remote_cas.clone(),
             args.remote_cmd.clone(),
-            ssh_opts.clone(),
         )?;
         parsed_targets.push((target.with_ssh_cmd(ssh_cmd.clone()), image));
     }
 
-    let env_unsigned = env_bool(&["CFS_UNSIGNED"])?.unwrap_or(false);
-    let unsigned_mode = args.unsigned
-        || (!args.verify.has_explicit_cli_verifier()
-            && (env_unsigned || cfg.unsigned.unwrap_or(false)));
-    let unsigned = !args.require_verity && unsigned_mode;
-    let verify = build_verify_config(&cas, &args.verify, &cfg, args.unsigned, true)?;
+    let default_unverified = user_mode
+        && parsed_targets
+            .iter()
+            .all(|(target, _)| target.is_authenticated_transport());
+    let unverified_mode = resolve_unverified(args.verify, args.unverified, &cfg, default_unverified)?;
+    let skip_verity = !args.require_verity && (unverified_mode || user_mode);
+    let skip_hash = user_mode && unverified_mode && !args.require_verity;
+    let verify = if unverified_mode {
+        VerifyConfig::default()
+    } else {
+        VerifyConfig::for_dir(resolve_trust_dir_for_mode(&cas, user_mode))
+    };
 
     let (primary_target, primary_image) = &parsed_targets[0];
     let mut dest_image = args.dest_image.map(|d| normalize_ref_name(&d));
@@ -789,8 +675,9 @@ fn run_pull(cas: PathBuf, args: PullArgs) -> Result<()> {
         dest_image,
         native_dir: args.native_dir,
         require_verity: args.require_verity,
-        verify_existing: args.verify_existing,
-        unsigned,
+        verify_existing: false,
+        unverified: skip_verity,
+        skip_hash,
         verify,
     };
 
@@ -800,9 +687,13 @@ fn run_pull(cas: PathBuf, args: PullArgs) -> Result<()> {
     } else {
         pull(primary_target, &opts)?
     };
-    let _ = ensure_default_config(&cas_for_cfg, &InitConfigOverrides::default())?;
+    let _ = ensure_default_config_for_mode(
+        &cas_for_cfg,
+        user_mode,
+        &InitConfigOverrides::default(),
+    )?;
     println!(
-        "pull: ref={:?} digest={} required={} transferred={} bytes={} sidecars={}",
+        "pull: ref={:?} digest={} required={} transferred={} bytes={} sigs={}",
         report.ref_name,
         report.erofs_digest,
         report.objects_required,
@@ -826,24 +717,22 @@ fn run_pull(cas: PathBuf, args: PullArgs) -> Result<()> {
     Ok(())
 }
 
-fn run_push(cas: PathBuf, args: PushArgs) -> Result<()> {
-    let cfg = CfsConfig::load_for_cas(&cas)?;
-    let ssh_cmd = merged_ssh_cmd(args.ssh_cmd.as_deref(), &cfg);
-    let ssh_opts = merged_ssh_opts(&args.ssh_opts, &cfg);
-    let remote_cas = args.remote_cas;
+fn run_push(cas: PathBuf, user_mode: bool, args: PushArgs) -> Result<()> {
+    let signer_cfg = SignerConfig::load()?;
+    let worker_cfg = CfsConfig::load_for_mode(&cas, user_mode)?;
+    let ssh_cmd = merged_ssh_cmd(args.ssh_cmd.as_deref());
     let explicit_remote = args.remote.as_deref();
     let default_remote = explicit_remote
         .map(str::to_owned)
         .or_else(|| env_string(&["CFS_REMOTE"]))
-        .or_else(|| cfg.remote.clone());
+        .or_else(|| signer_cfg.remote.clone())
+        .or_else(|| worker_cfg.remote.clone());
 
     let (target, raw_image) = split_target_spec(
         &args.target,
         explicit_remote,
         default_remote.as_deref(),
-        remote_cas,
         args.remote_cmd,
-        ssh_opts,
     )?;
     let target = target.with_ssh_cmd(ssh_cmd);
 
@@ -852,9 +741,7 @@ fn run_push(cas: PathBuf, args: PushArgs) -> Result<()> {
         .resolve_ref_name(&raw_image)?
         .unwrap_or_else(|| normalize_ref_name(&raw_image));
     let dest_image = args.dest_image.map(|d| normalize_ref_name(&d));
-    let unsigned = args.unsigned
-        || env_bool(&["CFS_UNSIGNED"])?.unwrap_or(false)
-        || cfg.unsigned.unwrap_or(false);
+    let unverified = resolve_unverified(false, args.unverified, &worker_cfg, false)?;
 
     let report = push(
         &target,
@@ -862,11 +749,11 @@ fn run_push(cas: PathBuf, args: PushArgs) -> Result<()> {
             cas,
             image: resolved_image,
             dest_image,
-            unsigned,
+            unverified,
         },
     )?;
     println!(
-        "push: ref={:?} digest={} required={} transferred={} wire_bytes={} sidecars={}",
+        "push: ref={:?} digest={} required={} transferred={} wire_bytes={} sigs={}",
         report.ref_name,
         report.erofs_digest,
         report.objects_required,
@@ -878,28 +765,17 @@ fn run_push(cas: PathBuf, args: PushArgs) -> Result<()> {
 }
 
 fn run_sign(cas: PathBuf, args: SignArgs) -> Result<()> {
-    let cfg = CfsConfig::load_for_cas(&cas)?;
-    let db_key = args.db_key.or_else(|| cfg.db_key.clone());
-    let db_cert = args.db_cert.or_else(|| cfg.db_cert.clone());
-
-    let mut sign_keys_dir = args
+    let signer_cfg = SignerConfig::load()?;
+    let sign_keys_dir = args
         .sign_keys
-        .or_else(|| env_path(&["CFS_SIGN_KEYS"]))
-        .or_else(|| cfg.sign_keys.clone());
-    let explicit_ed25519 = args.ed25519_key;
-
-    if sign_keys_dir.is_none() && db_key.is_none() && explicit_ed25519.is_none() {
-        sign_keys_dir = default_sign_keys_dir();
-    }
-
-    let ed25519_key = explicit_ed25519
-        .or_else(|| cfg.builder_key.clone().filter(|_| db_key.is_none() && sign_keys_dir.is_none()));
+        .or(signer_cfg.sign_keys)
+        .or_else(default_sign_keys_dir);
 
     let sign_opts = SignOptions {
         sign_keys_dir,
-        db_key,
-        db_cert,
-        ed25519_key,
+        rsa_key: None,
+        rsa_cert: None,
+        ed25519_key: None,
         replace_sigs: true,
     };
     let report = if args.versioned {
@@ -907,23 +783,22 @@ fn run_sign(cas: PathBuf, args: SignArgs) -> Result<()> {
     } else {
         sign_ref_in_cas(&cas, &args.target, &sign_opts)?
     };
-    let sidecar_names: Vec<String> = report
+    let sig_names: Vec<String> = report
         .written_sidecars
         .iter()
         .map(|p| p.display().to_string())
         .collect();
     println!(
-        "sign: image={:?} digest={} sidecars=[{}]",
+        "sign: image={:?} digest={} sigs=[{}]",
         report.image_path,
         report.erofs_digest,
-        sidecar_names.join(", ")
+        sig_names.join(", ")
     );
     Ok(())
 }
 
-fn run_verify(cas: PathBuf, args: VerifyCmdArgs) -> Result<()> {
-    let cfg = CfsConfig::load_for_cas(&cas)?;
-    let vcfg = build_verify_config(&cas, &args.verify, &cfg, false, true)?;
+fn run_verify(cas: PathBuf, user_mode: bool, args: VerifyCmdArgs) -> Result<()> {
+    let vcfg = VerifyConfig::for_dir(resolve_trust_dir_for_mode(&cas, user_mode));
     let direct = Path::new(&args.target);
     let (label, bundle) = if direct.components().count() > 1 && direct.is_file() {
         (args.target.clone(), read_file_bundle(direct)?)
@@ -950,7 +825,7 @@ fn run_verify(cas: PathBuf, args: VerifyCmdArgs) -> Result<()> {
 
     verify_bundle(&vcfg, &bundle)?;
     println!(
-        "verify: ok ref={:?} digest={} sidecars={}",
+        "verify: ok ref={:?} digest={} sigs={}",
         label,
         hex::encode(bundle.digest),
         bundle.sidecars.len()
@@ -959,37 +834,31 @@ fn run_verify(cas: PathBuf, args: VerifyCmdArgs) -> Result<()> {
 }
 
 fn resolve_runtime_policy(
-    cli_cas: Option<PathBuf>,
     restricted: bool,
-    unsigned: bool,
-    verify_args: &VerifyArgs,
+    unverified: bool,
 ) -> Result<(PathBuf, VerifyConfig, bool)> {
     if restricted {
-        ensure!(cli_cas.is_none(), "--cas is disallowed with --restricted");
-        ensure!(!unsigned, "--unsigned is disallowed with --restricted");
-        ensure!(
-            !verify_args.has_explicit_cli_verifier(),
-            "verifier overrides are disallowed with --restricted"
-        );
+        ensure!(!unverified, "--unverified is disallowed with --restricted");
 
         let cas = PathBuf::from(DEFAULT_CAS_DIR);
-        let cfg = CfsConfig::load_from_path(&cas.join("config"))?;
-        let verify = resolve_restricted_verify_config(&cas, &cfg)?;
+        let verify = resolve_restricted_verify_config(&cas);
         Ok((cas, verify, true))
     } else {
-        let cas = resolve_cas_dir(cli_cas);
-        let cfg = CfsConfig::load_for_cas(&cas)?;
-        let env_unsigned = env_bool(&["CFS_UNSIGNED"])?.unwrap_or(false);
-        let unsigned_mode = unsigned
-            || (!verify_args.has_explicit_cli_verifier()
-                && (env_unsigned || cfg.unsigned.unwrap_or(false)));
-        let verify = build_verify_config(&cas, verify_args, &cfg, unsigned, true)?;
-        let require_verity = !unsigned_mode;
+        let resolved = resolve_cas();
+        let cas = resolved.path;
+        let cfg = CfsConfig::load_for_mode(&cas, resolved.user_mode)?;
+        let unverified_mode = resolve_unverified(false, unverified, &cfg, false)?;
+        let verify = if unverified_mode {
+            VerifyConfig::default()
+        } else {
+            VerifyConfig::for_dir(resolve_trust_dir(&cas))
+        };
+        let require_verity = !unverified_mode;
         Ok((cas, verify, require_verity))
     }
 }
 
-fn run_mount(cli_cas: Option<PathBuf>, args: MountArgs) -> Result<()> {
+fn run_mount(args: MountArgs) -> Result<()> {
     if args.restricted {
         ensure!(
             args.mountpoint.is_none(),
@@ -998,7 +867,7 @@ fn run_mount(cli_cas: Option<PathBuf>, args: MountArgs) -> Result<()> {
     }
     let _ = validate_mount_name(&args.name)?;
     let (cas, verify, require_verity) =
-        resolve_runtime_policy(cli_cas, args.restricted, args.unsigned, &args.verify)?;
+        resolve_runtime_policy(args.restricted, args.unverified)?;
     let report = mount_image(&MountOptions {
         cas,
         name: args.name,
@@ -1111,7 +980,7 @@ fn parse_ctl_action(args: &[String]) -> Result<CtlAction> {
         [verb] if verb == "mount-all" => Ok(CtlAction::MountAll),
         [verb] if matches!(
             verb.as_str(),
-            "mount" | "umount" | "unmount" | "switch" | "rollback" | "promote"
+            "mount" | "umount" | "switch" | "rollback" | "promote"
         ) =>
         {
             bail!("ctl `{verb}` requires a target ref argument");
@@ -1119,7 +988,7 @@ fn parse_ctl_action(args: &[String]) -> Result<CtlAction> {
         [name] => Ok(CtlAction::Mount(name.clone())),
         [verb, target] => match verb.as_str() {
             "mount" => Ok(CtlAction::Mount(target.clone())),
-            "umount" | "unmount" => Ok(CtlAction::Umount(target.clone())),
+            "umount" => Ok(CtlAction::Umount(target.clone())),
             "switch" => Ok(CtlAction::Switch(target.clone())),
             "rollback" => Ok(CtlAction::Rollback(target.clone())),
             "promote" => Ok(CtlAction::Promote(target.clone())),
@@ -1132,21 +1001,18 @@ fn parse_ctl_action(args: &[String]) -> Result<CtlAction> {
     }
 }
 
-fn run_ctl(cli_cas: Option<PathBuf>, args: CtlArgs) -> Result<()> {
-    let _ = args.restricted;
+fn run_ctl(args: CtlArgs) -> Result<()> {
     let action = parse_ctl_action(&args.args)?;
     match action {
         CtlAction::Umount(name) => {
-            ensure!(cli_cas.is_none(), "--cas is disallowed with --restricted");
             let _ = validate_mount_name(&name)?;
             let mp = umount_image(&name, true, false)?;
             println!("umount: mountpoint={:?}", mp);
             Ok(())
         }
         action => {
-            // `ctl` is unconditionally restricted regardless of whether `--restricted` was passed.
-            let (cas, verify, require_verity) =
-                resolve_runtime_policy(cli_cas, true, false, &VerifyArgs::default())?;
+            // `ctl` is unconditionally restricted.
+            let (cas, verify, require_verity) = resolve_runtime_policy(true, false)?;
             match action {
                 CtlAction::Mount(name) => {
                     let _ = validate_mount_name(&name)?;
@@ -1235,10 +1101,10 @@ fn run_ctl(cli_cas: Option<PathBuf>, args: CtlArgs) -> Result<()> {
     }
 }
 
-fn run_slot(cli_cas: Option<PathBuf>, args: SlotArgs) -> Result<()> {
+fn run_slot(args: SlotArgs) -> Result<()> {
     match args.command {
         SlotSubcommand::Status(a) => {
-            let cas = resolve_cas_dir(cli_cas);
+            let cas = resolve_cas().path;
             let statuses = match a.app {
                 Some(raw) => vec![slot_status(&cas, &parse_app_ref(&raw)?)?],
                 None => {
@@ -1256,7 +1122,7 @@ fn run_slot(cli_cas: Option<PathBuf>, args: SlotArgs) -> Result<()> {
         SlotSubcommand::Switch(a) => {
             let app = parse_app_ref(&a.app)?;
             let (cas, verify, require_verity) =
-                resolve_runtime_policy(cli_cas, a.restricted, a.unsigned, &a.verify)?;
+                resolve_runtime_policy(a.restricted, a.unverified)?;
             let rep = switch_to_next(&SlotActionOptions {
                 cas,
                 app,
@@ -1273,7 +1139,7 @@ fn run_slot(cli_cas: Option<PathBuf>, args: SlotArgs) -> Result<()> {
         SlotSubcommand::Rollback(a) => {
             let app = parse_app_ref(&a.app)?;
             let (cas, verify, require_verity) =
-                resolve_runtime_policy(cli_cas, a.restricted, a.unsigned, &a.verify)?;
+                resolve_runtime_policy(a.restricted, a.unverified)?;
             let rep = rollback_to_stable(&SlotActionOptions {
                 cas,
                 app,
@@ -1290,7 +1156,7 @@ fn run_slot(cli_cas: Option<PathBuf>, args: SlotArgs) -> Result<()> {
         SlotSubcommand::Promote(a) => {
             let app = parse_app_ref(&a.app)?;
             let (cas, verify, require_verity) =
-                resolve_runtime_policy(cli_cas, a.restricted, a.unsigned, &a.verify)?;
+                resolve_runtime_policy(a.restricted, a.unverified)?;
             let rep = promote_active(&SlotPromoteOptions {
                 cas,
                 app,
@@ -1307,7 +1173,7 @@ fn run_slot(cli_cas: Option<PathBuf>, args: SlotArgs) -> Result<()> {
         }
         SlotSubcommand::MountAll(a) => {
             let (cas, verify, require_verity) =
-                resolve_runtime_policy(cli_cas, a.restricted, a.unsigned, &a.verify)?;
+                resolve_runtime_policy(a.restricted, a.unverified)?;
             let reps = mount_all_slots(&MountAllOptions {
                 cas,
                 verify,
@@ -1322,10 +1188,7 @@ fn run_slot(cli_cas: Option<PathBuf>, args: SlotArgs) -> Result<()> {
     }
 }
 
-fn run_umount(cli_cas: Option<PathBuf>, args: UmountArgs) -> Result<()> {
-    if args.restricted {
-        ensure!(cli_cas.is_none(), "--cas is disallowed with --restricted");
-    }
+fn run_umount(args: UmountArgs) -> Result<()> {
     let mp = umount_image(&args.target, args.restricted, args.lazy)?;
     println!("umount: mountpoint={:?}", mp);
     Ok(())
@@ -1360,7 +1223,7 @@ fn read_file_bundle(image_path: &Path) -> Result<RefBundle> {
             let data = fs::read(&path)?;
             ensure!(
                 data.len() <= MAX_SIDECAR_SIZE,
-                "sidecar {:?} exceeds MAX_SIDECAR_SIZE",
+                "detached signature {:?} exceeds MAX_SIDECAR_SIZE",
                 path
             );
             sidecars.push(Sidecar {
@@ -1384,114 +1247,77 @@ mod tests {
     #[test]
     fn split_target_spec_handles_peer_targets() {
         assert_eq!(
-            split_target_spec("ssh://host/app", None, None, None, None, vec![]).unwrap(),
+            split_target_spec("ssh://host/app", None, None, None).unwrap(),
             (
                 RemoteTarget::Ssh {
                     destination: "host".into(),
                     port: None,
-                    remote_cas: None,
                     remote_cmd: None,
                     ssh_cmd: None,
-                    ssh_opts: vec![],
                 },
                 "app.cfs".into(),
             )
         );
         assert_eq!(
-            split_target_spec("ssh://cfs@host:15022/app", None, None, None, None, vec![])
-                .unwrap(),
+            split_target_spec("ssh://cfs@host:15022/app", None, None, None).unwrap(),
             (
                 RemoteTarget::Ssh {
                     destination: "cfs@host".into(),
                     port: Some(15022),
-                    remote_cas: None,
                     remote_cmd: None,
                     ssh_cmd: None,
-                    ssh_opts: vec![],
                 },
                 "app.cfs".into(),
             )
         );
         assert_eq!(
-            split_target_spec("tcp://127.0.0.1:4567/app", None, None, None, None, vec![]).unwrap(),
+            split_target_spec("tcp://127.0.0.1:4567/app", None, None, None).unwrap(),
             (RemoteTarget::Tcp("127.0.0.1:4567".into()), "app.cfs".into())
         );
         assert_eq!(
-            split_target_spec("builder.example/app", None, None, None, None, vec![]).unwrap(),
+            split_target_spec("builder.example/app", None, None, None).unwrap(),
             (
                 RemoteTarget::Ssh {
                     destination: "builder.example".into(),
                     port: None,
-                    remote_cas: None,
                     remote_cmd: None,
                     ssh_cmd: None,
-                    ssh_opts: vec![],
                 },
                 "app.cfs".into(),
             )
         );
         assert_eq!(
-            split_target_spec(
-                "signer:costinm/ssh-mesh/ssh-mesh-2",
-                None,
-                None,
-                None,
-                None,
-                vec![]
-            )
-            .unwrap(),
+            split_target_spec("signer:costinm/ssh-mesh/ssh-mesh-2", None, None, None).unwrap(),
             (
                 RemoteTarget::Ssh {
                     destination: "signer".into(),
                     port: None,
-                    remote_cas: None,
                     remote_cmd: None,
                     ssh_cmd: None,
-                    ssh_opts: vec![],
                 },
                 "costinm/ssh-mesh/ssh-mesh-2.cfs".into(),
             )
         );
         assert_eq!(
-            split_target_spec(
-                "costinm/ssh-mesh/ssh-mesh-2",
-                None,
-                Some("signer"),
-                None,
-                None,
-                vec![]
-            )
-            .unwrap(),
+            split_target_spec("costinm/ssh-mesh/ssh-mesh-2", None, Some("signer"), None).unwrap(),
             (
                 RemoteTarget::Ssh {
                     destination: "signer".into(),
                     port: None,
-                    remote_cas: None,
                     remote_cmd: None,
                     ssh_cmd: None,
-                    ssh_opts: vec![],
                 },
                 "costinm/ssh-mesh/ssh-mesh-2.cfs".into(),
             )
         );
         assert_eq!(
-            split_target_spec(
-                "builder/app",
-                None,
-                Some("signer"),
-                None,
-                None,
-                vec![]
-            )
-            .unwrap(),
+            split_target_spec("builder/app", None, Some("signer"), None).unwrap(),
             (
                 RemoteTarget::Ssh {
                     destination: "builder".into(),
                     port: None,
-                    remote_cas: None,
                     remote_cmd: None,
                     ssh_cmd: None,
-                    ssh_opts: vec![],
                 },
                 "app.cfs".into(),
             )
@@ -1510,10 +1336,7 @@ mod tests {
             parse_ctl_action(&s(&["umount", "app"])).unwrap(),
             CtlAction::Umount("app".into())
         );
-        assert_eq!(
-            parse_ctl_action(&s(&["unmount", "app"])).unwrap(),
-            CtlAction::Umount("app".into())
-        );
+        assert!(parse_ctl_action(&s(&["unmount", "app"])).is_err());
         assert_eq!(
             parse_ctl_action(&s(&["switch", "costinm/nix-composefs/nix-composefs"])).unwrap(),
             CtlAction::Switch("costinm/nix-composefs/nix-composefs".into())
@@ -1530,7 +1353,7 @@ mod tests {
 
         assert!(parse_ctl_action(&s(&[])).is_err());
         assert!(parse_ctl_action(&s(&["switch"])).is_err());
-        assert!(parse_ctl_action(&s(&["--unsigned", "app"])).is_err());
+        assert!(parse_ctl_action(&s(&["--unverified", "app"])).is_err());
         assert!(parse_ctl_action(&s(&["mount", "-v"])).is_err());
         assert!(parse_ctl_action(&s(&["mount-all", "extra"])).is_err());
         assert!(parse_ctl_action(&s(&["bogus", "app"])).is_err());

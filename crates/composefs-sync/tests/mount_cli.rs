@@ -1,7 +1,6 @@
 use std::fs;
 use std::process::Command;
 
-use base64::Engine;
 use composefs_sync::sign::{sign_ref_in_cas, SignOptions};
 use fs_verity::compute_verity_sha256 as compute_verity;
 use ed25519_dalek::SigningKey;
@@ -29,13 +28,11 @@ fn mount_and_umount_cli_validation_and_restricted_mode() {
 
     let signing = SigningKey::generate(&mut OsRng);
     let key_path = tmp.path().join("builder.key");
-    let pub_path = tmp.path().join("builder.pub");
     fs::write(&key_path, signing.to_bytes()).unwrap();
-    fs::write(
-        &pub_path,
-        base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes()),
-    )
-    .unwrap();
+    let pub_raw = signing.verifying_key().to_bytes();
+    let pub_id = cfs_sig::verify::public_key_id(&pub_raw);
+    fs::create_dir_all(cas.join("trust")).unwrap();
+    fs::write(cas.join("trust").join(&pub_id), pub_raw).unwrap();
     sign_ref_in_cas(
         &cas,
         "app.cfs",
@@ -54,7 +51,8 @@ fn mount_and_umount_cli_validation_and_restricted_mode() {
     // 1. Invalid image names rejected before touching filesystem.
     for bad in ["../bad", "a//b", "-flag", "a..b"] {
         let out = Command::new(cfs_sync_bin())
-            .args(["--cas", cas.to_str().unwrap(), "mount", "--", bad])
+            .env("CFS_CAS", &cas)
+            .args(["mount", "--", bad])
             .output()
             .unwrap();
         assert!(!out.status.success(), "expected mount {bad:?} to fail");
@@ -65,7 +63,8 @@ fn mount_and_umount_cli_validation_and_restricted_mode() {
         );
     }
     let too_deep = Command::new(cfs_sync_bin())
-        .args(["--cas", cas.to_str().unwrap(), "mount", "--", "a/b/c/d/e"])
+        .env("CFS_CAS", &cas)
+        .args(["mount", "--", "a/b/c/d/e"])
         .output()
         .unwrap();
     assert!(!too_deep.status.success());
@@ -83,15 +82,25 @@ fn mount_and_umount_cli_validation_and_restricted_mode() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // 3. --restricted rejects --unsigned both as flag and after `--`.
+    // 3. --restricted rejects --unverified both as flag and after `--`, and legacy flags fail.
     let out = Command::new(cfs_sync_bin())
-        .args(["mount", "--restricted", "--unsigned", "app"])
+        .args(["mount", "--restricted", "--unverified", "app"])
         .output()
         .unwrap();
     assert!(!out.status.success());
 
+    for bad_flags in [
+        vec!["mount", "--pub-key", "AAAA", "app"],
+        vec!["mount", "--cert", "/tmp/x", "app"],
+        vec!["mount", "--verify-db", "app"],
+        vec!["mount", "--unsigned", "app"],
+    ] {
+        let out = Command::new(cfs_sync_bin()).args(&bad_flags).output().unwrap();
+        assert!(!out.status.success(), "expected {bad_flags:?} to fail");
+    }
+
     let out = Command::new(cfs_sync_bin())
-        .args(["mount", "--restricted", "--", "--unsigned"])
+        .args(["mount", "--restricted", "--", "--unverified"])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -101,21 +110,21 @@ fn mount_and_umount_cli_validation_and_restricted_mode() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // 4. --cas <tmp> mount --restricted -- app rejected.
+    // 4. Removed `--cas` flag is rejected by CLI parsing.
     let out = Command::new(cfs_sync_bin())
         .args(["--cas", cas.to_str().unwrap(), "mount", "--restricted", "--", "app"])
         .output()
         .unwrap();
     assert!(!out.status.success());
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("--cas is disallowed with --restricted"),
+        String::from_utf8_lossy(&out.stderr).contains("unexpected argument '--cas'"),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // 5. CFS_UNSIGNED=1 and CFS_CAS=<tmp> are ignored under --restricted.
+    // 5. CFS_UNVERIFIED=1 and CFS_CAS=<tmp> are ignored under --restricted.
     let out = Command::new(cfs_sync_bin())
-        .env("CFS_UNSIGNED", "1")
+        .env("CFS_UNVERIFIED", "1")
         .env("CFS_CAS", &cas)
         .env("CFS_CONFIG", cas.join("nonexistent-cfg"))
         .args(["mount", "--restricted", "--", "unsigned"])
@@ -124,27 +133,19 @@ fn mount_and_umount_cli_validation_and_restricted_mode() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("no signing key configured for restricted mount")
+        stderr.contains("no signing key")
+            || stderr.contains("not found")
             || stderr.contains("/nix/var/cfs"),
-        "expected restricted mode to ignore CFS_UNSIGNED/CFS_CAS and use /nix/var/cfs, got: {stderr}"
+        "expected restricted mode to ignore CFS_UNVERIFIED/CFS_CAS and use /nix/var/cfs, got: {stderr}"
     );
     assert!(!stderr.contains(&cas.display().to_string()));
 
-    // 6. Unrestricted mount with wrong key / tampered signature / unsigned image fails
+    // 6. Unrestricted mount with missing key / tampered image fails
     // and does NOT create target mountpoint.
     let mnt_unverified = tmp.path().join("mnt-unverified");
-    let wrong_pub_b64 = base64::engine::general_purpose::STANDARD
-        .encode(SigningKey::generate(&mut OsRng).verifying_key().to_bytes());
     let out = Command::new(cfs_sync_bin())
-        .args([
-            "--cas",
-            cas.to_str().unwrap(),
-            "mount",
-            "--pub-key",
-            &wrong_pub_b64,
-            "app",
-            mnt_unverified.to_str().unwrap(),
-        ])
+        .env("CFS_CAS", &cas)
+        .args(["mount", "unsigned", mnt_unverified.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -154,18 +155,11 @@ fn mount_and_umount_cli_validation_and_restricted_mode() {
     );
 
     let mnt_tampered = tmp.path().join("mnt-tampered");
-    // Corrupt the EROFS blob behind `app.cfs` while keeping old `.sig`.
+    // Corrupt the EROFS blob behind `app.cfs` while keeping old .<key-id>.sig.
     fs::write(images.join(&hex_digest), b"tampered-erofs-image-bytes").unwrap();
     let out = Command::new(cfs_sync_bin())
-        .args([
-            "--cas",
-            cas.to_str().unwrap(),
-            "mount",
-            "--pub-key",
-            pub_path.to_str().unwrap(),
-            "app",
-            mnt_tampered.to_str().unwrap(),
-        ])
+        .env("CFS_CAS", &cas)
+        .args(["mount", "app", mnt_tampered.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -208,42 +202,45 @@ fn mount_and_umount_cli_validation_and_restricted_mode() {
         );
     }
 
-    // 9. `ctl --restricted --` validation and lockdown.
+    // 9. `ctl --` validation and lockdown (always restricted; `--restricted` removed).
     for args in [
-        vec!["ctl", "--restricted", "--", "--unsigned"],
-        vec!["ctl", "--restricted", "--", "switch"],
-        vec!["ctl", "--restricted", "--", "unknown-verb", "app"],
-        vec!["ctl", "--restricted", "--", "../bad"],
-        vec!["ctl", "--restricted", "--", "umount", "../bad"],
-        vec!["ctl", "--restricted", "--", "mount", "a/b/c/d/e"],
+        vec!["ctl", "--restricted", "--", "app"],
+        vec!["ctl", "--", "--unverified"],
+        vec!["ctl", "--", "switch"],
+        vec!["ctl", "--", "unknown-verb", "app"],
+        vec!["ctl", "--", "../bad"],
+        vec!["ctl", "--", "umount", "../bad"],
+        vec!["ctl", "--", "mount", "a/b/c/d/e"],
     ] {
         let out = Command::new(cfs_sync_bin()).args(&args).output().unwrap();
         assert!(!out.status.success(), "expected ctl {args:?} to fail");
     }
 
     let out = Command::new(cfs_sync_bin())
-        .args(["--cas", cas.to_str().unwrap(), "ctl", "--restricted", "--", "app"])
+        .args(["--cas", cas.to_str().unwrap(), "ctl", "--", "app"])
         .output()
         .unwrap();
     assert!(!out.status.success());
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("--cas is disallowed with --restricted"),
+        String::from_utf8_lossy(&out.stderr).contains("unexpected argument '--cas'"),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 
     let out = Command::new(cfs_sync_bin())
-        .env("CFS_UNSIGNED", "1")
+        .env("CFS_UNVERIFIED", "1")
         .env("CFS_CAS", &cas)
         .env("CFS_CONFIG", cas.join("nonexistent-cfg"))
-        .args(["ctl", "--restricted", "--", "unsigned"])
+        .args(["ctl", "--", "unsigned"])
         .output()
         .unwrap();
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("no signing key configured for restricted") || stderr.contains("/nix/var/cfs"),
-        "expected restricted ctl to ignore CFS_UNSIGNED/CFS_CAS and use /nix/var/cfs, got: {stderr}"
+        stderr.contains("no signing key")
+            || stderr.contains("not found")
+            || stderr.contains("/nix/var/cfs"),
+        "expected restricted ctl to ignore CFS_UNVERIFIED/CFS_CAS and use /nix/var/cfs, got: {stderr}"
     );
     assert!(!stderr.contains(&cas.display().to_string()));
 }

@@ -13,8 +13,7 @@ fn nix_cfs() -> PathBuf {
 
 fn run_nix_cfs(cas: &Path, args: &[&str]) -> Output {
     Command::new(nix_cfs())
-        .arg("--cas")
-        .arg(cas)
+        .env("CFS_CAS", cas)
         .args(args)
         .output()
         .expect("spawn nix-cfs")
@@ -80,9 +79,8 @@ fn pack_creates_reproducible_erofs_and_detects_opt_links() {
     // Sleep slightly or rely on normalized metadata with SOURCE_DATE_EPOCH=1700000000.
     let out1 = Command::new(nix_cfs())
         .env("SOURCE_DATE_EPOCH", "1700000000")
+        .env("CFS_CAS", &cas1)
         .args([
-            "--cas",
-            cas1.to_str().unwrap(),
             "pack",
             "costinm/tools/mytool",
             "--versioned",
@@ -102,9 +100,8 @@ fn pack_creates_reproducible_erofs_and_detects_opt_links() {
 
     let out2 = Command::new(nix_cfs())
         .env("SOURCE_DATE_EPOCH", "1700000000")
+        .env("CFS_CAS", &cas2)
         .args([
-            "--cas",
-            cas2.to_str().unwrap(),
             "pack",
             "costinm/tools/mytool",
             "--versioned",

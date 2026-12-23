@@ -567,17 +567,23 @@ fn try_reuse_local_digest(
         }
 
         drop(parent_fd);
+        let write_mode = if unsigned {
+            crate::store::ObjectWriteMode::VerifyDigestOnly
+        } else {
+            crate::store::ObjectWriteMode::SealVerity { require_verity }
+        };
         write_verified_native_object_with(
             native_root_fd,
             target,
             digest,
-            require_verity,
-            unsigned,
+            write_mode,
             |writer| {
                 if ioctl_ficlone(&writer.file, &cand_fd).is_ok() {
-                    let mut f = File::from(cand_fd);
-                    io::Seek::rewind(&mut f)?;
-                    io::copy(&mut f, &mut writer.hasher)?;
+                    if let Some(hasher) = &mut writer.hasher {
+                        let mut f = File::from(cand_fd);
+                        io::Seek::rewind(&mut f)?;
+                        io::copy(&mut f, hasher)?;
+                    }
                 } else {
                     let mut f = File::from(cand_fd);
                     io::Seek::rewind(&mut f)?;
@@ -642,16 +648,18 @@ pub fn prepare_native_objects(
 }
 
 /// Stream a verified object payload directly into a temporary file in its target native
-/// directory, set read-only permissions, enable kernel `fs-verity` (unless `unsigned`),
-/// and atomically publish via `renameat`.
+/// Stage a native-redirect file, optionally verify its digest and enable kernel `fs-verity`
+/// according to `mode`, set read-only permissions, and atomically publish via `renameat`.
 pub fn write_verified_native_object_with(
     native_root_fd: &OwnedFd,
     target: &NativeDigestTarget,
     expected: &[u8; 32],
-    require_verity: bool,
-    unsigned: bool,
+    mode: crate::store::ObjectWriteMode,
     fill: impl FnOnce(&mut HashingWriter) -> Result<()>,
 ) -> Result<()> {
+    let seal_verity = mode.seal_verity();
+    let require_verity = mode.require_verity();
+    let unsigned = !seal_verity;
     let (parent_fd, leaf_name) = ensure_parent_dir(native_root_fd, &target.canonical_rel)?;
     let expected_hex = hex::encode(expected);
     let tmp_name = next_tmp_name("cfs-tmp");
@@ -670,19 +678,21 @@ pub fn write_verified_native_object_with(
 
     let mut writer = HashingWriter {
         file: File::from(tmp_fd),
-        hasher: FsVerityHasher::<Sha256HashValue>::new(),
+        hasher: mode.verify_digest().then(FsVerityHasher::<Sha256HashValue>::new),
     };
     fill(&mut writer)
         .with_context(|| format!("receiving native object {:?}", target.canonical_rel))?;
 
-    let actual: [u8; 32] = writer.hasher.digest().into();
-    ensure!(
-        actual == *expected,
-        "fs-verity digest mismatch for {:?}: expected {}, got {}",
-        target.canonical_rel,
-        expected_hex,
-        hex::encode(actual)
-    );
+    if let Some(mut hasher) = writer.hasher.take() {
+        let actual: [u8; 32] = hasher.digest().into();
+        ensure!(
+            actual == *expected,
+            "fs-verity digest mismatch for {:?}: expected {}, got {}",
+            target.canonical_rel,
+            expected_hex,
+            hex::encode(actual)
+        );
+    }
 
     if !unsigned {
         writer

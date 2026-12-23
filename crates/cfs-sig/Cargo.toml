@@ -3,7 +3,7 @@ name = "cfs-sig"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Generic pure-Rust detached 32-byte digest signing and verification (Ed25519 .sig and RSA X.509 / UEFI db .db.sig)"
+description = "Pure-Rust detached 32-byte digest signing and verification (Ed25519 and RSA PKCS#1 v1.5 / SHA-256 X.509, .<key-id>.sig)"
 license = "MIT OR Apache-2.0"
 
 [features]

@@ -52,6 +52,32 @@ pub struct OpenedRef {
     pub bundle: RefBundle,
 }
 
+/// How downloaded CAS objects and EROFS images are verified and sealed on write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectWriteMode {
+    /// Verify userspace `fsverity-sha256-12` digest, `sync_all`, and enable kernel `fs-verity`.
+    SealVerity { require_verity: bool },
+    /// Verify userspace `fsverity-sha256-12` digest, skip `sync_all` and kernel `fs-verity`.
+    VerifyDigestOnly,
+    /// Skip userspace digest hashing, `sync_all`, and kernel `fs-verity` (zip/tar-like
+    /// streaming in unverified user mode over an authenticated transport).
+    Unchecked,
+}
+
+impl ObjectWriteMode {
+    pub fn seal_verity(self) -> bool {
+        matches!(self, Self::SealVerity { .. })
+    }
+
+    pub fn require_verity(self) -> bool {
+        matches!(self, Self::SealVerity { require_verity: true })
+    }
+
+    pub fn verify_digest(self) -> bool {
+        !matches!(self, Self::Unchecked)
+    }
+}
+
 /// Summary metadata for a ref discovered under `<cas>/images/refs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredRefEntry {
@@ -63,22 +89,20 @@ pub struct StoredRefEntry {
     pub sidecars: Vec<String>,
 }
 
-/// Validate a sidecar filename suffix against the protocol allowlist
-/// (`.sig`, `.db.sig`, and `.<16-hex>.db.sig`).
-pub fn is_valid_sidecar_suffix(suffix: &str) -> bool {
-    if matches!(suffix, ".sig" | ".db.sig") {
-        return true;
-    }
-    let Some(key_id) = suffix
-        .strip_prefix('.')
-        .and_then(|s| s.strip_suffix(".db.sig"))
-    else {
-        return false;
-    };
-    key_id.len() == 16
+/// Parse a keyed detached signature suffix `.<16-hex-key-id>.sig`, returning `<key-id>`.
+pub fn parse_keyed_sig_suffix(suffix: &str) -> Option<&str> {
+    let key_id = suffix.strip_prefix('.')?.strip_suffix(".sig")?;
+    (key_id.len() == 16
         && key_id
             .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then_some(key_id)
+}
+
+/// Validate a detached signature filename suffix against the protocol allowlist
+/// (`<16-hex-key-id>.sig` prefixed by `.`).
+pub fn is_valid_sidecar_suffix(suffix: &str) -> bool {
+    parse_keyed_sig_suffix(suffix).is_some()
 }
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -108,13 +132,19 @@ impl RefBundle {
     }
 
     pub fn from_payload(payload: RefPayload) -> Result<Self> {
-        let actual = compute_verity(&payload.erofs);
-        ensure!(
-            actual == payload.erofs_digest,
-            "EROFS fs-verity digest mismatch: expected {}, got {}",
-            hex::encode(payload.erofs_digest),
-            hex::encode(actual)
-        );
+        Self::from_payload_with_verify(payload, true)
+    }
+
+    pub fn from_payload_with_verify(payload: RefPayload, verify_digest: bool) -> Result<Self> {
+        if verify_digest {
+            let actual = compute_verity(&payload.erofs);
+            ensure!(
+                actual == payload.erofs_digest,
+                "EROFS fs-verity digest mismatch: expected {}, got {}",
+                hex::encode(payload.erofs_digest),
+                hex::encode(actual)
+            );
+        }
         Ok(Self {
             digest: payload.erofs_digest,
             erofs: payload.erofs,
@@ -589,34 +619,35 @@ impl CasStore {
         Ok(None)
     }
 
-    /// Stream an uncompressed payload from `reader` (e.g. an OCI tar entry) into `<cas>/objects`,
-    /// verifying its `fsverity-sha256-12` digest matches `expected`.
+    /// Stream an uncompressed payload from `reader` (e.g. an OCI tar entry) into `<cas>/objects`
+    /// using the requested `ObjectWriteMode`.
     ///
     /// Returns `true` if newly written, `false` if an identical object already existed.
     pub fn write_verified_object_from_reader(
         &self,
         expected: &[u8; 32],
         reader: &mut (impl Read + ?Sized),
-        require_verity: bool,
-        unsigned: bool,
+        mode: ObjectWriteMode,
     ) -> Result<bool> {
-        self.write_verified_object_with(expected, require_verity, unsigned, |writer| {
+        self.write_verified_object_with(expected, mode, |writer| {
             io::copy(reader, writer)?;
             Ok(())
         })
     }
 
-    /// Stage, hash, verify, enable fs-verity (unless `unsigned`), and atomically
+    /// Stage, optionally hash/verify and enable fs-verity according to `mode`, and atomically
     /// publish a CAS object populated by `fill`.
     ///
     /// Returns `true` if newly written, `false` if an identical object already existed.
     pub fn write_verified_object_with(
         &self,
         expected: &[u8; 32],
-        require_verity: bool,
-        unsigned: bool,
+        mode: ObjectWriteMode,
         fill: impl FnOnce(&mut HashingWriter) -> Result<()>,
     ) -> Result<bool> {
+        let seal_verity = mode.seal_verity();
+        let require_verity = mode.require_verity();
+        let unsigned = !seal_verity;
         let rel = digest_to_object_pathname(expected);
         let expected_hex = hex::encode(expected);
         let (dir_name, file_name) = rel
@@ -691,17 +722,19 @@ impl CasStore {
 
         let mut writer = HashingWriter {
             file: File::from(tmp_fd),
-            hasher: FsVerityHasher::<Sha256HashValue>::new(),
+            hasher: mode.verify_digest().then(FsVerityHasher::<Sha256HashValue>::new),
         };
         fill(&mut writer).with_context(|| format!("receiving CAS object {rel}"))?;
 
-        let actual: [u8; 32] = writer.hasher.digest().into();
-        ensure!(
-            actual == *expected,
-            "fs-verity digest mismatch for {rel}: expected {}, got {}",
-            expected_hex,
-            hex::encode(actual)
-        );
+        if let Some(mut hasher) = writer.hasher.take() {
+            let actual: [u8; 32] = hasher.digest().into();
+            ensure!(
+                actual == *expected,
+                "fs-verity digest mismatch for {rel}: expected {}, got {}",
+                expected_hex,
+                hex::encode(actual)
+            );
+        }
 
         // Skipping `sync_all()` + kernel `FS_IOC_ENABLE_VERITY` in `--unsigned` mode
         // dramatically cuts small-object write overhead while still verifying wire digests
@@ -831,17 +864,21 @@ impl CasStore {
         &self,
         ref_name: &str,
         bundle: &RefBundle,
-        require_verity: bool,
-        unsigned: bool,
+        mode: ObjectWriteMode,
     ) -> Result<()> {
+        let seal_verity = mode.seal_verity();
+        let require_verity = mode.require_verity();
+        let unsigned = !seal_verity;
         let parts = validate_ref_name(ref_name)?;
-        let actual = compute_verity(&bundle.erofs);
-        ensure!(
-            actual == bundle.digest,
-            "EROFS fs-verity mismatch before commit: expected {}, got {}",
-            hex::encode(bundle.digest),
-            hex::encode(actual)
-        );
+        if mode.verify_digest() {
+            let actual = compute_verity(&bundle.erofs);
+            ensure!(
+                actual == bundle.digest,
+                "EROFS fs-verity mismatch before commit: expected {}, got {}",
+                hex::encode(bundle.digest),
+                hex::encode(actual)
+            );
+        }
 
         let hex = hex::encode(bundle.digest);
         let images_fd = openat(
@@ -930,50 +967,14 @@ impl CasStore {
         drop(cleanup);
 
         let refs_dir = self.root.join("images/refs");
-        let ref_parent_rel = Path::new(ref_name)
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty());
-        let parent_dir_path = match ref_parent_rel {
-            Some(parent) => {
-                let p = refs_dir.join(parent);
-                fs::create_dir_all(&p)
-                    .with_context(|| format!("creating images/refs/{}", parent.display()))?;
-                p
-            }
-            None => refs_dir.clone(),
-        };
-        let leaf = Path::new(ref_name)
-            .file_name()
-            .expect("validated ref has leaf name");
-        let leaf_str = leaf
-            .to_str()
-            .context("validated ref leaf is not UTF-8")?;
-
-        let write_sidecar = |suffix: &str, data: &[u8]| -> Result<()> {
-            let target_path = parent_dir_path.join(format!("{leaf_str}{suffix}"));
-            cfs_sig::sign::write_atomic_mode_sync(&target_path, data, 0o444, !unsigned)
-                .with_context(|| format!("writing sidecar {:?}", target_path))?;
-            Ok(())
-        };
-
-        for sc in &bundle.sidecars {
-            ensure!(
-                is_valid_sidecar_suffix(&sc.suffix),
-                "refusing invalid sidecar suffix {:?}",
-                sc.suffix
-            );
-            write_sidecar(&sc.suffix, &sc.data)?;
-        }
-
-        let parent_fd = open(
-            &parent_dir_path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .with_context(|| format!("opening {:?}", parent_dir_path))?;
-        let ref_target = format!("{}{hex}", "../".repeat(parts.len()));
-        replace_symlinkat(Path::new(&ref_target), &parent_fd, Path::new(leaf))
-            .with_context(|| format!("linking images/refs/{ref_name}"))?;
+        let parent_fd = publish_ref_and_sidecars(
+            &refs_dir,
+            ref_name,
+            parts.len(),
+            &hex,
+            &bundle.sidecars,
+            !unsigned,
+        )?;
 
         if !unsigned {
             File::from(parent_fd).sync_all()?;
@@ -982,25 +983,26 @@ impl CasStore {
         Ok(())
     }
 
-    /// Store the verified EROFS blob, `images/<digest>`, sidecars, and atomically
+    /// Store the EROFS blob, `images/<digest>`, detached signatures, and atomically
     /// update `images/refs/<ref_name>`.
     pub fn commit_ref_and_sidecars(
         &self,
         ref_name: &str,
         bundle: &RefBundle,
-        require_verity: bool,
-        unsigned: bool,
+        mode: ObjectWriteMode,
     ) -> Result<()> {
         let parts = validate_ref_name(ref_name)?;
-        let actual = compute_verity(&bundle.erofs);
-        ensure!(
-            actual == bundle.digest,
-            "EROFS fs-verity mismatch before commit: expected {}, got {}",
-            hex::encode(bundle.digest),
-            hex::encode(actual)
-        );
+        if mode.verify_digest() {
+            let actual = compute_verity(&bundle.erofs);
+            ensure!(
+                actual == bundle.digest,
+                "EROFS fs-verity mismatch before commit: expected {}, got {}",
+                hex::encode(bundle.digest),
+                hex::encode(actual)
+            );
+        }
 
-        self.write_verified_object_with(&bundle.digest, require_verity, unsigned, |writer| {
+        self.write_verified_object_with(&bundle.digest, mode, |writer| {
             writer.write_all(&bundle.erofs)?;
             Ok(())
         })?;
@@ -1018,50 +1020,100 @@ impl CasStore {
             .with_context(|| format!("linking images/{hex}"))?;
 
         let refs_dir = self.root.join("images/refs");
-        let ref_parent_rel = Path::new(ref_name)
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty());
-        let parent_dir_path = match ref_parent_rel {
-            Some(parent) => {
-                let p = refs_dir.join(parent);
-                fs::create_dir_all(&p)
-                    .with_context(|| format!("creating images/refs/{}", parent.display()))?;
-                p
-            }
-            None => refs_dir.clone(),
-        };
-        let leaf = Path::new(ref_name)
-            .file_name()
-            .expect("validated ref has leaf name");
-        let leaf_str = leaf
-            .to_str()
-            .context("validated ref leaf is not UTF-8")?;
+        let parent_fd = publish_ref_and_sidecars(
+            &refs_dir,
+            ref_name,
+            parts.len(),
+            &hex,
+            &bundle.sidecars,
+            mode.seal_verity(),
+        )?;
 
-        for sc in &bundle.sidecars {
-            ensure!(
-                is_valid_sidecar_suffix(&sc.suffix),
-                "refusing invalid sidecar suffix {:?}",
-                sc.suffix
-            );
-            let target_path = parent_dir_path.join(format!("{leaf_str}{}", sc.suffix));
-            cfs_sig::sign::write_atomic_mode_sync(&target_path, &sc.data, 0o444, !unsigned)
-                .with_context(|| format!("writing sidecar {:?}", target_path))?;
+        if mode.seal_verity() {
+            File::from(parent_fd).sync_all()?;
+            File::from(images_fd).sync_all()?;
         }
-
-        let parent_fd = open(
-            &parent_dir_path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .with_context(|| format!("opening {:?}", parent_dir_path))?;
-        let ref_target = format!("{}{hex}", "../".repeat(parts.len()));
-        replace_symlinkat(Path::new(&ref_target), &parent_fd, Path::new(leaf))
-            .with_context(|| format!("linking images/refs/{ref_name}"))?;
-
-        File::from(parent_fd).sync_all()?;
-        File::from(images_fd).sync_all()?;
         Ok(())
     }
+}
+
+fn publish_ref_and_sidecars(
+    refs_dir: &Path,
+    ref_name: &str,
+    parts_len: usize,
+    hex: &str,
+    sidecars: &[Sidecar],
+    sync_sidecars: bool,
+) -> Result<OwnedFd> {
+    let mut keep_suffixes = HashSet::with_capacity(sidecars.len());
+    for sc in sidecars {
+        ensure!(
+            is_valid_sidecar_suffix(&sc.suffix),
+            "refusing invalid sidecar suffix {:?}",
+            sc.suffix
+        );
+        keep_suffixes.insert(sc.suffix.as_str());
+    }
+
+    let ref_parent_rel = Path::new(ref_name)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty());
+    let parent_dir_path = match ref_parent_rel {
+        Some(parent) => {
+            let p = refs_dir.join(parent);
+            fs::create_dir_all(&p)
+                .with_context(|| format!("creating images/refs/{}", parent.display()))?;
+            p
+        }
+        None => refs_dir.to_path_buf(),
+    };
+    let leaf = Path::new(ref_name)
+        .file_name()
+        .expect("validated ref has leaf name");
+    let leaf_str = leaf
+        .to_str()
+        .context("validated ref leaf is not UTF-8")?;
+
+    for sc in sidecars {
+        let target_path = parent_dir_path.join(format!("{leaf_str}{}", sc.suffix));
+        cfs_sig::sign::write_atomic_mode_sync(&target_path, &sc.data, 0o444, sync_sidecars)
+            .with_context(|| format!("writing sidecar {:?}", target_path))?;
+    }
+
+    for entry in fs::read_dir(&parent_dir_path)
+        .with_context(|| format!("reading {:?}", parent_dir_path))?
+    {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(suffix) = name_str.strip_prefix(leaf_str) else {
+            continue;
+        };
+        if cfs_sig::sign::is_recognized_sig_suffix(suffix) && !keep_suffixes.contains(suffix) {
+            let path = entry.path();
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("removing stale signature {:?}", path));
+                }
+            }
+        }
+    }
+
+    let parent_fd = open(
+        &parent_dir_path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("opening {:?}", parent_dir_path))?;
+    let ref_target = format!("{}{hex}", "../".repeat(parts_len));
+    replace_symlinkat(Path::new(&ref_target), &parent_fd, Path::new(leaf))
+        .with_context(|| format!("linking images/refs/{ref_name}"))?;
+
+    Ok(parent_fd)
 }
 
 fn collect_ref_paths_recursive(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<()> {
@@ -1172,13 +1224,15 @@ fn collect_sidecars_in_dir(
 
 pub struct HashingWriter {
     pub file: File,
-    pub hasher: FsVerityHasher<Sha256HashValue>,
+    pub hasher: Option<FsVerityHasher<Sha256HashValue>>,
 }
 
 impl Write for HashingWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.file.write_all(buf)?;
-        self.hasher.write_all(buf)?;
+        if let Some(hasher) = &mut self.hasher {
+            hasher.write_all(buf)?;
+        }
         Ok(buf.len())
     }
 
@@ -1339,4 +1393,141 @@ fn open_source_regular_verified(path: &Path, expected_digest: &[u8; 32]) -> Resu
     }
     let size = u64::try_from(st.st_size).context("negative source file size")?;
     Ok(Some((File::from(fd), size)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verify::{verify_bundle, VerifyConfig};
+    use cfs_sig::sign::sign_ed25519_digest;
+    use cfs_sig::verify::public_key_id;
+    use ed25519_dalek::SigningKey;
+    use rand::rngs::OsRng;
+
+    fn ordered_ed25519_pair() -> ((SigningKey, String), (SigningKey, String)) {
+        let a = SigningKey::generate(&mut OsRng);
+        let a_id = public_key_id(a.verifying_key().as_bytes());
+        let b = SigningKey::generate(&mut OsRng);
+        let b_id = public_key_id(b.verifying_key().as_bytes());
+        if a_id < b_id {
+            ((a, a_id), (b, b_id))
+        } else {
+            ((b, b_id), (a, a_id))
+        }
+    }
+
+    fn signed_bundle(data: &[u8], key: Option<(&SigningKey, &str)>) -> RefBundle {
+        let digest = compute_verity(data);
+        let sidecars = match key {
+            Some((sk, kid)) => vec![Sidecar {
+                suffix: format!(".{kid}.sig"),
+                data: sign_ed25519_digest(&digest, sk).to_vec(),
+            }],
+            None => Vec::new(),
+        };
+        RefBundle {
+            digest,
+            erofs: data.to_vec(),
+            sidecars,
+        }
+    }
+
+    fn assert_commit_replaces_stale_sigs(native: bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = tmp.path().join("cas");
+        let store = CasStore::open_or_create(&cas).unwrap();
+        let trust_dir = cas.join("trust");
+        fs::create_dir_all(&trust_dir).unwrap();
+
+        let ((old_key, old_id), (new_key, new_id)) = ordered_ed25519_pair();
+        assert!(old_id < new_id);
+        fs::write(trust_dir.join(&old_id), old_key.verifying_key().to_bytes()).unwrap();
+        fs::write(trust_dir.join(&new_id), new_key.verifying_key().to_bytes()).unwrap();
+
+        let commit = |bundle: &RefBundle| {
+            if native {
+                store
+                    .commit_ref_native("app.cfs", bundle, ObjectWriteMode::VerifyDigestOnly)
+                    .unwrap();
+            } else {
+                store
+                    .commit_ref_and_sidecars("app.cfs", bundle, ObjectWriteMode::VerifyDigestOnly)
+                    .unwrap();
+            }
+        };
+
+        // v1 signed by old_key (which sorts lexicographically before new_key).
+        let v1 = signed_bundle(b"image-v1", Some((&old_key, &old_id)));
+        commit(&v1);
+
+        let sibling_sig = cas.join(format!("images/refs/app.cfs.debug.cfs.{old_id}.sig"));
+        fs::write(&sibling_sig, b"sibling-sig").unwrap();
+
+        // v2 signed only by new_key must drop old_key's stale signature and verify cleanly.
+        let v2 = signed_bundle(b"image-v2", Some((&new_key, &new_id)));
+        commit(&v2);
+
+        let old_sig_path = cas.join(format!("images/refs/app.cfs.{old_id}.sig"));
+        let new_sig_path = cas.join(format!("images/refs/app.cfs.{new_id}.sig"));
+        assert!(!old_sig_path.exists(), "stale sig should be removed (native={native})");
+        assert!(new_sig_path.exists(), "new sig should exist (native={native})");
+        assert!(sibling_sig.exists(), "sibling ref sig must be preserved");
+
+        let read_v2 = store.read_ref_bundle("app.cfs").unwrap().unwrap();
+        verify_bundle(&VerifyConfig::for_dir(&trust_dir), &read_v2).unwrap();
+
+        // v3 committed with no signatures must remove v2's detached signature.
+        let v3 = signed_bundle(b"image-v3", None);
+        commit(&v3);
+        assert!(
+            !new_sig_path.exists(),
+            "previous sig should be removed when committing unsigned ref (native={native})"
+        );
+    }
+
+    #[test]
+    fn commit_ref_and_sidecars_removes_superseded_sigs() {
+        assert_commit_replaces_stale_sigs(false);
+    }
+
+    #[test]
+    fn commit_ref_native_removes_superseded_sigs() {
+        assert_commit_replaces_stale_sigs(true);
+    }
+
+    #[test]
+    fn write_object_unchecked_skips_hashing_while_verify_digest_only_checks_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = tmp.path().join("cas");
+        let store = CasStore::open_or_create(&cas).unwrap();
+
+        let expected = compute_verity(b"expected-payload");
+        let mismatched = b"different-payload";
+
+        let err = store
+            .write_verified_object_from_reader(
+                &expected,
+                &mut mismatched.as_slice(),
+                ObjectWriteMode::VerifyDigestOnly,
+            )
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("digest mismatch"), "{err:#}");
+        let obj_path = cas.join("objects").join(digest_to_object_pathname(&expected));
+        assert!(!obj_path.exists());
+
+        let wrote = store
+            .write_verified_object_from_reader(
+                &expected,
+                &mut mismatched.as_slice(),
+                ObjectWriteMode::Unchecked,
+            )
+            .unwrap();
+        assert!(wrote);
+        assert_eq!(fs::read(&obj_path).unwrap(), mismatched);
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&obj_path).unwrap().permissions())
+                & 0o777,
+            0o444
+        );
+    }
 }

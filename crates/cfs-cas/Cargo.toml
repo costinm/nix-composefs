@@ -24,4 +24,6 @@ rustix = { version = "1", default-features = false, features = ["fs", "process",
 [dev-dependencies]
 ed25519-dalek = { version = "2", features = ["std", "rand_core"] }
 rand = "0.8"
+rsa = { version = "0.9.6", default-features = false }
 tempfile = "3"
+x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }

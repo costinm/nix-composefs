@@ -1,6 +1,6 @@
 # A/B Versioned Upgrades (Optional)
 
-Regular builds and signing work with unversioned refs (`app.cfs`). For atomic `stable`/`next` upgrades on workers, use `pull --next` and a restricted mount service unit running `cfs-sync ctl --restricted` (not interactive `sudo`).
+Regular builds and signing work with unversioned refs (`app.cfs`). For atomic `stable`/`next` upgrades on workers, use `pull --next` and a restricted mount service unit running `cfs-sync ctl --` (not interactive `sudo`).
 
 ## 1. Worker A/B Flow
 
@@ -11,9 +11,9 @@ Builders and signers continue publishing unversioned `app.cfs`. On the worker, `
 cfs-sync pull --next app              # or: cfs-oci pull --next app
 ```
 
-The locked-down mount unit (e.g. [etc/mesh-init/cfs-mount.toml](../etc/mesh-init/cfs-mount.toml), running `cfs-sync ctl --restricted --` with `CAP_SYS_ADMIN`, `CAP_DAC_OVERRIDE`, `CAP_FOWNER`, or an equivalent `systemd` unit) executes the privileged slot verbs:
+The locked-down mount unit (e.g. [etc/mesh-init/cfs-mount.toml](../etc/mesh-init/cfs-mount.toml), running `cfs-sync ctl --` with `CAP_SYS_ADMIN`, `CAP_DAC_OVERRIDE`, `CAP_FOWNER`, or an equivalent `systemd` unit) executes the privileged slot verbs:
 
-| Step | Restricted service args (`cfs-sync ctl --restricted -- ...`) | Effect |
+| Step | Restricted service args (`cfs-sync ctl -- ...`) | Effect |
 | --- | --- | --- |
 | Switch | `switch app` | Verifies `-next`, saves prior active in `-stable`, mounts idempotently, flips `/mnt/app` (and `/opt/<NAME>` if `opt/` is present); restart `app` |
 | Rollback | `rollback app` | Reverts active (and `/opt/<NAME>`) back to `-stable`, keeping `-next` mounted for inspection; restart `app` |
@@ -33,9 +33,9 @@ nix-cfs checkout --opt --prune app
 ```text
 /nix/var/cfs/images/refs/
   app-1.cfs              -> ../<hex1>
-  app-1.cfs.sig
+  app-1.cfs.<key-id>.sig
   app-2.cfs              -> ../<hex2>
-  app-2.cfs.sig
+  app-2.cfs.<key-id>.sig
   app.cfs                -> app-2.cfs   # active
   app-stable.cfs         -> app-1.cfs   # rollback target
   app-next.cfs           -> app-2.cfs   # staged target

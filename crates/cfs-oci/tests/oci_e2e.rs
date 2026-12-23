@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use base64::Engine;
-use cfs_cas::config::{ensure_default_config, CfsConfig};
+use cfs_cas::config::ensure_default_config;
 use cfs_cas::sign::{ensure_builder_keypair, sign_ref_in_cas, SignOptions};
 use nix_composefs::build::{build_source_dir, BuildMode, BuildOptions};
 use nix_composefs::checkout::{checkout, CheckoutOptions};
@@ -75,8 +75,7 @@ impl XinetdOciServer {
                         let fd_in = OwnedFd::from(stream);
                         let fd_out = OwnedFd::from(out_stream);
                         let child = Command::new(CFS_OCI)
-                            .args(["--cas"])
-                            .arg(&cas)
+                            .env("CFS_CAS", &cas)
                             .arg("serve")
                             .stdin(Stdio::from(fd_in))
                             .stdout(Stdio::from(fd_out))
@@ -172,8 +171,7 @@ fn cfs_oci_serve_xinetd_stdio_and_concurrent_pulls() {
     )
     .unwrap();
     let _ = ensure_default_config(&src_cas, &Default::default()).unwrap();
-    let cfg = CfsConfig::load_for_cas(&src_cas).unwrap();
-    let (priv_key, _) = ensure_builder_keypair(&src_cas, &cfg).unwrap();
+    let (priv_key, _) = ensure_builder_keypair(&src_cas).unwrap();
     sign_ref_in_cas(
         &src_cas,
         "app.cfs",
@@ -186,27 +184,26 @@ fn cfs_oci_serve_xinetd_stdio_and_concurrent_pulls() {
 
     let srv = XinetdOciServer::spawn(&src_cas);
     let addr = srv.addr();
-    let pub_key_path = src_cas.join("builder.pub");
+    let pub_key_text = fs::read_to_string(src_cas.join("builder.pub")).unwrap();
+    let pub_id = cfs_sig::verify::ed25519_key_id_from_b64(&pub_key_text).unwrap();
+    fs::create_dir_all(dst_cas.join("trust")).unwrap();
+    fs::write(dst_cas.join("trust").join(&pub_id), &pub_key_text).unwrap();
+    fs::create_dir_all(dst_cas_2.join("trust")).unwrap();
+    fs::write(dst_cas_2.join("trust").join(&pub_id), &pub_key_text).unwrap();
     let remote_url = format!("http://{addr}/cfs/app");
 
     // Two concurrent pulls hitting a cold OCI cache simultaneously verify xinetd
     // stdio serving and short-lived cache publication locks.
     let pull1 = Command::new(CFS_OCI)
-        .args(["--cas"])
-        .arg(&dst_cas)
-        .args(["pull", "--pub-key"])
-        .arg(&pub_key_path)
-        .arg(&remote_url)
+        .env("CFS_CAS", &dst_cas)
+        .args(["pull", &remote_url])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let pull2 = Command::new(CFS_OCI)
-        .args(["--cas"])
-        .arg(&dst_cas_2)
-        .args(["pull", "--pub-key"])
-        .arg(&pub_key_path)
-        .arg(&remote_url)
+        .env("CFS_CAS", &dst_cas_2)
+        .args(["pull", &remote_url])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -234,6 +231,7 @@ fn cfs_oci_serve_xinetd_stdio_and_concurrent_pulls() {
             dest: out_dir.clone(),
             subpath: None,
             require_verity: false,
+            skip_verity: false,
             register_nix_db: false,
             force: false,
             print_nix_db: false,
@@ -277,8 +275,7 @@ fn oci_serve_and_native_pull_virtual_objects() {
     .unwrap();
     assert_eq!(count_files_under(&builder_cas.join("objects")), 0);
 
-    let cfg_b = CfsConfig::load_for_cas(&builder_cas).unwrap();
-    let (priv_key, pub_b64) = ensure_builder_keypair(&builder_cas, &cfg_b).unwrap();
+    let (priv_key, pub_b64) = ensure_builder_keypair(&builder_cas).unwrap();
     sign_ref_in_cas(
         &builder_cas,
         "oci-pkg.cfs",
@@ -291,13 +288,14 @@ fn oci_serve_and_native_pull_virtual_objects() {
 
     let oci_srv = XinetdOciServer::spawn(&builder_cas);
     let oci_addr = oci_srv.addr();
+    let pub_id = cfs_sig::verify::ed25519_key_id_from_b64(&pub_b64).unwrap();
+    fs::create_dir_all(worker_cas.join("trust")).unwrap();
+    fs::write(worker_cas.join("trust").join(&pub_id), &pub_b64).unwrap();
 
     let pull_out = Command::new(CFS_OCI)
-        .args(["--cas"])
-        .arg(&worker_cas)
+        .env("CFS_CAS", &worker_cas)
         .args(["pull", "--native"])
         .arg(&worker_data)
-        .args(["--pub-key", &pub_b64])
         .arg(format!("http://{oci_addr}/cfs/oci-pkg"))
         .output()
         .unwrap();
@@ -412,29 +410,9 @@ fn builder_signer_worker_oci_pull_and_checkout() {
 
     let keys_dir = root.join("signer-keys");
     fs::create_dir_all(&keys_dir).unwrap();
-    fs::write(keys_dir.join("db.key"), &key_pem).unwrap();
-    fs::write(keys_dir.join("db.crt"), &cert_pem).unwrap();
-
-    const EFI_CERT_X509_GUID: [u8; 16] = [
-        0xa1, 0x59, 0xc0, 0xa5, 0xe4, 0x94, 0xa7, 0x4a, 0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b,
-        0xf0, 0x72,
-    ];
-    let sig_size = (16 + cert_der.len()) as u32;
-    let list_size = 28 + sig_size;
-    let mut efi_var = vec![6, 0, 0, 0];
-    efi_var.extend_from_slice(&EFI_CERT_X509_GUID);
-    efi_var.extend_from_slice(&list_size.to_le_bytes());
-    efi_var.extend_from_slice(&0u32.to_le_bytes());
-    efi_var.extend_from_slice(&sig_size.to_le_bytes());
-    efi_var.extend_from_slice(&[0u8; 16]);
-    efi_var.extend_from_slice(&cert_der);
-    let efi_dir = root.join("efivars");
-    fs::create_dir_all(&efi_dir).unwrap();
-    fs::write(
-        efi_dir.join("db-d719b2cb-3d3a-4596-a3bc-dad00e67656f"),
-        &efi_var,
-    )
-    .unwrap();
+    fs::write(keys_dir.join("rsa.key"), &key_pem).unwrap();
+    fs::write(keys_dir.join("rsa.crt"), &cert_pem).unwrap();
+    let key_id = cfs_sig::verify::parse_x509_der(&cert_der).unwrap().key_id;
 
     sign_ref_in_cas(
         &signer_cas,
@@ -450,19 +428,16 @@ fn builder_signer_worker_oci_pull_and_checkout() {
     let oci_srv = XinetdOciServer::spawn(&signer_cas);
     let oci_addr = oci_srv.addr();
 
-    fs::create_dir_all(&oci_worker_cas).unwrap();
+    fs::create_dir_all(oci_worker_cas.join("trust")).unwrap();
+    fs::write(oci_worker_cas.join("trust").join(&key_id), &cert_pem).unwrap();
     fs::write(
-        oci_worker_cas.join("config"),
-        format!(
-            "remote = http://{oci_addr}/cfs\nverify_db = true\nefi_path = {}\n",
-            efi_dir.display()
-        ),
+        oci_worker_cas.join("worker.conf"),
+        format!("remote = http://{oci_addr}/cfs\n"),
     )
     .unwrap();
 
     let pull_out = Command::new(CFS_OCI)
-        .args(["--cas"])
-        .arg(&oci_worker_cas)
+        .env("CFS_CAS", &oci_worker_cas)
         .args(["pull", "app"])
         .output()
         .unwrap();
@@ -481,6 +456,7 @@ fn builder_signer_worker_oci_pull_and_checkout() {
         dest: checkout_dir.clone(),
         subpath: None,
         require_verity: false,
+        skip_verity: false,
         register_nix_db: false,
         force: false,
         print_nix_db: false,
@@ -489,4 +465,16 @@ fn builder_signer_worker_oci_pull_and_checkout() {
     .unwrap();
     assert_eq!(fs::read(checkout_dir.join("bin/hello")).unwrap(), payload_bin);
     assert_eq!(fs::read(checkout_dir.join("VERSION")).unwrap(), b"1.0\n");
+
+    for legacy_args in [
+        vec!["prune-oci-cache", "--keep-releases", "1"],
+        vec!["serve", "--stdio"],
+        vec!["serve", "--cache-dir", "/tmp/cache"],
+        vec!["pull", "--verify-existing", "http://127.0.0.1:1/cfs/app"],
+    ] {
+        assert!(
+            !Command::new(CFS_OCI).args(&legacy_args).output().unwrap().status.success(),
+            "legacy cfs-oci args should be rejected: {legacy_args:?}"
+        );
+    }
 }

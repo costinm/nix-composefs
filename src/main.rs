@@ -10,10 +10,12 @@ use anyhow::{bail, ensure, Context, Result};
 use clap::{ArgAction, Args, Parser, Subcommand};
 
 use cfs_cas::config::{
-    ensure_default_config, env_bool, normalize_ref_name, resolve_cas_dir, CfsConfig,
-    InitConfigOverrides,
+    ensure_default_config_for_mode, normalize_ref_name, resolve_cas, InitConfigOverrides,
+    DEFAULT_TRUST_DIR_NAME,
 };
-use cfs_cas::sign::{ensure_builder_keypair, sign_ref_in_cas, SignOptions};
+use cfs_cas::sign::{
+    ed25519_key_id_from_b64, ensure_builder_keypair, sign_ref_in_cas, SignOptions,
+};
 use cfs_cas::slots::{
     next_version_ref, parse_app_ref, parse_versioned_ref, set_active_ref_alias, AppRef,
 };
@@ -31,17 +33,13 @@ use nix_composefs::store::{read_completion, read_completion_reader, StorePath};
 #[derive(Parser)]
 #[command(name = "nix-cfs", version, about)]
 struct Cli {
-    /// Composefs repository root (default: $CFS_CAS or /nix/var/cfs).
-    #[arg(long, global = true)]
-    cas: Option<PathBuf>,
-
     #[command(subcommand)]
     command: Commands,
 }
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Initialize `/nix/var/cfs`, default `/nix/var/cfs/config`, and a builder keypair.
+    /// Initialize the CAS directory, default config, and a builder keypair.
     Init(InitArgs),
     /// Build a composefs EROFS image from a Nix closure or source directory.
     Build(BuildArgs),
@@ -67,21 +65,9 @@ enum Commands {
 
 #[derive(Args)]
 struct InitArgs {
-    /// Pre-populate `remote = <REMOTE>` in a newly created config file.
+    /// Pre-populate `remote = <REMOTE>` in a newly created worker config file.
     #[arg(long)]
     remote: Option<String>,
-
-    /// Pre-populate `pub_key = <KEY_OR_PATH>` in a newly created config (repeatable).
-    #[arg(long = "pub-key", value_name = "KEY_OR_PATH", action = ArgAction::Append)]
-    pub_keys: Vec<String>,
-
-    /// Pre-populate `cert = <PATH>` in a newly created config (repeatable).
-    #[arg(long = "cert", value_name = "PATH", action = ArgAction::Append)]
-    certs: Vec<PathBuf>,
-
-    /// Pre-populate `sign_keys = <DIR>` in a newly created config.
-    #[arg(long)]
-    sign_keys: Option<PathBuf>,
 
     /// Skip generating `<cas>/keys/builder.key` and `<cas>/builder.pub`.
     #[arg(long)]
@@ -91,7 +77,7 @@ struct InitArgs {
 #[derive(Args)]
 struct TargetSourceArgs {
     /// Store path, symlink (e.g. `target/app`), or directory tree to pack into `<TARGET>.cfs`.
-    #[arg(value_name = "TARGET", conflicts_with_all = ["paths", "source"])]
+    #[arg(value_name = "TARGET", conflicts_with = "paths")]
     target: Option<PathBuf>,
 
     /// Name of the composefs image reference created in `<cas>/images/refs` (default: `<TARGET>.cfs`).
@@ -107,24 +93,12 @@ struct TargetSourceArgs {
     store: PathBuf,
 
     /// Completion file, or - for standard input (default: -).
-    #[arg(long, conflicts_with = "source")]
-    paths: Option<PathBuf>,
-
-    /// Pack an arbitrary source directory instead of a Nix closure completion.
-    #[arg(long, conflicts_with = "paths")]
-    source: Option<PathBuf>,
-
-    /// Scanner worker threads (default: one per CPU).
     #[arg(long)]
-    threads: Option<usize>,
+    paths: Option<PathBuf>,
 
     /// Skip automatic builder Ed25519 signing after building.
     #[arg(long)]
     no_sign: bool,
-
-    /// Explicit Ed25519 builder private key path for signing the built image.
-    #[arg(long, value_name = "PATH", conflicts_with = "no_sign")]
-    sign_key: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -132,26 +106,18 @@ struct BuildArgs {
     #[command(flatten)]
     common: TargetSourceArgs,
 
-    /// Strictly require in-place fs-verity and CAS hardlinks (same FS only).
-    #[arg(long, conflicts_with_all = ["copy", "no_copy"])]
-    in_place: bool,
-
     /// Populate CAS via copy/CoW reflink without mutating source files.
-    #[arg(long, conflicts_with_all = ["in_place", "no_copy"])]
+    #[arg(long, conflicts_with = "no_copy")]
     copy: bool,
 
     /// Index source paths in `<cas>/sources.redb` without copying object files into `<cas>/objects`.
-    #[arg(long, visible_alias = "direct", conflicts_with_all = ["in_place", "copy"])]
+    #[arg(long, conflicts_with = "copy")]
     no_copy: bool,
 
     /// Emit native tree-relative `trusted.overlay.redirect` paths (`/<path>`), storing the
-    /// EROFS image directly in `<cas>/images/<hex>` with virtual `objects/xx/` (implies `--no-copy` unless `--copy`).
+    /// EROFS image directly in `<cas>/images/<hex>` with virtual `objects/xx/` (implies `--no-copy`).
     #[arg(long)]
     native: bool,
-
-    /// Re-hash existing CAS objects in userspace when kernel fs-verity is not enabled.
-    #[arg(long)]
-    verify_existing: bool,
 }
 
 #[derive(Args)]
@@ -179,7 +145,7 @@ struct CheckoutArgs {
     require_verity: bool,
 
     /// Register checked-out Nix store paths in the Nix DB via `nix-store --load-db` (default when DEST is omitted).
-    #[arg(long, visible_alias = "load-db")]
+    #[arg(long)]
     import: bool,
 
     /// Skip Nix DB registration when DEST is omitted.
@@ -190,23 +156,19 @@ struct CheckoutArgs {
     #[arg(long)]
     force: bool,
 
-    /// Print the `nix-store --load-db` registration manifest to stdout.
-    #[arg(long)]
-    print_db: bool,
-
     /// Nix store prefix used for DB registration and reference scanning.
     #[arg(long, default_value = "/nix/store")]
     store: PathBuf,
 
     /// Install an unprivileged atomic checkout slot under `$HOME/opt` (or positional `DEST`) with hardlinks and `-stable` fallback.
-    #[arg(long, conflicts_with_all = ["import", "no_import", "print_db", "subpath"])]
+    #[arg(long, conflicts_with_all = ["import", "no_import", "subpath"])]
     opt: bool,
 
     /// Override symlink name under `--opt` directory (defaults to image opt stem / leaf).
     #[arg(long, value_name = "NAME", requires = "opt")]
     name: Option<String>,
 
-    /// Copy/reflink instead of hardlinking when `--opt` destination and CAS are on different filesystems.
+    /// Force independent R/W copies even on the same filesystem (cross-FS `--opt` falls back automatically).
     #[arg(long, requires = "opt")]
     copy: bool,
 
@@ -237,34 +199,18 @@ struct ImportArgs {
     #[arg(long, value_name = "SECS", requires = "normalize")]
     mtime: Option<i64>,
 
-    /// Scanner worker threads (default: one per CPU).
-    #[arg(long)]
-    threads: Option<usize>,
-
-    /// Populate CAS via copy/CoW reflink without mutating source files (default for `import`).
-    #[arg(long, conflicts_with = "no_copy")]
-    copy: bool,
-
     /// Index source paths in `<cas>/sources.redb` without copying object files into `<cas>/objects`.
-    #[arg(long, visible_alias = "direct", conflicts_with = "copy")]
+    #[arg(long)]
     no_copy: bool,
 
     /// Emit native tree-relative `trusted.overlay.redirect` paths (`/<path>`), storing the
-    /// EROFS image directly in `<cas>/images/<hex>` with virtual `objects/xx/` (implies `--no-copy` unless `--copy`).
+    /// EROFS image directly in `<cas>/images/<hex>` with virtual `objects/xx/` (implies `--no-copy`).
     #[arg(long)]
     native: bool,
-
-    /// Re-hash existing CAS objects in userspace when kernel fs-verity is not enabled.
-    #[arg(long)]
-    verify_existing: bool,
 
     /// Skip automatic builder Ed25519 signing after importing.
     #[arg(long)]
     no_sign: bool,
-
-    /// Explicit Ed25519 builder private key path for signing the built image.
-    #[arg(long, value_name = "PATH", conflicts_with = "no_sign")]
-    sign_key: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -309,33 +255,17 @@ struct PackArgs {
     #[arg(long, value_name = "SECS", conflicts_with = "preserve_meta")]
     mtime: Option<i64>,
 
-    /// Populate CAS via copy/CoW reflink (default for `pack`).
-    #[arg(long, conflicts_with = "no_copy")]
-    copy: bool,
-
     /// Index source paths in `<cas>/sources.redb` without copying object files into `<cas>/objects`.
-    #[arg(long, visible_alias = "direct", conflicts_with = "copy")]
+    #[arg(long)]
     no_copy: bool,
 
     /// Emit native tree-relative `trusted.overlay.redirect` paths (`/<path>`).
     #[arg(long)]
     native: bool,
 
-    /// Re-hash existing CAS objects in userspace when kernel fs-verity is not enabled.
-    #[arg(long)]
-    verify_existing: bool,
-
-    /// Scanner worker threads (default: one per CPU).
-    #[arg(long)]
-    threads: Option<usize>,
-
     /// Skip automatic builder Ed25519 signing after packing.
     #[arg(long)]
     no_sign: bool,
-
-    /// Explicit Ed25519 builder private key path for signing the packed image.
-    #[arg(long, value_name = "PATH", conflicts_with = "no_sign")]
-    sign_key: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -410,15 +340,12 @@ fn main() -> ExitCode {
 }
 
 fn select_build_mode(
-    in_place: bool,
     copy: bool,
     no_copy: bool,
     native: bool,
     default_copy: bool,
 ) -> BuildMode {
-    if in_place {
-        BuildMode::InPlace
-    } else if no_copy || (native && !copy) {
+    if no_copy || (native && !copy) {
         BuildMode::Direct
     } else if copy || default_copy {
         BuildMode::Copy
@@ -429,32 +356,24 @@ fn select_build_mode(
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
-    let cas = resolve_cas_dir(cli.cas);
+    let resolved = resolve_cas();
+    let cas = resolved.path;
+    let user_mode = resolved.user_mode;
 
     match cli.command {
-        Commands::Init(args) => run_init(cas, args),
+        Commands::Init(args) => run_init(cas, user_mode, args),
         Commands::Build(args) => {
-            let mode =
-                select_build_mode(args.in_place, args.copy, args.no_copy, args.native, false);
-            dispatch_build_or_commit(
-                args.common,
-                cas,
-                mode,
-                args.native,
-                args.verify_existing,
-            )
+            let mode = select_build_mode(args.copy, args.no_copy, args.native, false);
+            // Builds run identically regardless of UID; only workers apply UID/verity policy.
+            dispatch_build_or_commit(args.common, cas, mode, args.native, true)
         }
-        Commands::Commit(args) => dispatch_build_or_commit(
-            args.common,
-            cas,
-            BuildMode::InPlace,
-            false,
-            false,
-        ),
-        Commands::Checkout(args) => run_checkout(cas, args),
+        Commands::Commit(args) => {
+            dispatch_build_or_commit(args.common, cas, BuildMode::InPlace, false, false)
+        }
+        Commands::Checkout(args) => run_checkout(cas, user_mode, args),
         Commands::Import(args) => run_import(cas, args),
         Commands::Pack(args) => run_pack(cas, args),
-        Commands::Export(args) => run_export(cas, args),
+        Commands::Export(args) => run_export(cas, user_mode, args),
         Commands::Gc(args) => run_gc(cas, args.dry_run),
         Commands::Ls(args) => run_ls(cas, args),
         Commands::Info(args) => run_info(cas, args),
@@ -462,17 +381,16 @@ fn run() -> Result<()> {
     }
 }
 
-fn run_init(cas: PathBuf, args: InitArgs) -> Result<()> {
+fn run_init(cas: PathBuf, user_mode: bool, args: InitArgs) -> Result<()> {
     let _ = CasStore::open_or_create(&cas)?;
-    let (cfg_path, created) = ensure_default_config(
+    let trust_dir = cas.join(DEFAULT_TRUST_DIR_NAME);
+    std::fs::create_dir_all(&trust_dir)
+        .with_context(|| format!("creating trusted keys directory {:?}", trust_dir))?;
+    let (cfg_path, created) = ensure_default_config_for_mode(
         &cas,
+        user_mode,
         &InitConfigOverrides {
             remote: args.remote,
-            pub_keys: args.pub_keys,
-            certs: args.certs,
-            sign_keys: args.sign_keys,
-            builder_key: None,
-            builder_pub: None,
         },
     )?;
     println!(
@@ -482,12 +400,11 @@ fn run_init(cas: PathBuf, args: InitArgs) -> Result<()> {
         if created { "created" } else { "existing" }
     );
     if !args.no_key {
-        let cfg = CfsConfig::load_for_cas(&cas)?;
-        let (priv_path, pub_b64) = ensure_builder_keypair(&cas, &cfg)?;
+        let (priv_path, pub_b64) = ensure_builder_keypair(&cas)?;
         println!(
             "keypair: priv={:?} pub={:?} pub_b64={}",
             priv_path,
-            cfg.builder_pub.unwrap_or_else(|| cas.join("builder.pub")),
+            cas.join("builder.pub"),
             pub_b64
         );
     }
@@ -566,12 +483,10 @@ fn run_build_target(
     versioned: bool,
     store: PathBuf,
     cas: PathBuf,
-    threads: Option<usize>,
     mode: BuildMode,
     native: bool,
-    verify_existing: bool,
+    skip_verity: bool,
     no_sign: bool,
-    sign_key: Option<PathBuf>,
 ) -> Result<()> {
     let base_image = match image {
         Some(img) => normalize_ref_name(&img),
@@ -610,15 +525,13 @@ fn run_build_target(
             version_alias,
             store,
             cas,
-            threads,
             mode,
             native,
-            verify_existing,
+            skip_verity,
             BuildInput::Completion(completion, Some(top_sp)),
             false,
             None,
             no_sign,
-            sign_key,
         );
     }
 
@@ -628,15 +541,13 @@ fn run_build_target(
             version_alias,
             store,
             cas,
-            threads,
             mode,
             native,
-            verify_existing,
+            skip_verity,
             BuildInput::Source(resolved),
             false,
             None,
             no_sign,
-            sign_key,
         );
     }
 
@@ -648,13 +559,10 @@ fn run_build_target(
     );
 }
 
-fn resolve_thread_count(threads: Option<usize>) -> usize {
-    threads
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-        })
+fn default_thread_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
         .clamp(1, 64)
 }
 
@@ -663,7 +571,7 @@ fn dispatch_build_or_commit(
     cas: PathBuf,
     mode: BuildMode,
     native: bool,
-    verify_existing: bool,
+    skip_verity: bool,
 ) -> Result<()> {
     if let Some(target) = common.target {
         return run_build_target(
@@ -672,22 +580,15 @@ fn dispatch_build_or_commit(
             common.versioned,
             common.store,
             cas,
-            common.threads,
             mode,
             native,
-            verify_existing,
+            skip_verity,
             common.no_sign,
-            common.sign_key,
         );
     }
     let base_image = match common.image {
         Some(img) => normalize_ref_name(&img),
-        None => match common.source.as_deref() {
-            Some(src) => derive_image_name(src),
-            None => bail!(
-                "either positional TARGET, `--source <DIR>`, or `--image <IMAGE>` is required"
-            ),
-        },
+        None => bail!("either positional TARGET or `--image <IMAGE>` is required"),
     };
     let (image, version_alias) = resolve_build_image(&cas, base_image, common.versioned)?;
     run_build(
@@ -696,15 +597,13 @@ fn dispatch_build_or_commit(
         common.store,
         cas,
         common.paths,
-        common.source,
-        common.threads,
+        None,
         mode,
         native,
-        verify_existing,
+        skip_verity,
         false,
         None,
         common.no_sign,
-        common.sign_key,
     )
 }
 
@@ -714,7 +613,7 @@ fn run_import(cas: PathBuf, args: ImportArgs) -> Result<()> {
         None => derive_image_name(&args.source),
     };
     let (image, version_alias) = resolve_build_image(&cas, base_image, args.versioned)?;
-    let mode = select_build_mode(false, args.copy, args.no_copy, args.native, true);
+    let mode = select_build_mode(false, args.no_copy, args.native, true);
     run_build(
         image,
         version_alias,
@@ -722,14 +621,12 @@ fn run_import(cas: PathBuf, args: ImportArgs) -> Result<()> {
         cas,
         None,
         Some(args.source),
-        args.threads,
         mode,
         args.native,
-        args.verify_existing,
+        true,
         args.normalize,
         args.mtime,
         args.no_sign,
-        args.sign_key,
     )
 }
 
@@ -809,7 +706,7 @@ fn run_pack(cas: PathBuf, args: PackArgs) -> Result<()> {
         .iter()
         .map(|s| parse_symlink_spec(s))
         .collect::<Result<Vec<_>>>()?;
-    let mode = select_build_mode(false, args.copy, args.no_copy, args.native, true);
+    let mode = select_build_mode(false, args.no_copy, args.native, true);
 
     let report = build_pack(&PackOptions {
         cas: cas.clone(),
@@ -819,22 +716,16 @@ fn run_pack(cas: PathBuf, args: PackArgs) -> Result<()> {
         dirs,
         symlinks,
         opt_name,
-        threads: resolve_thread_count(args.threads),
+        threads: default_thread_count(),
         mode,
         native_redirects: args.native,
-        verify_existing: args.verify_existing,
+        verify_existing: false,
+        skip_verity: true,
         normalize: !args.preserve_meta,
         mtime: args.mtime,
     })?;
 
-    finalize_built_ref(
-        &cas,
-        &image,
-        &report,
-        args.no_sign,
-        args.sign_key,
-        version_alias,
-    )
+    finalize_built_ref(&cas, &image, &report, args.no_sign, version_alias)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -845,14 +736,12 @@ fn run_build(
     cas: PathBuf,
     paths: Option<PathBuf>,
     source: Option<PathBuf>,
-    threads: Option<usize>,
     mode: BuildMode,
     native: bool,
-    verify_existing: bool,
+    skip_verity: bool,
     normalize: bool,
     mtime: Option<i64>,
     no_sign: bool,
-    sign_key: Option<PathBuf>,
 ) -> Result<()> {
     let input = if let Some(source_dir) = source {
         BuildInput::Source(source_dir)
@@ -870,15 +759,13 @@ fn run_build(
         version_alias,
         store,
         cas,
-        threads,
         mode,
         native,
-        verify_existing,
+        skip_verity,
         input,
         normalize,
         mtime,
         no_sign,
-        sign_key,
     )
 }
 
@@ -888,24 +775,23 @@ fn execute_build(
     version_alias: Option<(AppRef, String)>,
     store: PathBuf,
     cas: PathBuf,
-    threads: Option<usize>,
     mode: BuildMode,
     native_redirects: bool,
-    verify_existing: bool,
+    skip_verity: bool,
     input: BuildInput,
     normalize: bool,
     mtime: Option<i64>,
     no_sign: bool,
-    sign_key: Option<PathBuf>,
 ) -> Result<()> {
     let opts = BuildOptions {
         store,
         cas: cas.clone(),
         image: image.clone(),
-        threads: resolve_thread_count(threads),
+        threads: default_thread_count(),
         mode,
         native_redirects,
-        verify_existing,
+        verify_existing: false,
+        skip_verity,
         normalize,
         mtime,
     };
@@ -917,7 +803,7 @@ fn execute_build(
         }
     };
 
-    finalize_built_ref(&cas, &image, &report, no_sign, sign_key, version_alias)
+    finalize_built_ref(&cas, &image, &report, no_sign, version_alias)
 }
 
 fn finalize_built_ref(
@@ -925,11 +811,8 @@ fn finalize_built_ref(
     image: &str,
     report: &BuildReport,
     no_sign: bool,
-    sign_key: Option<PathBuf>,
     version_alias: Option<(AppRef, String)>,
 ) -> Result<()> {
-    let _ = ensure_default_config(cas, &InitConfigOverrides::default())?;
-
     let duplicate_files = report.external_files.saturating_sub(report.unique_objects);
     let duplicate_bytes = report.external_bytes.saturating_sub(report.unique_bytes);
 
@@ -976,22 +859,17 @@ fn finalize_built_ref(
         );
     }
 
-    let skip_sign = no_sign || env_bool(&["CFS_NO_SIGN"])?.unwrap_or(false);
-    if !skip_sign {
-        let cfg = CfsConfig::load_for_cas(cas)?;
-        let (key_path, pub_note) = if let Some(k) = sign_key {
-            (k, String::new())
-        } else {
-            let (k, pub_b64) = ensure_builder_keypair(cas, &cfg)?;
-            (k, format!(" (builder_pub={})", pub_b64))
-        };
+    if !no_sign {
+        let (key_path, pub_b64) = ensure_builder_keypair(cas)?;
+        let key_id = ed25519_key_id_from_b64(&pub_b64)?;
+        let pub_note = format!(" (key_id={})", key_id);
         let sign_report = sign_ref_in_cas(
             cas,
             image,
             &SignOptions {
                 sign_keys_dir: None,
-                db_key: None,
-                db_cert: None,
+                rsa_key: None,
+                rsa_cert: None,
                 ed25519_key: Some(key_path),
                 replace_sigs: true,
             },
@@ -1009,7 +887,8 @@ fn finalize_built_ref(
     Ok(())
 }
 
-fn run_checkout(cas: PathBuf, args: CheckoutArgs) -> Result<()> {
+fn run_checkout(cas: PathBuf, user_mode: bool, args: CheckoutArgs) -> Result<()> {
+    let skip_verity = user_mode && !args.require_verity;
     if args.opt {
         let opt_dir = match args.dest {
             Some(d) => d,
@@ -1024,6 +903,7 @@ fn run_checkout(cas: PathBuf, args: CheckoutArgs) -> Result<()> {
             opt_dir,
             name: args.name,
             require_verity: args.require_verity,
+            skip_verity,
             copy: args.copy,
             prune: args.prune,
         })?;
@@ -1051,7 +931,7 @@ fn run_checkout(cas: PathBuf, args: CheckoutArgs) -> Result<()> {
     }
     let (dest, default_import) = match args.dest {
         Some(d) => (d, false),
-        None => (args.store.clone(), !args.print_db),
+        None => (args.store.clone(), true),
     };
     let register_nix_db = if args.no_import {
         false
@@ -1066,15 +946,14 @@ fn run_checkout(cas: PathBuf, args: CheckoutArgs) -> Result<()> {
         dest: dest.clone(),
         subpath: args.subpath,
         require_verity: args.require_verity,
+        skip_verity,
         register_nix_db,
         force: args.force,
-        print_nix_db: args.print_db,
+        print_nix_db: false,
         nix_store_prefix,
     })?;
 
-    if args.print_db && !report.registration.is_empty() {
-        print!("{}", report.registration);
-    } else if report.skipped_valid_paths > 0 {
+    if report.skipped_valid_paths > 0 {
         println!(
             "checkout: dest={:?} dirs={} hardlinked={} inline={} symlinks={} verity={} nix_db={} skipped_valid={}",
             dest,
@@ -1101,13 +980,14 @@ fn run_checkout(cas: PathBuf, args: CheckoutArgs) -> Result<()> {
     Ok(())
 }
 
-fn run_export(cas: PathBuf, args: ExportArgs) -> Result<()> {
+fn run_export(cas: PathBuf, user_mode: bool, args: ExportArgs) -> Result<()> {
     let report = export(&ExportOptions {
         cas,
         image: args.image,
         dest: args.dest.clone(),
         subpath: args.subpath,
         require_verity: args.require_verity,
+        skip_verity: user_mode && !args.require_verity,
     })?;
     println!(
         "export:  dest={:?} dirs={} copied={} reflinked={} inline={} symlinks={} verity={}",

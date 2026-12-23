@@ -2,13 +2,26 @@
 
 Companion to [flow.md](flow.md).
 
+## Trust Roots & Verification
+
+- **Detached signature format:** `<image>.<16-hex-key-id>.sig` for both algorithms.
+  - Ed25519: `key_id` is the first 16 lowercase hex chars of `SHA-256(raw-32B-pubkey)`. Trusted file may be raw 32 bytes, base64 32 bytes, or RFC 8410 Ed25519 SPKI PEM (`-----BEGIN PUBLIC KEY-----`).
+  - RSA PKCS#1 v1.5 / SHA-256 (X.509): `key_id` is the first 16 lowercase hex chars of `SHA-256(SubjectPublicKeyInfo DER)`. Trusted file may be X.509 DER or PEM (`-----BEGIN CERTIFICATE-----`).
+- **Direct O(1) lookup (no directory scan):**
+  1. If `/run/trust/cfs` exists, verifiers open **only** `/run/trust/cfs/<key-id>` — **no fallback** to `/nix/var/cfs/trust` (the runtime creator must populate every trusted key there).
+  2. Otherwise, verifiers open `/nix/var/cfs/trust/<key-id>` (or `$CFS_CAS/trust/<key-id>` outside `--restricted`). In regular-user mode (`~/.local/share/cfs`), verifiers check `~/.config/cfs/trust/<key-id>` (`$XDG_CONFIG_HOME/cfs/trust/<key-id>`) first and fall back to `<cas>/trust/<key-id>` only when the user config trust directory is absent.
+- **Fail closed:** missing key files (`ENOENT`) advance to the next detached signature key ID on the image (supporting key rotation). Once `<dir>/<key-id>` exists, key-ID mismatch (file content hash != filename), parse error, algorithm mismatch, or invalid signature fails immediately with no fallback.
+- **Ownership (no `/etc`):** `/run/trust/cfs` must be owned by the identity user or `root`; `/nix/var/cfs` must be owned by `root` or the trusted non-root identity UID. Dev machines where `/nix/var/cfs` is owned by `build` do not isolate against `build`.
+- **No arbitrary key flags:** `mount`, `pull`, `verify`, and `slot` do not accept per-invocation key or certificate overrides; rotate keys by replacing files in `/run/trust/cfs/<key-id>` or `/nix/var/cfs/trust/<key-id>`.
+- **TODO:** add signer-issued X.509 builder certificates (with a CN identifying builders, compatible with PKI/`ssh-mesh` certs) so signers can verify builder outputs without `--unverified`.
+
 ## CLI Reference
 
 ### `nix-cfs`
 
 | Command | Action |
 | --- | --- |
-| `init` | Create `/nix/var/cfs`, default `config`, and builder Ed25519 keypair |
+| `init` | Create `/nix/var/cfs`, `/nix/var/cfs/trust/`, default `worker.conf`, and builder Ed25519 keypair |
 | `build <TARGET>` | Pack a Nix closure (or dir) into a container-rootfs `.cfs` image |
 | `pack <IMAGE> --bin/--file/--dir/--symlink` | Assemble a flat normalized non-Nix bundle (adds `/opt/<NAME> -> ..`) |
 | `commit <TARGET>` | Zero-copy in-place hardlink + `fs-verity` into CAS (same FS) |
@@ -23,13 +36,13 @@ Companion to [flow.md](flow.md).
 | Command | Action |
 | --- | --- |
 | `serve` | Serve `CFSSYNC1` on stdin/stdout (SSH or socket-activated; read-only by default) |
-| `ls <REMOTE>` | List remote refs, digests, sizes, and sidecars |
-| `pull [--next] <REMOTE/REF>` | Pull ref + missing objects, verify signature, seal `fs-verity` |
+| `ls <REMOTE>` | List remote refs, digests, sizes, and detached signatures |
+| `pull [--next] <REMOTE/REF>` | Pull ref + missing objects, verify `.<key-id>.sig`, seal `fs-verity` |
 | `push <REMOTE/REF>` | Push ref + missing objects to a peer started with `--allow-push` |
-| `keygen [DIR]` | Generate Ed25519 signing keypair (`image_key.raw` + `image_key.pub`) |
-| `sign [--versioned] <REF>` | Sign image with Ed25519 and/or RSA UEFI `db` keys |
-| `verify <REF>` | Verify image signature against config / CLI keys / UEFI `db` |
-| `mount <NAME> [DIR]` / `umount` | Verify and mount/unmount read-only via Linux `>= 6.15` new-mount API (use `--restricted` in service units) |
+| `keygen [DIR]` | Generate Ed25519 signing keypair (`image_key.raw` + `image_key.pub`) and print `key_id` |
+| `sign [--versioned] <REF>` | Sign image with Ed25519 and/or RSA X.509 keys (`<ref>.<key-id>.sig`) |
+| `verify <REF>` | Verify image detached signature against `/run/trust/cfs` or `<cas>/trust` |
+| `mount <NAME> [DIR]` / `umount` | Verify and mount/unmount read-only via Linux `>= 6.15` new-mount API (`--restricted` in service units) |
 | `slot status\|switch\|rollback\|promote\|mount-all` | Manage atomic A/B (`-stable`/`-next`) versioned slots |
 
 ### `cfs-oci`
@@ -40,25 +53,18 @@ Companion to [flow.md](flow.md).
 | `pull [--next] <TARGET>` | Pull composefs image from `oci://`, `http(s)://`, or `ocidir://` |
 | `prune-cache --keep-releases N` | Prune old cached OCI tag history |
 
-## Rootless `/nix` Builds via `bwrap`
+## Rootless & Unverified Workflows
 
-```sh
-mkdir -p ~/.local/share/nix/var/cfs ~/.local/share/nix/store
-bwrap --dev-bind / / --bind ~/.local/share/nix /nix -- sh -c '
-  nix-cfs init
-  nix build --option sandbox false .#app -o target/app
-  nix-cfs build target/app
-'
-```
+See [rootless.md](rootless.md) for zero-root, zero-mount non-Nix sync/checkout/export and rootless `/nix` builds via `bwrap`.
 
 ## Dev, `--no-copy`, and `--native` Modes
 
-- **`--unsigned`:** skips signature checks, kernel `fs-verity`, and per-object `fsync` (still verifies wire digests and sets `0444`). For dev or trusted transports only:
+- **`--unverified`:** skips signature checks, kernel `fs-verity`, and per-object `fsync` (still verifies wire digests and sets `0444`). For dev or untrusted build fetches by a signer only:
   ```sh
-  cfs-sync pull --unsigned builder/app
+  cfs-sync pull --unverified builder/app
   ```
-  Production mounts go through `--restricted` service units; invoking `cfs-sync mount --unsigned app` directly as root is strictly for local dev/debugging.
-- **`--no-copy` (`--direct`):** computes userspace fs-verity digests and indexes source paths in `<cas>/sources.redb` without copying objects into `<cas>/objects`:
+  Production mounts go through `--restricted` service units; `--unverified` is disallowed with `--restricted` and `--require-verity`.
+- **`--no-copy`:** computes userspace fs-verity digests and indexes source paths in `<cas>/sources.redb` without copying objects into `<cas>/objects`:
   ```sh
   nix-cfs build target/app --no-copy --no-sign
   ```
@@ -69,8 +75,7 @@ bwrap --dev-bind / / --bind ~/.local/share/nix /nix -- sh -c '
   systemctl start cfs-mount@myapp
   ```
   Use per-version directories (e.g. `/nix/var/cfs/native/myapp-2`) for zero-downtime live remounts; overwriting a file backing an active mount returns `EIO` until remounted.
-- **Builder key trust (dev only):** add `pub_key = /path/to/builder.pub` in `<cas>/config` or pass `--pub-key ...` on pull.
-- **Build modes:** `nix-cfs build` defaults to auto (`in-place` when writable on the same FS, else CoW `FICLONE`/copy). Override with `--copy`, `--in-place`, or `--no-copy`.
+- **Build modes:** `nix-cfs build` defaults to auto (`in-place` when writable on the same FS, else CoW `FICLONE`/copy). Override with `--copy` or `--no-copy` (use `nix-cfs commit` to require in-place hardlinks + `fs-verity`). All builds run identically as regular users with zero UID-based policy.
 
 ## Local Trees (`pack`, `commit`/`checkout`, `import`/`export`)
 
@@ -100,7 +105,7 @@ nix-cfs export app /srv/app-rw
 nix-cfs ls [PREFIX] [--json]
 nix-cfs info <REF> [--json]
 nix-cfs diff <REF_A> <REF_B> [--json]
-cfs-sync ls <REMOTE> [--prefix ...] [--json]
+cfs-sync ls <REMOTE> [PREFIX] [--json]
 ```
 
 ## OCI Serving & Pulling (`cfs-oci`)
@@ -108,7 +113,7 @@ cfs-sync ls <REMOTE> [--prefix ...] [--json]
 `cfs-oci serve` speaks HTTP/1.1 GET/HEAD on stdin/stdout by default (`Accept=yes` socket activation) at `/v2/composefs/<ref>` and `/v2/cfs/<ref>`. Pass `--listen 127.0.0.1:15031` only for ad-hoc local testing.
 
 ```sh
-# /nix/var/cfs/config:
+# /nix/var/cfs/worker.conf:
 remote = http://127.0.0.1:15031/composefs
 # or: remote = oci://ghcr.io/myorg/cfs  |  ocidir:///srv/oci-layout
 
@@ -127,57 +132,55 @@ crane copy 127.0.0.1:15031/cfs/app:latest ghcr.io/myorg/cfs/app:latest
 
 Packaged units ship in [lib/systemd/system/](../lib/systemd/system/) (`cfs-mount@.service`, `cfs-mount-all.service`, `cfs-oci.socket`, `cfs-oci@.service`) and an example [etc/mesh-init/cfs-mount.toml](../etc/mesh-init/cfs-mount.toml):
 
-- **Restricted OpenSSH pull user (`~cfs/.ssh/authorized_keys`):**
+- **Restricted OpenSSH pull user (`~cfs/.ssh/authorized_keys`):** if the pull user does not own `/nix/var/cfs`, set `CFS_CAS=/nix/var/cfs`:
   ```text
-  command="/usr/bin/cfs-sync serve --stdio",restrict ssh-ed25519 AAAA...
+  command="CFS_CAS=/nix/var/cfs /usr/bin/cfs-sync serve",restrict ssh-ed25519 AAAA...
   ```
 - **Push over SSH (`--allow-push`):** `cfs-sync serve` is read-only by default. Opt in explicitly on trusted targets:
   ```sh
   cfs-sync push host/app \
     --remote-cmd 'cfs-sync serve --allow-push --require-verity'
   ```
-- **Socket-activated OCI (`systemd`):** during root host setup, pre-create `/nix/var/cfs/cache/oci` owned by `cfs:cfs` and run `systemctl enable --now cfs-oci.socket`.
-- **Restricted mount service:** `cfs-mount@.service`, `cfs-mount-all.service`, and `cfs-mount.toml` are the intended mount interface (not interactive `sudo`). They lock CAS to `/nix/var/cfs`, ignore `CFS_*` env vars, require `<cas>/config` (or UEFI `db`) signatures + `verity=require`, and cache per-image fs-verity sealing completion under `<cas>/cache/verity/<erofs_digest>`. When `/run/initos/verified` exists, mount also fails closed unless the EROFS image fd itself has kernel `fs-verity` enabled matching the verified digest.
+- **Socket-activated OCI (`systemd`):** during root host setup, pre-create `/nix/var/cfs/cache/oci` owned by `cfs:cfs` and run `systemctl enable --now cfs-oci.socket` (`cfs-oci@.service` sets `Environment=CFS_CAS=/nix/var/cfs`).
+- **Restricted mount service:** `cfs-mount@.service`, `cfs-mount-all.service`, and `cfs-mount.toml` are the intended mount interface (not interactive `sudo`). They lock CAS to `/nix/var/cfs`, ignore `CFS_*` env vars, disallow `--unverified`, require a matching key in `/run/trust/cfs/<key-id>` (exclusive when present) or `/nix/var/cfs/trust/<key-id>` plus `verity=require`, and cache per-image fs-verity sealing completion under `<cas>/cache/verity/<erofs_digest>`. When `/run/initos/verified` exists, mount also fails closed unless the EROFS image fd itself has kernel `fs-verity` enabled matching the verified digest.
 
 ## Signing & Multi-Builder Verification
 
-- `cfs-sync keygen [DIR] [--force]`: generates `image_key.raw` (`0600`) and `image_key.pub` (`0644`) under `$XDG_CONFIG_HOME/cfs/keys` or `$HOME/.config/cfs/keys`.
-- `cfs-sync sign [--versioned] <REF>`: searches keys in order: `--keys <DIR>` -> `$CFS_SIGN_KEYS` -> `config.sign_keys` -> `$XDG_CONFIG_HOME/cfs/keys` -> `$HOME/.config/cfs/keys` -> `$XDG_CONFIG_HOME/initos/signing` -> `$HOME/.config/initos/signing` -> `/var/run/secrets/uefi-keys`. Supports Ed25519 (`image_key.pem`/`image_key.raw`/`builder.key`) and UEFI `db` RSA (`db.key`/`db.crt` + `<key-id>/db.{key,crt}` rotation subdirs).
-- Multi-builder determinism check (verifies each builder's signature and asserts identical EROFS digests before fetching objects):
+- `cfs-sync keygen [DIR] [--force]`: generates `image_key.raw` (`0600`) and `image_key.pub` (`0644`) under `$XDG_CONFIG_HOME/cfs/keys` or `$HOME/.config/cfs/keys`, and prints `key_id` plus the trust install command.
+- `cfs-sync sign [--versioned] <REF>`: searches keys in order: `--keys <DIR>` -> `sign_keys` in `~/.config/cfs/signer.conf` -> `$XDG_CONFIG_HOME/cfs/keys` -> `$HOME/.config/cfs/keys`. Supports Ed25519 (`image_key.pem`/`image_key.raw` + `<subdir>/image_key.{pem,raw}` rotation subdirs) and RSA X.509 pairs (`rsa.{key,crt}` + `<subdir>/` rotation subdirs). Always writes `.<16-hex-key-id>.sig`.
+- Multi-builder determinism check (verifies each builder's detached signature and asserts identical EROFS digests before fetching objects):
   ```sh
   cfs-sync pull builder1/app builder2/app
   ```
 
-## `/nix/var/cfs/config` Reference
+## Configuration Files (Worker vs Builder/Signer)
 
-Flat `key = value` file (`$CFS_CONFIG` or `<cas>/config`):
+Configuration is strictly split between workers and builders/signers (flat `key = value` files; unknown keys are rejected):
+
+### Worker (`worker.conf`)
+
+Path: `$CFS_CONFIG` if set, else `$XDG_CONFIG_HOME/cfs/worker.conf` (`~/.config/cfs/worker.conf`) in regular-user mode, else `<cas>/worker.conf`.
 
 | Key | Description |
 | --- | --- |
-| `remote` | Default remote (`signer`, `ssh://cfs@HOST:22`, `mux:///...`, `tcp://...`, `unix://...`, `oci://...`, `http(s)://...`, `ocidir://...`). |
-| `verify_db` | `true`/`false`: verify `.<key-id>.db.sig` against UEFI `db` (or exported `/run/initos/db*`). |
-| `cert` | Path to X.509 DER/PEM certificate (repeatable). |
-| `pub_key` | Base64 Ed25519 key or key file path (repeatable). |
-| `efi_path` | Override `/sys/firmware/efi/efivars`. |
-| `sign_keys` | Default directory for `cfs-sync sign`. |
-| `db_key`, `db_cert` | Explicit single RSA key/cert paths for `cfs-sync sign`. |
-| `builder_key`, `builder_pub` | Builder Ed25519 keypair paths (defaults: `keys/builder.key`, `builder.pub`). |
-| `ssh_cmd` | Custom SSH / transport client command (same as `--ssh` / `--rsh`). |
-| `ssh_opt` | Extra SSH flags (repeatable, e.g. `ssh_opt = -i ~/.ssh/cfs_ed25519`). |
-| `unsigned` | `true`/`false`: default `--unsigned` on `pull`/`serve`. |
+| `remote` | Default pull remote (`signer`, `ssh://cfs@HOST:22`, `mux:///...`, `tcp://...`, `unix://...`, `oci://...`, `http(s)://...`, `ocidir://...`). |
+| `unverified` | `true`/`false`: override signature verification on `pull`/`push`/`serve`/`mount` (defaults to `true` for regular-user `cfs-sync` over `ssh://`/`mux://`/`unix://` and `serve --allow-push`, which also skip download/checkout hashing unless `--verify` is passed; defaults to `false` for root/owner `/nix/var/cfs`, `tcp://`, `cfs-oci pull`, and `mount`; ignored by `verify` and `--restricted`). |
+
+### Builder / Signer (`signer.conf`)
+
+Path: `$XDG_CONFIG_HOME/cfs/signer.conf` (`~/.config/cfs/signer.conf`). Never reads `$CFS_CONFIG` or `<cas>/worker.conf`.
+
+| Key | Description |
+| --- | --- |
+| `sign_keys` | Default directory for `cfs-sync sign` (default: `~/.config/cfs/keys`). |
+| `remote` | Default `push` (and `ls` fallback) remote. |
 
 ## Environment Variables
 
 | Variable | Effect |
 | --- | --- |
-| `CFS_CAS` | CAS root override (default `/nix/var/cfs`). |
-| `CFS_CONFIG` | Override config file path (default `<cas>/config`). |
-| `CFS_REMOTE` | Default `pull`/`push` remote. |
-| `CFS_PUB_KEY` | Comma-separated Ed25519 pubkey(s) or paths. |
-| `CFS_SIGN_KEYS` | Signing keys directory override. |
-| `CFS_EFI_PATH` | Override UEFI efivars directory (`/sys/firmware/efi/efivars`). |
-| `CFS_UNSIGNED` | `1`/`true`: skip signature check, kernel `fs-verity`, and `fsync` on `pull`. |
-| `CFS_NO_SIGN` | `1`/`true`: skip automatic builder signing on `nix-cfs build`/`import`/`pack`. |
-| `CFS_OCI_TOKEN` | Bearer token for authenticated OCI HTTPS pulls (`GITHUB_TOKEN` fallback for GHCR). |
-| `CFS_SYNC_SSH` | Override SSH command for `ssh://` remotes (and fallback for `mux://`). |
-| `CFS_SYNC_MESH` | Override client command for `mux://` remotes (overridden by `--ssh`). |
+| `CFS_CAS` | CAS root override. On workers, when unset, uses `/nix/var/cfs` if `root` or matching owner UID of `/nix/var/cfs` (or nearest existing ancestor); otherwise regular-user mode uses `$XDG_DATA_HOME/cfs` or `~/.local/share/cfs`. Builds (`nix-cfs build`/`import`/`pack`) always run identically as regular users with userspace hashing. |
+| `CFS_CONFIG` | Override worker config file path (default `<cas>/worker.conf`, or `~/.config/cfs/worker.conf` in regular-user mode). Never affects `signer.conf`. |
+| `CFS_REMOTE` | Default `pull`/`push`/`ls` remote. |
+| `CFS_UNVERIFIED` | `1`/`true` or `0`/`false`: override signature checks, kernel `fs-verity`, and `fsync` (in regular-user mode, authenticated `cfs-sync` transports and `serve --allow-push` also skip hashing unless `--verify`, `CFS_UNVERIFIED=0`, or `unverified = false`; ignored by `verify` and `--restricted`). |
+| `CFS_OCI_TOKEN` | Bearer token for authenticated OCI HTTPS pulls. |

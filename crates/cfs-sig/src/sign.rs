@@ -1,5 +1,5 @@
-//! Pure-Rust detached digest signing (Ed25519 `.sig` and RSA PKCS#1 v1.5
-//! `.<key-id>.db.sig`) and keypair generation.
+//! Pure-Rust detached digest signing (Ed25519 and RSA PKCS#1 v1.5 / SHA-256
+//! X.509, emitting `.<16-hex-key-id>.sig`) and keypair generation.
 
 use std::collections::HashSet;
 use std::fs::{self, DirBuilder};
@@ -19,25 +19,26 @@ use rustix::fs::{fchmod, open, Mode, OFlags};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 
-use crate::verify::{decode_pem_block, parse_x509_der_or_pem, sidecar_path_for};
+use crate::verify::{detached_sig_path, decode_pem_block, parse_x509_der_or_pem, public_key_id};
 
 /// Options controlling [`sign_digest_sidecars`].
 #[derive(Debug, Clone, Default)]
 pub struct SignOptions {
-    /// Directory containing `db.key`/`db.crt` (plus `<key-id>/db.{key,crt}` rotation
-    /// subdirs) and/or `image_key.pem` / `image_key.raw` / `builder.key`.
+    /// Directory containing Ed25519 keys (`image_key.pem` / `image_key.raw` / `builder.key`,
+    /// plus `<subdir>/image_key.{pem,raw}` rotation subdirs) and/or RSA X.509 key/cert pairs
+    /// (`rsa.{key,crt}`, `sign.{key,crt}`, or `db.{key,crt}`, plus `<subdir>/` rotation subdirs).
     pub sign_keys_dir: Option<PathBuf>,
-    /// Explicit RSA PKCS#1 / PKCS#8 private key (`db.key`).
-    pub db_key: Option<PathBuf>,
-    /// Explicit X.509 certificate matching `db_key` (`db.crt`) for `<key-id>`.
-    pub db_cert: Option<PathBuf>,
+    /// Explicit RSA PKCS#1 / PKCS#8 private key.
+    pub rsa_key: Option<PathBuf>,
+    /// Explicit X.509 certificate matching `rsa_key` for `<key-id>`.
+    pub rsa_cert: Option<PathBuf>,
     /// Explicit Ed25519 signing key (`builder.key`, `image_key.raw`, or PKCS#8 PEM).
     pub ed25519_key: Option<PathBuf>,
-    /// Remove any prior `.sig`, `.db.sig`, or `.<key-id>.db.sig` sidecars before signing.
+    /// Remove any prior `.sig` or `.*.sig` detached signature files before signing.
     pub replace_sigs: bool,
 }
 
-/// Summary of generated detached signature sidecars.
+/// Summary of generated detached signature files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignReport {
     /// Path to the signed image file.
@@ -128,8 +129,8 @@ pub fn generate_ed25519_keypair(priv_path: &Path, pub_path: &Path) -> Result<Str
     Ok(pub_b64)
 }
 
-/// Sign a 32-byte `digest` for `image_path`, writing detached `.sig` /
-/// `.<key-id>.db.sig` sidecars alongside `image_path`.
+/// Sign a 32-byte `digest` for `image_path`, writing detached `.<16-hex-key-id>.sig`
+/// files alongside `image_path`.
 pub fn sign_digest_sidecars(
     image_path: &Path,
     digest: &[u8; 32],
@@ -150,18 +151,22 @@ pub fn sign_digest_sidecars(
         let priv_key = load_rsa_private_key(&key_path)?;
         let sig = sign_rsa_digest(digest, &priv_key)
             .with_context(|| format!("signing with RSA key {:?}", key_path))?;
-        pending.push((format!(".{}.db.sig", cert.key_id), sig));
+        pending.push((format!(".{}.sig", cert.key_id), sig));
     }
 
-    if let Some(ed_path) = resolve_ed25519_key_path(opts) {
+    for ed_path in collect_ed25519_key_paths(opts)? {
         let key = load_ed25519_signing_key(&ed_path)?;
+        let key_id = public_key_id(key.verifying_key().as_bytes());
+        if !signed_key_ids.insert(key_id.clone()) {
+            continue;
+        }
         let sig = sign_ed25519_digest(digest, &key);
-        pending.push((".sig".to_owned(), sig.to_vec()));
+        pending.push((format!(".{key_id}.sig"), sig.to_vec()));
     }
 
     ensure!(
         !pending.is_empty(),
-        "no signing keys found (checked `--keys <DIR>`, `--db-key`/`--db-cert`, `--ed25519-key`, and default key directories)"
+        "no signing keys found (checked `--keys <DIR>`, `~/.config/cfs/signer.conf` (`sign_keys`), and default `~/.config/cfs/keys`)"
     );
 
     if opts.replace_sigs {
@@ -170,7 +175,7 @@ pub fn sign_digest_sidecars(
 
     let mut written_sidecars = Vec::with_capacity(pending.len());
     for (suffix, sig) in pending {
-        let sig_path = sidecar_path_for(image_path, &suffix);
+        let sig_path = detached_sig_path(image_path, &suffix);
         write_atomic_mode(&sig_path, &sig, 0o444)?;
         written_sidecars.push(sig_path);
     }
@@ -183,25 +188,24 @@ pub fn sign_digest_sidecars(
 }
 
 fn collect_rsa_key_pairs(opts: &SignOptions) -> Result<Vec<(PathBuf, PathBuf)>> {
+    const RSA_PAIR_NAMES: &[(&str, &str)] = &[("rsa.key", "rsa.crt")];
+
     let mut pairs = Vec::new();
-    match (&opts.db_key, &opts.db_cert) {
+    match (&opts.rsa_key, &opts.rsa_cert) {
         (Some(k), Some(c)) => pairs.push((k.clone(), c.clone())),
-        (Some(_), None) => bail!("`--db-key` requires `--db-cert` to derive the certificate key ID"),
-        (None, Some(_)) => bail!("`--db-cert` requires `--db-key`"),
+        (Some(_), None) => bail!("`--rsa-key` requires `--rsa-cert` to derive the certificate key ID"),
+        (None, Some(_)) => bail!("`--rsa-cert` requires `--rsa-key`"),
         (None, None) => {}
     }
 
     if let Some(dir) = &opts.sign_keys_dir {
-        let primary_key = dir.join("db.key");
-        let primary_cert = dir.join("db.crt");
-        if primary_key.is_file() {
-            ensure!(
-                primary_cert.is_file(),
-                "found {:?} without matching {:?}",
-                primary_key,
-                primary_cert
-            );
-            pairs.push((primary_key, primary_cert));
+        for (k_name, c_name) in RSA_PAIR_NAMES {
+            let k = dir.join(k_name);
+            let c = dir.join(c_name);
+            if k.is_file() {
+                ensure!(c.is_file(), "found {:?} without matching {:?}", k, c);
+                pairs.push((k, c));
+            }
         }
         if dir.is_dir() {
             let mut subdirs: Vec<PathBuf> = fs::read_dir(dir)?
@@ -210,11 +214,13 @@ fn collect_rsa_key_pairs(opts: &SignOptions) -> Result<Vec<(PathBuf, PathBuf)>> 
                 .collect();
             subdirs.sort();
             for sub in subdirs {
-                let k = sub.join("db.key");
-                let c = sub.join("db.crt");
-                if k.is_file() {
-                    ensure!(c.is_file(), "found {:?} without matching {:?}", k, c);
-                    pairs.push((k, c));
+                for (k_name, c_name) in RSA_PAIR_NAMES {
+                    let k = sub.join(k_name);
+                    let c = sub.join(c_name);
+                    if k.is_file() {
+                        ensure!(c.is_file(), "found {:?} without matching {:?}", k, c);
+                        pairs.push((k, c));
+                    }
                 }
             }
         }
@@ -223,22 +229,66 @@ fn collect_rsa_key_pairs(opts: &SignOptions) -> Result<Vec<(PathBuf, PathBuf)>> 
     Ok(pairs)
 }
 
-fn resolve_ed25519_key_path(opts: &SignOptions) -> Option<PathBuf> {
+fn collect_ed25519_key_paths(opts: &SignOptions) -> Result<Vec<PathBuf>> {
+    let mut keys = Vec::new();
     if let Some(p) = &opts.ed25519_key {
-        return Some(p.clone());
+        keys.push(p.clone());
     }
     if let Some(dir) = &opts.sign_keys_dir {
-        for candidate in ["image_key.pem", "image_key.raw", "builder.key"] {
-            let p = dir.join(candidate);
-            if p.is_file() {
-                return Some(p);
+        if opts.ed25519_key.is_none() {
+            for candidate in ["image_key.pem", "image_key.raw"] {
+                let p = dir.join(candidate);
+                if p.is_file() {
+                    keys.push(p);
+                    break;
+                }
+            }
+        }
+        if dir.is_dir() {
+            let mut subdirs: Vec<PathBuf> = fs::read_dir(dir)?
+                .filter_map(|e| e.ok().map(|entry| entry.path()))
+                .filter(|p| p.is_dir())
+                .collect();
+            subdirs.sort();
+            for sub in subdirs {
+                for candidate in ["image_key.pem", "image_key.raw"] {
+                    let p = sub.join(candidate);
+                    if p.is_file() {
+                        keys.push(p);
+                        break;
+                    }
+                }
             }
         }
     }
-    None
+    Ok(keys)
 }
 
-/// Remove existing detached `.sig`, `.db.sig`, and `.<key-id>.db.sig` sidecars alongside `image_path`.
+fn is_hex16(s: &str) -> bool {
+    s.len() == 16
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// True for recognized detached signature suffixes belonging to a single image:
+/// `.<16-hex-key-id>.sig`, legacy `.sig`, legacy `.db.sig`, and legacy `.<16-hex-key-id>.db.sig`.
+pub fn is_recognized_sig_suffix(suffix: &str) -> bool {
+    if suffix == ".sig" || suffix == ".db.sig" {
+        return true;
+    }
+    if let Some(mid) = suffix.strip_prefix('.').and_then(|s| s.strip_suffix(".sig")) {
+        if is_hex16(mid) {
+            return true;
+        }
+        if let Some(kid) = mid.strip_suffix(".db") {
+            return is_hex16(kid);
+        }
+    }
+    false
+}
+
+/// Remove recognized detached signature files (`<image>.<16-hex>.sig`, legacy `.sig`,
+/// `.db.sig`, and `.<16-hex>.db.sig`) alongside `image_path`.
 pub fn remove_existing_sigs(image_path: &Path) -> Result<()> {
     let Some(parent) = image_path
         .parent()
@@ -261,11 +311,15 @@ pub fn remove_existing_sigs(image_path: &Path) -> Result<()> {
         let Some(suffix) = name_str.strip_prefix(prefix) else {
             continue;
         };
-        if suffix == ".sig"
-            || suffix == ".db.sig"
-            || (suffix.starts_with('.') && suffix.ends_with(".db.sig"))
-        {
-            let _ = fs::remove_file(entry.path());
+        if is_recognized_sig_suffix(suffix) {
+            let path = entry.path();
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("removing stale signature {:?}", path));
+                }
+            }
         }
     }
     Ok(())
@@ -367,7 +421,7 @@ pub fn write_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::verify::verify_ed25519_digest;
+    use crate::verify::{ed25519_key_id_from_b64, parse_trusted_public_key};
 
     #[test]
     fn keygen_and_sign_digest_roundtrip() {
@@ -375,6 +429,7 @@ mod tests {
         let priv_key = tmp.path().join("keys/builder.key");
         let pub_key = tmp.path().join("builder.pub");
         let pub_b64 = generate_ed25519_keypair(&priv_key, &pub_key).unwrap();
+        let key_id = ed25519_key_id_from_b64(&pub_b64).unwrap();
         assert_eq!(fs::read_to_string(&pub_key).unwrap().trim(), pub_b64);
 
         let img = tmp.path().join("app.cfs");
@@ -391,8 +446,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.written_sidecars.len(), 1);
+        assert_eq!(
+            report.written_sidecars[0],
+            tmp.path().join(format!("app.cfs.{key_id}.sig"))
+        );
         let sig = fs::read(&report.written_sidecars[0]).unwrap();
-        verify_ed25519_digest(&digest, &sig, &pub_b64).unwrap();
+        let parsed = parse_trusted_public_key(fs::read(&pub_key).unwrap().as_slice()).unwrap();
+        assert_eq!(parsed.key_id(), key_id);
+        parsed.verify_digest(&digest, &sig).unwrap();
     }
 
     #[test]
@@ -414,5 +475,40 @@ mod tests {
         .unwrap_err();
         assert!(format!("{err:#}").contains("no signing keys found"), "{err:#}");
         assert_eq!(fs::read(&existing_sig).unwrap(), b"existing-sig");
+    }
+
+    #[test]
+    fn remove_existing_sigs_only_removes_recognized_suffixes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let img = tmp.path().join("app.cfs");
+        fs::write(&img, b"img").unwrap();
+
+        let kid = "0123456789abcdef";
+        let upper_kid = "0123456789ABCDEF";
+        let removed = [
+            "app.cfs.sig",
+            "app.cfs.db.sig",
+            &format!("app.cfs.{kid}.sig"),
+            &format!("app.cfs.{kid}.db.sig"),
+        ];
+        let kept = [
+            "app.cfs.debug.cfs",
+            &format!("app.cfs.debug.cfs.{kid}.sig"),
+            "app.cfs.debug.cfs.sig",
+            "app.cfs.nothex.sig",
+            &format!("app.cfs.{upper_kid}.sig"),
+        ];
+        for name in removed.iter().chain(kept.iter()) {
+            fs::write(tmp.path().join(name), b"x").unwrap();
+        }
+
+        remove_existing_sigs(&img).unwrap();
+
+        for name in removed {
+            assert!(!tmp.path().join(name).exists(), "expected {name} removed");
+        }
+        for name in kept {
+            assert!(tmp.path().join(name).exists(), "expected {name} preserved");
+        }
     }
 }

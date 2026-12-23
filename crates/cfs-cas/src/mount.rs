@@ -562,7 +562,7 @@ fn ensure_image_fd_verity(
                     Ok(())
                 }
                 Err(ref e) if is_verity_unsupported_enable(e) => bail!(
-                    "filesystem for EROFS image {:?} does not support fs-verity; pass --unsigned to mount without verity",
+                    "filesystem for EROFS image {:?} does not support fs-verity; pass --unverified to mount without verity",
                     image_path
                 ),
                 Err(e) => Err(anyhow::Error::new(e)).with_context(|| {
@@ -571,7 +571,7 @@ fn ensure_image_fd_verity(
             }
         }
         Err(ref e) if is_verity_unsupported_measure(e) => bail!(
-            "filesystem for EROFS image {:?} does not support fs-verity; pass --unsigned to mount without verity",
+            "filesystem for EROFS image {:?} does not support fs-verity; pass --unverified to mount without verity",
             image_path
         ),
         Err(e) => Err(anyhow::Error::new(e))
@@ -648,14 +648,14 @@ fn ensure_object_fd_verity(
                     Ok(())
                 }
                 Err(ref e) if is_verity_unsupported_enable(e) => bail!(
-                    "filesystem for backing object {rel:?} does not support fs-verity; pass --unsigned to mount without verity"
+                    "filesystem for backing object {rel:?} does not support fs-verity; pass --unverified to mount without verity"
                 ),
                 Err(e) => Err(anyhow::Error::new(e))
                     .with_context(|| format!("enabling fs-verity on backing object {rel:?}")),
             }
         }
         Err(ref e) if is_verity_unsupported_measure(e) => bail!(
-            "filesystem for backing object {rel:?} does not support fs-verity; pass --unsigned to mount without verity"
+            "filesystem for backing object {rel:?} does not support fs-verity; pass --unverified to mount without verity"
         ),
         Err(e) => Err(anyhow::Error::new(e))
             .with_context(|| format!("measuring fs-verity on backing object {rel:?}")),
@@ -1052,15 +1052,17 @@ mod tests {
         )
         .unwrap();
 
+        let trust_dir = cas.join("trust");
+        let bad_trust_dir = tmp.path().join("bad-trust");
+        fs::create_dir_all(&trust_dir).unwrap();
+        fs::create_dir_all(&bad_trust_dir).unwrap();
+
         let signing = SigningKey::generate(&mut OsRng);
         let key_path = tmp.path().join("builder.key");
-        let pub_path = tmp.path().join("builder.pub");
         fs::write(&key_path, signing.to_bytes()).unwrap();
-        let pub_b64 = base64::engine::Engine::encode(
-            &base64::engine::general_purpose::STANDARD,
-            signing.verifying_key().to_bytes(),
-        );
-        fs::write(&pub_path, &pub_b64).unwrap();
+        let pub_raw = signing.verifying_key().to_bytes();
+        let pub_id = cfs_sig::verify::public_key_id(&pub_raw);
+        fs::write(trust_dir.join(&pub_id), pub_raw).unwrap();
 
         sign_ref_in_cas(
             &cas,
@@ -1072,10 +1074,7 @@ mod tests {
         )
         .unwrap();
 
-        let verify_ok = VerifyConfig {
-            pub_key_b64: Some(pub_path.to_string_lossy().into_owned()),
-            ..Default::default()
-        };
+        let verify_ok = VerifyConfig::for_dir(&trust_dir);
 
         let absent_marker = tmp.path().join("verified-absent");
         let plan = prepare_verified_mount_with_marker(
@@ -1127,10 +1126,9 @@ mod tests {
         }
 
         let wrong_signing = SigningKey::generate(&mut OsRng);
-        let wrong_pub_b64 = base64::engine::Engine::encode(
-            &base64::engine::general_purpose::STANDARD,
-            wrong_signing.verifying_key().to_bytes(),
-        );
+        let wrong_raw = wrong_signing.verifying_key().to_bytes();
+        let wrong_id = cfs_sig::verify::public_key_id(&wrong_raw);
+        fs::write(bad_trust_dir.join(&wrong_id), wrong_raw).unwrap();
         let uncreated_mnt = tmp.path().join("mnt-bad");
         assert!(prepare_verified_mount(&MountOptions {
             cas: cas.clone(),
@@ -1138,10 +1136,7 @@ mod tests {
             mountpoint: Some(uncreated_mnt.clone()),
             restricted: false,
             require_verity: true,
-            verify: VerifyConfig {
-                pub_key_b64: Some(wrong_pub_b64),
-                ..Default::default()
-            },
+            verify: VerifyConfig::for_dir(&bad_trust_dir),
         })
         .is_err());
         assert!(!uncreated_mnt.exists());
@@ -1185,14 +1180,13 @@ mod tests {
         .unwrap();
         std::os::unix::fs::symlink("ssh-mesh-1.cfs", nested_dir.join("ssh-mesh.cfs")).unwrap();
         let nested_key = tmp.path().join("builder.key");
-        let nested_pub = tmp.path().join("builder.pub");
+        let nested_trust = tmp.path().join("nested-trust");
+        fs::create_dir_all(&nested_trust).unwrap();
         let signing2 = SigningKey::generate(&mut OsRng);
         fs::write(&nested_key, signing2.to_bytes()).unwrap();
-        let pub2_b64 = base64::engine::Engine::encode(
-            &base64::engine::general_purpose::STANDARD,
-            signing2.verifying_key().to_bytes(),
-        );
-        fs::write(&nested_pub, &pub2_b64).unwrap();
+        let pub2_raw = signing2.verifying_key().to_bytes();
+        let pub2_id = cfs_sig::verify::public_key_id(&pub2_raw);
+        fs::write(nested_trust.join(&pub2_id), pub2_raw).unwrap();
         sign_ref_in_cas(
             &cas,
             "costinm/ssh-mesh/ssh-mesh-1.cfs",
@@ -1208,10 +1202,7 @@ mod tests {
             mountpoint: None,
             restricted: true,
             require_verity: true,
-            verify: VerifyConfig {
-                pub_key_b64: Some(nested_pub.to_string_lossy().into_owned()),
-                ..Default::default()
-            },
+            verify: VerifyConfig::for_dir(&nested_trust),
         })
         .unwrap();
         assert_eq!(nested_plan.stem, "costinm/ssh-mesh/ssh-mesh");
@@ -1324,8 +1315,8 @@ mod tests {
             )
             .unwrap_err();
             assert!(
-                format!("{err:#}").contains("--unsigned"),
-                "expected --unsigned hint when verity unsupported, got: {err:#}"
+                format!("{err:#}").contains("--unverified"),
+                "expected --unverified hint when verity unsupported, got: {err:#}"
             );
             assert!(!marker.exists());
             return;

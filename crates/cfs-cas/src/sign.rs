@@ -8,18 +8,18 @@ use anyhow::{bail, Context, Result};
 use base64::Engine;
 
 pub use cfs_sig::decode_pem_block;
+pub use cfs_sig::verify::ed25519_key_id_from_b64;
 pub use cfs_sig::sign::{
     generate_ed25519_keypair, load_ed25519_signing_key, load_rsa_private_key, remove_existing_sigs,
     sign_digest_sidecars, sign_ed25519_digest, sign_rsa_digest, write_atomic_mode, SignOptions,
     SignReport,
 };
 
-use crate::config::CfsConfig;
 use crate::store::CasStore;
 use fs_verity::compute_verity_sha256 as compute_verity;
 
 /// Sign an image file directly using its `fsverity-sha256-12` digest,
-/// writing detached `.sig` / `.<key-id>.db.sig` sidecars.
+/// writing detached `.<16-hex-key-id>.sig` files.
 pub fn sign_image_file(image_path: &Path, opts: &SignOptions) -> Result<SignReport> {
     let resolved_img = image_path
         .canonicalize()
@@ -30,17 +30,11 @@ pub fn sign_image_file(image_path: &Path, opts: &SignOptions) -> Result<SignRepo
     sign_digest_sidecars(image_path, &digest, opts)
 }
 
-/// Ensure a builder Ed25519 keypair exists under `cas` (default `keys/builder.key` + `builder.pub`),
+/// Ensure a builder Ed25519 keypair exists under `cas` (`keys/builder.key` + `builder.pub`),
 /// returning `(priv_key_path, pub_key_b64)`.
-pub fn ensure_builder_keypair(cas: &Path, cfg: &CfsConfig) -> Result<(PathBuf, String)> {
-    let priv_path = cfg
-        .builder_key
-        .clone()
-        .unwrap_or_else(|| cas.join("keys/builder.key"));
-    let pub_path = cfg
-        .builder_pub
-        .clone()
-        .unwrap_or_else(|| cas.join("builder.pub"));
+pub fn ensure_builder_keypair(cas: &Path) -> Result<(PathBuf, String)> {
+    let priv_path = cas.join("keys/builder.key");
+    let pub_path = cas.join("builder.pub");
 
     if priv_path.exists() {
         let key = load_ed25519_signing_key(&priv_path)?;

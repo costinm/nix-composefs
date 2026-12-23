@@ -197,14 +197,19 @@ fn real_v1_erofs_pull_push_verify_and_checkout_roundtrip() {
     let erofs_v1 = fs::read(src_cas.join("images/refs").join(ref_name)).unwrap();
     let digest_v1 = sync_compute_verity(&erofs_v1);
     let signing_key = SigningKey::generate(&mut OsRng);
-    let pub_key_b64 =
-        base64::engine::general_purpose::STANDARD.encode(signing_key.verifying_key().as_bytes());
+    let pub_raw = signing_key.verifying_key().to_bytes();
+    let pub_id = cfs_sig::verify::public_key_id(&pub_raw);
     let sig_v1 = signing_key.sign(&digest_v1).to_bytes();
-    let db_sig_v1 = b"mock-rsa-db-sig-v1";
+    let extra_sig_v1 = b"mock-rsa-sig-v1";
 
     let src_ref = src_cas.join("images/refs").join(ref_name);
-    fs::write(format!("{}.sig", src_ref.display()), sig_v1).unwrap();
-    fs::write(format!("{}.0123456789abcdef.db.sig", src_ref.display()), db_sig_v1).unwrap();
+    fs::write(format!("{}.{pub_id}.sig", src_ref.display()), sig_v1).unwrap();
+    fs::write(format!("{}.0123456789abcdef.sig", src_ref.display()), extra_sig_v1).unwrap();
+
+    fs::create_dir_all(dst_cas.join("trust")).unwrap();
+    fs::write(dst_cas.join("trust").join(&pub_id), pub_raw).unwrap();
+    fs::create_dir_all(push_cas.join("trust")).unwrap();
+    fs::write(push_cas.join("trust").join(&pub_id), pub_raw).unwrap();
 
     // Serve src_cas on a Unix socket until stopped.
     let src_sock = tmp.path().join("src.sock");
@@ -215,7 +220,8 @@ fn real_v1_erofs_pull_push_verify_and_checkout_roundtrip() {
             read_only: true,
             require_verity: false,
             verify_existing: true,
-            unsigned: false,
+            unverified: false,
+            skip_hash: false,
             verify: VerifyConfig::default(),
         },
     );
@@ -230,11 +236,9 @@ fn real_v1_erofs_pull_push_verify_and_checkout_roundtrip() {
             native_dir: None,
             require_verity: false,
             verify_existing: false,
-            unsigned: false,
-            verify: VerifyConfig {
-                pub_key_b64: Some(pub_key_b64.clone()),
-                ..Default::default()
-            },
+            unverified: false,
+            skip_hash: false,
+            verify: VerifyConfig::for_dir(dst_cas.join("trust")),
         },
     )
     .unwrap();
@@ -253,6 +257,7 @@ fn real_v1_erofs_pull_push_verify_and_checkout_roundtrip() {
         dest: checkout_dir.clone(),
         subpath: None,
         require_verity: false,
+        skip_verity: false,
         register_nix_db: false,
         force: false,
         print_nix_db: false,
@@ -270,7 +275,7 @@ fn real_v1_erofs_pull_push_verify_and_checkout_roundtrip() {
     let erofs_v2 = fs::read(&src_ref).unwrap();
     let digest_v2 = sync_compute_verity(&erofs_v2);
     let sig_v2 = signing_key.sign(&digest_v2).to_bytes();
-    fs::write(format!("{}.sig", src_ref.display()), sig_v2).unwrap();
+    fs::write(format!("{}.{pub_id}.sig", src_ref.display()), sig_v2).unwrap();
 
     let report2 = pull(
         &target,
@@ -281,11 +286,9 @@ fn real_v1_erofs_pull_push_verify_and_checkout_roundtrip() {
             native_dir: None,
             require_verity: false,
             verify_existing: false,
-            unsigned: false,
-            verify: VerifyConfig {
-                pub_key_b64: Some(pub_key_b64.clone()),
-                ..Default::default()
-            },
+            unverified: false,
+            skip_hash: false,
+            verify: VerifyConfig::for_dir(dst_cas.join("trust")),
         },
     )
     .unwrap();
@@ -302,11 +305,9 @@ fn real_v1_erofs_pull_push_verify_and_checkout_roundtrip() {
             read_only: false,
             require_verity: false,
             verify_existing: false,
-            unsigned: false,
-            verify: VerifyConfig {
-                pub_key_b64: Some(pub_key_b64),
-                ..Default::default()
-            },
+            unverified: false,
+            skip_hash: false,
+            verify: VerifyConfig::for_dir(push_cas.join("trust")),
         },
     );
 
@@ -317,15 +318,15 @@ fn real_v1_erofs_pull_push_verify_and_checkout_roundtrip() {
             cas: dst_cas,
             image: ref_name.to_owned(),
             dest_image: Some("pushed/fw.erofs".into()),
-            unsigned: false,
+            unverified: false,
         },
     )
     .unwrap();
     assert_eq!(push_report.objects_transferred, 2);
     assert!(push_cas.join("images/refs/pushed/fw.erofs").exists());
     assert_eq!(
-        fs::read(push_cas.join("images/refs/pushed/fw.erofs.0123456789abcdef.db.sig")).unwrap(),
-        db_sig_v1
+        fs::read(push_cas.join("images/refs/pushed/fw.erofs.0123456789abcdef.sig")).unwrap(),
+        extra_sig_v1
     );
     push_srv.stop();
 }
@@ -342,8 +343,8 @@ fn end_to_end_builder_signer_worker() {
 
     // 1. Builder init (auto-creates config + keys/builder.key + builder.pub).
     let init_out = Command::new(nix_cfs)
-        .args(["init", "--cas"])
-        .arg(&builder_cas)
+        .env("CFS_CAS", &builder_cas)
+        .args(["init"])
         .output()
         .unwrap();
     assert!(
@@ -351,7 +352,7 @@ fn end_to_end_builder_signer_worker() {
         "nix-cfs init failed: {}",
         String::from_utf8_lossy(&init_out.stderr)
     );
-    assert!(builder_cas.join("config").exists());
+    assert!(builder_cas.join("worker.conf").exists());
     assert_eq!(
         fs::metadata(builder_cas.join("keys/builder.key"))
             .unwrap()
@@ -371,8 +372,8 @@ fn end_to_end_builder_signer_worker() {
     fs::write(target_app.join("VERSION"), b"1.0\n").unwrap();
 
     let build_out = Command::new(nix_cfs)
-        .args(["build", "--cas"])
-        .arg(&builder_cas)
+        .env("CFS_CAS", &builder_cas)
+        .args(["build"])
         .arg(&target_app)
         .output()
         .unwrap();
@@ -381,8 +382,10 @@ fn end_to_end_builder_signer_worker() {
         "nix-cfs build target/app failed: {}",
         String::from_utf8_lossy(&build_out.stderr)
     );
+    let builder_pub = fs::read_to_string(builder_cas.join("builder.pub")).unwrap();
+    let builder_kid = cfs_sig::verify::ed25519_key_id_from_b64(&builder_pub).unwrap();
     assert!(builder_cas.join("images/refs/app.cfs").exists());
-    assert!(builder_cas.join("images/refs/app.cfs.sig").exists());
+    assert!(builder_cas.join(format!("images/refs/app.cfs.{builder_kid}.sig")).exists());
 
     // Direct `--no-copy` build writes `sources.redb` with zero backing-object copies in CAS.
     let direct_tree = root.join("direct-tree");
@@ -392,9 +395,8 @@ fn end_to_end_builder_signer_worker() {
     let direct_digest = sync_compute_verity(&direct_bytes);
     fs::write(direct_tree.join("payload.bin"), &direct_bytes).unwrap();
     let direct_out = Command::new(nix_cfs)
-        .args(["build", "--no-copy", "--cas"])
-        .arg(&direct_cas)
-        .args(["--image", "direct-app"])
+        .env("CFS_CAS", &direct_cas)
+        .args(["build", "--no-copy", "--image", "direct-app"])
         .arg(&direct_tree)
         .output()
         .unwrap();
@@ -421,11 +423,16 @@ fn end_to_end_builder_signer_worker() {
             read_only: true,
             require_verity: false,
             verify_existing: false,
-            unsigned: true,
+            unverified: true,
+            skip_hash: false,
             verify: VerifyConfig::default(),
         },
     );
     let direct_pull_cas = root.join("direct-pull-cas");
+    let direct_pub = fs::read_to_string(direct_cas.join("builder.pub")).unwrap();
+    let direct_kid = cfs_sig::verify::ed25519_key_id_from_b64(&direct_pub).unwrap();
+    fs::create_dir_all(direct_pull_cas.join("trust")).unwrap();
+    fs::write(direct_pull_cas.join("trust").join(&direct_kid), &direct_pub).unwrap();
     pull(
         &RemoteTarget::Unix(direct_sock),
         &PullOptions {
@@ -435,11 +442,9 @@ fn end_to_end_builder_signer_worker() {
             native_dir: None,
             require_verity: false,
             verify_existing: false,
-            unsigned: true,
-            verify: VerifyConfig {
-                pub_keys_b64: vec![direct_cas.join("builder.pub").display().to_string()],
-                ..Default::default()
-            },
+            unverified: true,
+            skip_hash: false,
+            verify: VerifyConfig::for_dir(direct_pull_cas.join("trust")),
         },
     )
     .unwrap();
@@ -454,7 +459,7 @@ fn end_to_end_builder_signer_worker() {
         direct_bytes
     );
 
-    // 2. Signer pulls `app` verifying `builder.pub` from config, then signs with RSA db key.
+    // 2. Signer pulls `app` (--unverified for builder build), then signs with RSA X.509 key.
     let b_sock = root.join("builder.sock");
     let b_srv = TestUnixServer::spawn(
         &b_sock,
@@ -463,23 +468,20 @@ fn end_to_end_builder_signer_worker() {
             read_only: true,
             require_verity: false,
             verify_existing: false,
-            unsigned: true,
+            unverified: true,
+            skip_hash: false,
             verify: VerifyConfig::default(),
         },
     );
 
     fs::create_dir_all(&signer_cas).unwrap();
     fs::write(
-        signer_cas.join("config"),
-        format!(
-            "remote = unix://{}\npub_key = {}\nunsigned = true\n",
-            b_sock.display(),
-            builder_cas.join("builder.pub").display()
-        ),
+        signer_cas.join("worker.conf"),
+        format!("remote = unix://{}\nunverified = true\n", b_sock.display()),
     )
     .unwrap();
     let s_cfg = CfsConfig::load_for_cas(&signer_cas).unwrap();
-    let s_target = RemoteTarget::parse(s_cfg.remote.as_deref(), None, None, vec![]).unwrap();
+    let s_target = RemoteTarget::parse(s_cfg.remote.as_deref(), None).unwrap();
     pull(
         &s_target,
         &PullOptions {
@@ -489,11 +491,9 @@ fn end_to_end_builder_signer_worker() {
             native_dir: None,
             require_verity: false,
             verify_existing: false,
-            unsigned: s_cfg.unsigned.unwrap_or(false),
-            verify: VerifyConfig {
-                pub_keys_b64: s_cfg.pub_keys.clone(),
-                ..Default::default()
-            },
+            unverified: s_cfg.unverified.unwrap_or(false),
+            skip_hash: false,
+            verify: VerifyConfig::default(),
         },
     )
     .unwrap();
@@ -550,41 +550,26 @@ fn end_to_end_builder_signer_worker() {
 
     let keys_dir = root.join("signer-keys");
     fs::create_dir_all(&keys_dir).unwrap();
-    fs::write(keys_dir.join("db.key"), &key_pem).unwrap();
-    fs::write(keys_dir.join("db.crt"), &cert_pem).unwrap();
-
-    const EFI_CERT_X509_GUID: [u8; 16] = [
-        0xa1, 0x59, 0xc0, 0xa5, 0xe4, 0x94, 0xa7, 0x4a, 0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b,
-        0xf0, 0x72,
-    ];
-    let sig_size = (16 + cert_der.len()) as u32;
-    let list_size = 28 + sig_size;
-    let mut efi_var = vec![6, 0, 0, 0];
-    efi_var.extend_from_slice(&EFI_CERT_X509_GUID);
-    efi_var.extend_from_slice(&list_size.to_le_bytes());
-    efi_var.extend_from_slice(&0u32.to_le_bytes());
-    efi_var.extend_from_slice(&sig_size.to_le_bytes());
-    efi_var.extend_from_slice(&[0u8; 16]);
-    efi_var.extend_from_slice(&cert_der);
-    let efi_dir = root.join("efivars");
-    fs::create_dir_all(&efi_dir).unwrap();
-    fs::write(efi_dir.join("db-d719b2cb-3d3a-4596-a3bc-dad00e67656f"), &efi_var).unwrap();
+    fs::write(keys_dir.join("rsa.key"), &key_pem).unwrap();
+    fs::write(keys_dir.join("rsa.crt"), &cert_pem).unwrap();
+    let key_id = cfs_sig::verify::parse_x509_der(&cert_der).unwrap().key_id;
 
     sign_ref_in_cas(
         &signer_cas,
         "app",
         &SignOptions {
             sign_keys_dir: Some(keys_dir),
-            db_key: None,
-            db_cert: None,
+            rsa_key: None,
+            rsa_cert: None,
             ed25519_key: None,
             replace_sigs: true,
         },
     )
     .unwrap();
     assert!(!signer_cas.join("images/refs/app.cfs.sig").exists());
+    assert!(signer_cas.join(format!("images/refs/app.cfs.{key_id}.sig")).exists());
 
-    // 3a. Worker pulls from `signer` over `cfs-sync` Unix socket using `config` defaults.
+    // 3a. Worker pulls from `signer` trusting <worker_cas>/trust/<key_id>.
     let s_sock = root.join("signer.sock");
     let s_srv = TestUnixServer::spawn(
         &s_sock,
@@ -593,23 +578,21 @@ fn end_to_end_builder_signer_worker() {
             read_only: true,
             require_verity: false,
             verify_existing: false,
-            unsigned: true,
+            unverified: true,
+            skip_hash: false,
             verify: VerifyConfig::default(),
         },
     );
 
-    fs::create_dir_all(&worker_cas).unwrap();
+    fs::create_dir_all(worker_cas.join("trust")).unwrap();
+    fs::write(worker_cas.join("trust").join(&key_id), &cert_pem).unwrap();
     fs::write(
-        worker_cas.join("config"),
-        format!(
-            "remote = unix://{}\nverify_db = true\nefi_path = {}\n",
-            s_sock.display(),
-            efi_dir.display()
-        ),
+        worker_cas.join("worker.conf"),
+        format!("remote = unix://{}\n", s_sock.display()),
     )
     .unwrap();
     let w_cfg = CfsConfig::load_for_cas(&worker_cas).unwrap();
-    let w_target = RemoteTarget::parse(w_cfg.remote.as_deref(), None, None, vec![]).unwrap();
+    let w_target = RemoteTarget::parse(w_cfg.remote.as_deref(), None).unwrap();
     pull(
         &w_target,
         &PullOptions {
@@ -619,12 +602,9 @@ fn end_to_end_builder_signer_worker() {
             native_dir: None,
             require_verity: false,
             verify_existing: false,
-            unsigned: false,
-            verify: VerifyConfig {
-                verify_db: w_cfg.verify_db.unwrap_or(false),
-                efi_path: w_cfg.efi_path.clone(),
-                ..Default::default()
-            },
+            unverified: false,
+            skip_hash: false,
+            verify: VerifyConfig::for_dir(worker_cas.join("trust")),
         },
     )
     .unwrap();
@@ -634,9 +614,8 @@ fn end_to_end_builder_signer_worker() {
     // 4. Positional checkout `nix-cfs checkout app <DEST>` restores exact files.
     let checkout_out_dir = root.join("checked-out");
     let ck = Command::new(nix_cfs)
-        .args(["checkout", "--cas"])
-        .arg(&worker_cas)
-        .arg("app")
+        .env("CFS_CAS", &worker_cas)
+        .args(["checkout", "app"])
         .arg(&checkout_out_dir)
         .output()
         .unwrap();
@@ -715,7 +694,8 @@ fn direct_no_copy_stat_cache_invalidation_and_multipath_fallback() {
             read_only: true,
             require_verity: false,
             verify_existing: false,
-            unsigned: true,
+            unverified: true,
+            skip_hash: false,
             verify: VerifyConfig::default(),
         },
     );
@@ -729,7 +709,8 @@ fn direct_no_copy_stat_cache_invalidation_and_multipath_fallback() {
             native_dir: None,
             require_verity: false,
             verify_existing: false,
-            unsigned: true,
+            unverified: true,
+            skip_hash: false,
             verify: VerifyConfig::default(),
         },
     )
@@ -771,7 +752,8 @@ fn direct_no_copy_stat_cache_invalidation_and_multipath_fallback() {
             read_only: true,
             require_verity: false,
             verify_existing: false,
-            unsigned: true,
+            unverified: true,
+            skip_hash: false,
             verify: VerifyConfig::default(),
         },
     );
@@ -785,7 +767,8 @@ fn direct_no_copy_stat_cache_invalidation_and_multipath_fallback() {
             native_dir: None,
             require_verity: false,
             verify_existing: false,
-            unsigned: true,
+            unverified: true,
+            skip_hash: false,
             verify: VerifyConfig::default(),
         },
     )
@@ -882,8 +865,7 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
     assert_eq!(dup_entry.redirect.as_deref(), Some(b"/bin/app".as_slice()));
 
     // Sign with Ed25519 builder keypair.
-    let cfg_b = CfsConfig::load_for_cas(&builder_cas).unwrap();
-    let (priv_key, pub_b64) = ensure_builder_keypair(&builder_cas, &cfg_b).unwrap();
+    let (priv_key, pub_b64) = ensure_builder_keypair(&builder_cas).unwrap();
     sign_ref_in_cas(
         &builder_cas,
         "pkg.cfs",
@@ -903,10 +885,17 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
             read_only: true,
             require_verity: false,
             verify_existing: true,
-            unsigned: false,
+            unverified: false,
+            skip_hash: false,
             verify: VerifyConfig::default(),
         },
     );
+
+    let pub_id = cfs_sig::verify::ed25519_key_id_from_b64(&pub_b64).unwrap();
+    fs::create_dir_all(worker_cas.join("trust")).unwrap();
+    fs::write(worker_cas.join("trust").join(&pub_id), &pub_b64).unwrap();
+    fs::create_dir_all(peer2_cas.join("trust")).unwrap();
+    fs::write(peer2_cas.join("trust").join(&pub_id), &pub_b64).unwrap();
 
     let pull1 = pull(
         &RemoteTarget::Unix(b_sock.clone()),
@@ -917,11 +906,9 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
             native_dir: Some(worker_data.clone()),
             require_verity: false,
             verify_existing: false,
-            unsigned: false,
-            verify: VerifyConfig {
-                pub_key_b64: Some(pub_b64.clone()),
-                ..Default::default()
-            },
+            unverified: false,
+            skip_hash: false,
+            verify: VerifyConfig::for_dir(worker_cas.join("trust")),
         },
     )
     .unwrap();
@@ -988,11 +975,9 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
             native_dir: Some(worker_data.clone()),
             require_verity: false,
             verify_existing: false,
-            unsigned: false,
-            verify: VerifyConfig {
-                pub_key_b64: Some(pub_b64.clone()),
-                ..Default::default()
-            },
+            unverified: false,
+            skip_hash: false,
+            verify: VerifyConfig::for_dir(worker_cas.join("trust")),
         },
     )
     .unwrap();
@@ -1015,7 +1000,8 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
             read_only: true,
             require_verity: false,
             verify_existing: true,
-            unsigned: false,
+            unverified: false,
+            skip_hash: false,
             verify: VerifyConfig::default(),
         },
     );
@@ -1029,11 +1015,9 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
             native_dir: Some(peer2_data.clone()),
             require_verity: false,
             verify_existing: false,
-            unsigned: false,
-            verify: VerifyConfig {
-                pub_key_b64: Some(pub_b64),
-                ..Default::default()
-            },
+            unverified: false,
+            skip_hash: false,
+            verify: VerifyConfig::for_dir(peer2_cas.join("trust")),
         },
     )
     .unwrap();
@@ -1065,7 +1049,8 @@ fn native_pull_rejects_standard_cas_redirect_image() {
             read_only: true,
             require_verity: false,
             verify_existing: false,
-            unsigned: true,
+            unverified: true,
+            skip_hash: false,
             verify: VerifyConfig::default(),
         },
     );
@@ -1079,7 +1064,8 @@ fn native_pull_rejects_standard_cas_redirect_image() {
             native_dir: Some(dst_data),
             require_verity: false,
             verify_existing: false,
-            unsigned: true,
+            unverified: true,
+            skip_hash: false,
             verify: VerifyConfig::default(),
         },
     )

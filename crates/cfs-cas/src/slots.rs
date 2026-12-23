@@ -1357,14 +1357,12 @@ mod tests {
         let signing = SigningKey::generate(&mut OsRng);
         let key_path = tmp.path().join("signer.key");
         fs::write(&key_path, signing.to_bytes()).unwrap();
-        let pub_b64 = base64::engine::Engine::encode(
-            &base64::engine::general_purpose::STANDARD,
-            signing.verifying_key().to_bytes(),
-        );
-        let verify = VerifyConfig {
-            pub_key_b64: Some(pub_b64.clone()),
-            ..Default::default()
-        };
+        let pub_raw = signing.verifying_key().to_bytes();
+        let key_id = cfs_sig::verify::public_key_id(&pub_raw);
+        let trust_dir = cas.join("trust");
+        fs::create_dir_all(&trust_dir).unwrap();
+        fs::write(trust_dir.join(&key_id), pub_raw).unwrap();
+        let verify = VerifyConfig::for_dir(&trust_dir);
 
         let d1 = add_signed_version(
             &cas,
@@ -1551,8 +1549,8 @@ mod tests {
             ]
         );
         assert!(!dir.join("ssh-mesh-1.cfs").exists());
-        assert!(!dir.join("ssh-mesh-1.cfs.sig").exists());
-        assert!(dir.join("ssh-mesh-5.cfs.sig").is_file());
+        assert!(!dir.join(format!("ssh-mesh-1.cfs.{key_id}.sig")).exists());
+        assert!(dir.join(format!("ssh-mesh-5.cfs.{key_id}.sig")).is_file());
         assert_eq!(list_slot_apps(&cas).unwrap(), vec![app.clone()]);
         let json = format_slot_status_json(&[slot_status(&cas, &app).unwrap()]);
         assert!(json.contains("\"version\":5"));
@@ -1571,8 +1569,12 @@ mod tests {
         CasStore::open_or_create(&cas).unwrap();
         let builder_key = tmp.path().join("builder.key");
         let prod_key = tmp.path().join("prod.key");
-        fs::write(&builder_key, SigningKey::generate(&mut OsRng).to_bytes()).unwrap();
-        fs::write(&prod_key, SigningKey::generate(&mut OsRng).to_bytes()).unwrap();
+        let builder_sk = SigningKey::generate(&mut OsRng);
+        let prod_sk = SigningKey::generate(&mut OsRng);
+        let builder_kid = cfs_sig::verify::public_key_id(&builder_sk.verifying_key().to_bytes());
+        let prod_kid = cfs_sig::verify::public_key_id(&prod_sk.verifying_key().to_bytes());
+        fs::write(&builder_key, builder_sk.to_bytes()).unwrap();
+        fs::write(&prod_key, prod_sk.to_bytes()).unwrap();
 
         let store = CasStore::open_existing(&cas).unwrap();
         let img1 = b"erofs-unversioned-v1";
@@ -1581,7 +1583,13 @@ mod tests {
             erofs: img1.to_vec(),
             sidecars: vec![],
         };
-        store.commit_ref_and_sidecars("app.cfs", &bundle1, false, true).unwrap();
+        store
+            .commit_ref_and_sidecars(
+                "app.cfs",
+                &bundle1,
+                crate::store::ObjectWriteMode::VerifyDigestOnly,
+            )
+            .unwrap();
         sign_ref_in_cas(
             &cas,
             "app.cfs",
@@ -1591,7 +1599,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(cas.join("images/refs/app.cfs.sig").exists());
+        assert!(cas.join(format!("images/refs/app.cfs.{builder_kid}.sig")).exists());
 
         let rep1 = publish_versioned_signed_ref(
             &cas,
@@ -1604,8 +1612,8 @@ mod tests {
         )
         .unwrap();
         assert!(rep1.image_path.ends_with("app-1.cfs"));
-        assert!(!cas.join("images/refs/app.cfs.sig").exists());
-        assert!(cas.join("images/refs/app-1.cfs.sig").is_file());
+        assert!(!cas.join(format!("images/refs/app.cfs.{builder_kid}.sig")).exists());
+        assert!(cas.join(format!("images/refs/app-1.cfs.{prod_kid}.sig")).is_file());
         assert_eq!(
             fs::read_link(cas.join("images/refs/app.cfs")).unwrap(),
             Path::new("app-1.cfs")
@@ -1618,7 +1626,13 @@ mod tests {
             erofs: img2.to_vec(),
             sidecars: vec![],
         };
-        store.commit_ref_and_sidecars("app.cfs", &bundle2, false, true).unwrap();
+        store
+            .commit_ref_and_sidecars(
+                "app.cfs",
+                &bundle2,
+                crate::store::ObjectWriteMode::VerifyDigestOnly,
+            )
+            .unwrap();
         assert_eq!(next_version_ref(&cas, "app").unwrap(), "app-2.cfs");
 
         let rep2 = publish_versioned_signed_ref(
@@ -1632,7 +1646,7 @@ mod tests {
         )
         .unwrap();
         assert!(rep2.image_path.ends_with("app-2.cfs"));
-        assert!(cas.join("images/refs/app-2.cfs.sig").is_file());
+        assert!(cas.join(format!("images/refs/app-2.cfs.{prod_kid}.sig")).is_file());
         assert_eq!(
             fs::read_link(cas.join("images/refs/app.cfs")).unwrap(),
             Path::new("app-2.cfs")
@@ -1649,8 +1663,7 @@ mod tests {
                     erofs: d_raw.to_vec(),
                     sidecars: vec![],
                 },
-                false,
-                true,
+                crate::store::ObjectWriteMode::VerifyDigestOnly,
             )
             .unwrap();
         let next_dest = resolve_next_pull_dest(&cas, None, "direct-app.cfs")

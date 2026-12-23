@@ -57,6 +57,8 @@ pub struct CheckoutOptions {
     pub subpath: Option<PathBuf>,
     /// Require kernel fs-verity to be enabled on every external object.
     pub require_verity: bool,
+    /// Skip kernel fs-verity ioctls while still verifying userspace `fsverity-sha256-12` digests.
+    pub skip_verity: bool,
     /// Register checked-out top-level Nix store paths in the Nix DB via `nix-store --load-db`.
     pub register_nix_db: bool,
     /// Re-materialize and re-register all paths even if already valid in the Nix DB.
@@ -80,6 +82,8 @@ pub struct ExportOptions {
     pub subpath: Option<PathBuf>,
     /// Require kernel fs-verity to be enabled on every backing CAS object.
     pub require_verity: bool,
+    /// Skip kernel fs-verity ioctls while still verifying userspace `fsverity-sha256-12` digests.
+    pub skip_verity: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,6 +123,8 @@ pub struct OptCheckoutOptions {
     pub name: Option<String>,
     /// Require kernel fs-verity to be enabled on every external object (hardlink mode only).
     pub require_verity: bool,
+    /// Skip kernel fs-verity ioctls while still verifying userspace `fsverity-sha256-12` digests.
+    pub skip_verity: bool,
     /// Copy/CoW (`export`) instead of hardlinking when `<cas>` and `<opt_dir>` span filesystems.
     pub copy: bool,
     /// Remove superseded `<opt_dir>/.cfs/<name>-*` slot directories older than active and `-stable`.
@@ -285,6 +291,8 @@ pub fn checkout_opt(opts: &OptCheckoutOptions) -> Result<OptCheckoutReport> {
         let tmp_dir = slots_root.join(&tmp_name);
         let _ = remove_readonly_tree(&tmp_dir);
 
+        let subpath_for_fallback = subpath.clone();
+        let skip_verity = opts.skip_verity && !opts.require_verity;
         let mat = if opts.copy {
             export(&ExportOptions {
                 cas: opts.cas.clone(),
@@ -292,6 +300,7 @@ pub fn checkout_opt(opts: &OptCheckoutOptions) -> Result<OptCheckoutReport> {
                 dest: tmp_dir.clone(),
                 subpath,
                 require_verity: opts.require_verity,
+                skip_verity,
             })
         } else {
             checkout(&CheckoutOptions {
@@ -300,6 +309,7 @@ pub fn checkout_opt(opts: &OptCheckoutOptions) -> Result<OptCheckoutReport> {
                 dest: tmp_dir.clone(),
                 subpath,
                 require_verity: opts.require_verity,
+                skip_verity,
                 register_nix_db: false,
                 force: false,
                 print_nix_db: false,
@@ -308,14 +318,31 @@ pub fn checkout_opt(opts: &OptCheckoutOptions) -> Result<OptCheckoutReport> {
         };
         let report = match mat {
             Ok(rep) => rep,
-            Err(err) => {
+            Err(err) if !opts.copy && is_cross_device_err(&err) => {
                 let _ = remove_readonly_tree(&tmp_dir);
-                if !opts.copy && is_cross_device_err(&err) {
+                if opts.require_verity {
                     return Err(err).context(format!(
-                        "hardlink checkout requires {:?} and {:?} on the same filesystem (use a `--cas` on the same filesystem or pass `--copy`)",
+                        "hardlink checkout with --require-verity requires {:?} and {:?} on the same filesystem",
                         opts.opt_dir, opts.cas
                     ));
                 }
+                match export(&ExportOptions {
+                    cas: opts.cas.clone(),
+                    image: opts.image.clone(),
+                    dest: tmp_dir.clone(),
+                    subpath: subpath_for_fallback,
+                    require_verity: false,
+                    skip_verity,
+                }) {
+                    Ok(rep) => rep,
+                    Err(export_err) => {
+                        let _ = remove_readonly_tree(&tmp_dir);
+                        return Err(export_err);
+                    }
+                }
+            }
+            Err(err) => {
+                let _ = remove_readonly_tree(&tmp_dir);
                 return Err(err);
             }
         };
@@ -453,6 +480,7 @@ fn materialize_target(
     subpath_parts: &[OsString],
     mode: CheckoutMode,
     require_verity: bool,
+    skip_verity: bool,
     skip_top_entries: &HashSet<OsString>,
     verified_objects: &mut HashMap<Sha256HashValue, VerifiedObj>,
     report: &mut CheckoutReport,
@@ -465,6 +493,7 @@ fn materialize_target(
             dest,
             mode,
             require_verity,
+            skip_verity,
             skip_top_entries,
             verified_objects,
             report,
@@ -491,6 +520,7 @@ fn materialize_target(
                 dest,
                 mode,
                 require_verity,
+                skip_verity,
                 skip_top_entries,
                 verified_objects,
                 report,
@@ -534,6 +564,7 @@ fn materialize_target(
                 &file_name,
                 mode,
                 require_verity,
+                skip_verity,
                 verified_objects,
                 report,
             )?;
@@ -596,7 +627,7 @@ pub fn checkout(opts: &CheckoutOptions) -> Result<CheckoutReport> {
 
     let mut verified_objects: HashMap<Sha256HashValue, VerifiedObj> = HashMap::new();
 
-    materialize_target(
+    if let Err(err) = materialize_target(
         &fs,
         checkout_dir,
         container_store_dir,
@@ -605,10 +636,19 @@ pub fn checkout(opts: &CheckoutOptions) -> Result<CheckoutReport> {
         &subpath_parts,
         CheckoutMode::Hardlink,
         opts.require_verity,
+        opts.skip_verity,
         &skip_top_entries,
         &mut verified_objects,
         &mut report,
-    )?;
+    ) {
+        if is_cross_device_err(&err) {
+            return Err(err).context(format!(
+                "hardlink checkout requires {:?} and {:?} on the same filesystem (use `nix-cfs export` across filesystems)",
+                opts.dest, opts.cas
+            ));
+        }
+        return Err(err);
+    }
 
     if opts.register_nix_db || opts.print_nix_db {
         let registration = build_nix_registration(
@@ -654,6 +694,7 @@ pub fn export(opts: &ExportOptions) -> Result<ExportReport> {
         &subpath_parts,
         CheckoutMode::CopyRw,
         opts.require_verity,
+        opts.skip_verity,
         &skip_top_entries,
         &mut verified_objects,
         &mut report,
@@ -759,6 +800,7 @@ fn materialize_directory_root(
     dest: &Path,
     mode: CheckoutMode,
     require_verity: bool,
+    skip_verity: bool,
     skip_top_entries: &HashSet<OsString>,
     verified_objects: &mut HashMap<Sha256HashValue, VerifiedObj>,
     report: &mut CheckoutReport,
@@ -782,6 +824,7 @@ fn materialize_directory_root(
         &dest_fd,
         mode,
         require_verity,
+        skip_verity,
         skip_opt,
         verified_objects,
         report,
@@ -824,6 +867,7 @@ fn materialize_dir_contents(
     dir_fd: &OwnedFd,
     mode: CheckoutMode,
     require_verity: bool,
+    skip_verity: bool,
     skip_names: Option<&HashSet<OsString>>,
     verified_objects: &mut HashMap<Sha256HashValue, VerifiedObj>,
     report: &mut CheckoutReport,
@@ -862,6 +906,7 @@ fn materialize_dir_contents(
                     &sub_fd,
                     mode,
                     require_verity,
+                    skip_verity,
                     None,
                     verified_objects,
                     report,
@@ -879,6 +924,7 @@ fn materialize_dir_contents(
                     name,
                     mode,
                     require_verity,
+                    skip_verity,
                     verified_objects,
                     report,
                 )?;
@@ -908,6 +954,7 @@ fn materialize_leaf(
     name: &OsStr,
     mode: CheckoutMode,
     require_verity: bool,
+    skip_verity: bool,
     verified_objects: &mut HashMap<Sha256HashValue, VerifiedObj>,
     report: &mut CheckoutReport,
 ) -> Result<()> {
@@ -934,6 +981,7 @@ fn materialize_leaf(
                     id,
                     *expected_size,
                     require_verity,
+                    skip_verity,
                     verified_objects,
                     report,
                 )?;
@@ -948,6 +996,7 @@ fn materialize_leaf(
                     id,
                     *expected_size,
                     require_verity,
+                    skip_verity,
                     verified_objects,
                     report,
                 )?;
@@ -1025,6 +1074,7 @@ fn export_external_file(
     id: &Sha256HashValue,
     expected_size: u64,
     require_verity: bool,
+    skip_verity: bool,
     verified_objects: &mut HashMap<Sha256HashValue, VerifiedObj>,
     report: &mut CheckoutReport,
 ) -> Result<bool> {
@@ -1058,7 +1108,7 @@ fn export_external_file(
         }
     } else {
         let verity_enabled =
-            verify_cas_object_readonly(&obj_fd, &obj_rel, id, require_verity)?;
+            verify_cas_object_readonly(&obj_fd, &obj_rel, id, require_verity, skip_verity)?;
         if verity_enabled {
             report.verity_enabled += 1;
         }
@@ -1162,7 +1212,11 @@ fn verify_cas_object_readonly(
     obj_rel: &str,
     expected_id: &Sha256HashValue,
     require_verity: bool,
+    skip_verity: bool,
 ) -> Result<bool> {
+    if skip_verity && !require_verity {
+        return Ok(false);
+    }
     match measure_verity::<Sha256HashValue>(obj_fd) {
         Ok(measured) => {
             ensure!(
@@ -1208,6 +1262,7 @@ fn materialize_external_file(
     id: &Sha256HashValue,
     expected_size: u64,
     require_verity: bool,
+    skip_verity: bool,
     verified_objects: &mut HashMap<Sha256HashValue, VerifiedObj>,
     report: &mut CheckoutReport,
 ) -> Result<()> {
@@ -1227,6 +1282,11 @@ fn materialize_external_file(
         .with_context(|| format!("opening CAS object {}", obj_rel))?;
 
         let st = fstat(&obj_fd).with_context(|| format!("stat CAS object {}", obj_rel))?;
+        ensure!(
+            FileType::from_raw_mode(st.st_mode) == FileType::RegularFile,
+            "CAS object {} is not a regular file",
+            obj_rel
+        );
         let actual_size = u64::try_from(st.st_size).context("negative object file size")?;
         ensure!(
             actual_size == expected_size,
@@ -1250,7 +1310,8 @@ fn materialize_external_file(
             }
         }
 
-        let verity_enabled = ensure_object_verity(&obj_fd, target_mode, &obj_rel, id, require_verity)?;
+        let verity_enabled =
+            ensure_object_verity(&obj_fd, target_mode, &obj_rel, id, require_verity, skip_verity)?;
         if verity_enabled {
             report.verity_enabled += 1;
         }
@@ -1292,7 +1353,11 @@ fn ensure_object_verity(
     obj_rel: &str,
     expected_id: &Sha256HashValue,
     require_verity: bool,
+    skip_verity: bool,
 ) -> Result<bool> {
+    if skip_verity && !require_verity {
+        return Ok(false);
+    }
     match measure_verity::<Sha256HashValue>(obj_fd) {
         Ok(measured) => {
             ensure!(

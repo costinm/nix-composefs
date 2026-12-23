@@ -139,8 +139,10 @@ dependencies = [
  "mnt-rt",
  "rand",
  "redb",
+ "rsa",
  "rustix",
  "tempfile",
+ "x509-cert",
 ]
 
 [[package]]
@@ -706,6 +708,7 @@ dependencies = [
  "anyhow",
  "base64",
  "cfs-cas",
+ "cfs-sig",
  "clap",
  "composefs",
  "composefs-sync",

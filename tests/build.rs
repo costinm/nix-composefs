@@ -93,9 +93,8 @@ fn build_populates_repository_from_nix32_completion() {
     // Operator visibility CLI commands (`ls`, `info`, `diff`) and rejection of dropped legacy top-level flags.
     let nix_cfs = env!("CARGO_BIN_EXE_nix-cfs");
     let ls_out = Command::new(nix_cfs)
-        .args(["ls", "--cas"])
-        .arg(&cas)
-        .args(["--json"])
+        .env("CFS_CAS", &cas)
+        .args(["ls", "--json"])
         .output()
         .unwrap();
     assert!(ls_out.status.success(), "{}", String::from_utf8_lossy(&ls_out.stderr));
@@ -104,9 +103,8 @@ fn build_populates_repository_from_nix32_completion() {
     assert!(ls_s.contains("slots/101.cfs"), "{ls_s}");
 
     let info_out = Command::new(nix_cfs)
-        .args(["info", "--cas"])
-        .arg(&cas)
-        .args(["system", "--json"])
+        .env("CFS_CAS", &cas)
+        .args(["info", "system", "--json"])
         .output()
         .unwrap();
     assert!(info_out.status.success(), "{}", String::from_utf8_lossy(&info_out.stderr));
@@ -115,9 +113,8 @@ fn build_populates_repository_from_nix32_completion() {
     assert!(info_s.contains("\"missing_count\":0"), "{info_s}");
 
     let diff_out = Command::new(nix_cfs)
-        .args(["diff", "--cas"])
-        .arg(&cas)
-        .args(["system.cfs", "slots/101.cfs"])
+        .env("CFS_CAS", &cas)
+        .args(["diff", "system.cfs", "slots/101.cfs"])
         .output()
         .unwrap();
     assert!(diff_out.status.success(), "{}", String::from_utf8_lossy(&diff_out.stderr));
@@ -147,9 +144,8 @@ fn build_populates_repository_from_nix32_completion() {
     }
     assert!(removed_one);
     let info_missing = Command::new(nix_cfs)
-        .args(["info", "--cas"])
-        .arg(&cas)
-        .args(["system.cfs", "--json"])
+        .env("CFS_CAS", &cas)
+        .args(["info", "system.cfs", "--json"])
         .output()
         .unwrap();
     assert!(info_missing.status.success());
@@ -159,7 +155,27 @@ fn build_populates_repository_from_nix32_completion() {
     for bad_args in [
         vec!["--gc"],
         vec!["--repo", "/tmp/unused", "gc"],
+        vec!["--cas", cas.to_str().unwrap(), "ls"],
         vec!["--image", "foo", "--source", "/tmp"],
+        vec!["build", "--source", "/tmp", "--image", "foo"],
+        vec!["build", "--in-place", "--image", "foo"],
+        vec!["build", "--direct", "--image", "foo"],
+        vec!["build", "--verify-existing", "--image", "foo"],
+        vec!["build", "--threads", "2", "--image", "foo"],
+        vec!["build", "--sign-key", "/tmp/k", "--image", "foo"],
+        vec!["import", "--copy", "/tmp"],
+        vec!["import", "--direct", "/tmp"],
+        vec!["import", "--verify-existing", "/tmp"],
+        vec!["import", "--threads", "2", "/tmp"],
+        vec!["import", "--sign-key", "/tmp/k", "/tmp"],
+        vec!["pack", "--copy", "app"],
+        vec!["pack", "--direct", "app"],
+        vec!["pack", "--verify-existing", "app"],
+        vec!["pack", "--threads", "2", "app"],
+        vec!["pack", "--sign-key", "/tmp/k", "app"],
+        vec!["checkout", "--load-db", "app"],
+        vec!["checkout", "--print-db", "app"],
+        vec!["init", "--sign-keys", "/tmp/keys"],
     ] {
         assert!(
             !Command::new(nix_cfs).args(&bad_args).output().unwrap().status.success(),
@@ -249,23 +265,9 @@ fn incremental_build_skips_rehashing_readonly_objects_unless_verify_existing() {
                 "expected digest mismatch with verify_existing={verify_existing}, got: {err:#}"
             );
         }
-
-        let cli_out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
-            .args(["build", "--copy", "--verify-existing", "--no-sign", "--cas"])
-            .arg(&cas)
-            .args(["--image", "fast-cli.cfs", "--source"])
-            .arg(&src)
-            .output()
-            .unwrap();
-        assert!(!cli_out.status.success());
-        let cli_stderr = String::from_utf8_lossy(&cli_out.stderr);
-        assert!(
-            cli_stderr.contains("digest mismatch"),
-            "expected CLI --verify-existing digest mismatch, got: {cli_stderr}"
-        );
     } else {
         // Without kernel fs-verity, same-size corruption kept at mode 0444 is
-        // trusted on default incremental build and caught when --verify-existing is set.
+        // trusted on default incremental build and caught when verify_existing=true.
         std::fs::set_permissions(&obj_path, std::fs::Permissions::from_mode(0o644)).unwrap();
         std::fs::write(&obj_path, [0x1b; 12288]).unwrap();
         std::fs::set_permissions(&obj_path, std::fs::Permissions::from_mode(0o444)).unwrap();
@@ -285,20 +287,6 @@ fn incremental_build_skips_rehashing_readonly_objects_unless_verify_existing() {
         assert!(
             format!("{strict_err:#}").contains("digest mismatch"),
             "expected digest mismatch with verify_existing=true, got: {strict_err:#}"
-        );
-
-        let cli_out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
-            .args(["build", "--copy", "--verify-existing", "--no-sign", "--cas"])
-            .arg(&cas)
-            .args(["--image", "fast-cli.cfs", "--source"])
-            .arg(&src)
-            .output()
-            .unwrap();
-        assert!(!cli_out.status.success());
-        let cli_stderr = String::from_utf8_lossy(&cli_out.stderr);
-        assert!(
-            cli_stderr.contains("digest mismatch"),
-            "expected CLI --verify-existing digest mismatch, got: {cli_stderr}"
         );
 
         // Writable mode (0644) must trigger verification even with verify_existing=false.
@@ -516,32 +504,33 @@ fn build_versioned_auto_increments_and_updates_active_alias() {
 
     let nix_cfs = env!("CARGO_BIN_EXE_nix-cfs");
     let out1 = Command::new(nix_cfs)
-        .args(["build", "--cas"])
-        .arg(&cas)
-        .args(["--copy", "--versioned", "--image", "app", "--source"])
+        .env("CFS_CAS", &cas)
+        .args(["build", "--copy", "--versioned", "--image", "app"])
         .arg(&src1)
         .output()
         .unwrap();
     assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
+    let builder_pub = std::fs::read_to_string(cas.join("builder.pub")).unwrap();
+    let builder_kid = cfs_sig::verify::ed25519_key_id_from_b64(&builder_pub).unwrap();
     assert!(cas.join("images/refs/app-1.cfs").exists());
-    assert!(cas.join("images/refs/app-1.cfs.sig").is_file());
+    assert!(cas.join(format!("images/refs/app-1.cfs.{builder_kid}.sig")).is_file());
     assert_eq!(
         std::fs::read_link(cas.join("images/refs/app.cfs")).unwrap(),
         Path::new("app-1.cfs")
     );
+    assert!(!cas.join(format!("images/refs/app.cfs.{builder_kid}.sig")).exists());
     assert!(!cas.join("images/refs/app.cfs.sig").exists());
 
     let out2 = Command::new(nix_cfs)
-        .args(["build", "--cas"])
-        .arg(&cas)
-        .args(["--copy", "--versioned", "--image", "app", "--source"])
+        .env("CFS_CAS", &cas)
+        .args(["build", "--copy", "--versioned", "--image", "app"])
         .arg(&src2)
         .output()
         .unwrap();
     assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
     assert!(cas.join("images/refs/app-1.cfs").exists());
     assert!(cas.join("images/refs/app-2.cfs").exists());
-    assert!(cas.join("images/refs/app-2.cfs.sig").is_file());
+    assert!(cas.join(format!("images/refs/app-2.cfs.{builder_kid}.sig")).is_file());
     assert_eq!(
         std::fs::read_link(cas.join("images/refs/app.cfs")).unwrap(),
         Path::new("app-2.cfs")

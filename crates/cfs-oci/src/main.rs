@@ -8,14 +8,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{bail, ensure, Context, Result};
-use clap::{ArgAction, Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 use cfs_cas::config::{
-    ensure_default_config, env_bool, env_string, normalize_ref_name, resolve_cas_dir, CfsConfig,
+    ensure_default_config_for_mode, env_string, normalize_ref_name, resolve_cas, CfsConfig,
     InitConfigOverrides,
 };
 use cfs_cas::slots::resolve_next_pull_dest;
-use cfs_cas::verify::{resolve_verify_config, VerifyInput};
+use cfs_cas::verify::{resolve_trust_dir_for_mode, resolve_unverified, VerifyConfig};
 use cfs_cas::PullOptions;
 use cfs_oci::pull::{
     is_oci_remote, normalize_oci_image_spec, pull_oci, pull_oci_multi, split_image_tag,
@@ -29,10 +29,6 @@ use cfs_oci::pull::{
     about = "Read-only OCI Distribution server and pull CLI for composefs CAS"
 )]
 struct Cli {
-    /// Composefs repository root (default: $CFS_CAS or /nix/var/cfs).
-    #[arg(long, global = true)]
-    cas: Option<PathBuf>,
-
     #[command(subcommand)]
     command: Commands,
 }
@@ -41,10 +37,9 @@ struct Cli {
 enum Commands {
     /// Serve composefs images and backing objects via a read-only OCI Distribution registry.
     Serve(ServeArgs),
-    /// Pull composefs image ref(s), sidecars, and missing CAS objects from an OCI remote or `ocidir://`.
+    /// Pull composefs image ref(s), detached signatures, and missing CAS objects from an OCI remote or `ocidir://`.
     Pull(PullArgs),
     /// Prune retained OCI metadata while the registry is stopped.
-    #[command(visible_alias = "prune-oci-cache")]
     PruneCache(PruneCacheArgs),
 }
 
@@ -54,44 +49,6 @@ struct ServeArgs {
     /// (`mesh-init` / `xinetd` `Accept = true` mode).
     #[arg(long)]
     listen: Option<SocketAddr>,
-
-    /// Serve HTTP/1.1 on stdin/stdout (default when `--listen` is omitted).
-    #[arg(long)]
-    stdio: bool,
-
-    /// Directory for retained OCI layers and tag history (default: `<cas>/cache/oci`).
-    #[arg(long)]
-    cache_dir: Option<PathBuf>,
-}
-
-#[derive(Args, Default)]
-struct VerifyArgs {
-    /// Base64-encoded 32-byte Ed25519 public key or key file path (repeatable; verifies `.sig`).
-    #[arg(long = "pub-key", value_name = "KEY_OR_PATH", action = ArgAction::Append)]
-    pub_keys: Vec<String>,
-
-    /// Verify `.<key-id>.db.sig` against X.509 RSA certificates in UEFI `db`.
-    #[arg(long)]
-    verify_db: bool,
-
-    /// EFI variables directory used with `--verify-db`.
-    #[arg(long, value_name = "DIR")]
-    efi_path: Option<PathBuf>,
-
-    /// X.509 certificate file (DER or PEM) to verify `.<key-id>.db.sig` or `.db.sig` (repeatable).
-    #[arg(long = "cert", value_name = "PATH", action = ArgAction::Append)]
-    certs: Vec<PathBuf>,
-}
-
-impl From<&VerifyArgs> for VerifyInput {
-    fn from(args: &VerifyArgs) -> Self {
-        Self {
-            pub_keys: args.pub_keys.clone(),
-            verify_db: args.verify_db,
-            efi_path: args.efi_path.clone(),
-            certs: args.certs.clone(),
-        }
-    }
 }
 
 #[derive(Args)]
@@ -114,20 +71,17 @@ struct PullArgs {
     #[arg(long)]
     remote: Option<String>,
 
-    /// Skip signature verification, kernel fs-verity, and per-object fsync (dev/trusted-transport pull).
+    /// Skip signature verification, kernel fs-verity, and per-object fsync (dev/unverified pull).
     #[arg(long, conflicts_with = "require_verity")]
-    unsigned: bool,
+    unverified: bool,
+
+    /// Require signature verification and download-time digest checks (overrides user-mode/config/env defaults).
+    #[arg(long, conflicts_with = "unverified")]
+    verify: bool,
 
     /// Require kernel fs-verity to be supported and enabled on every CAS object.
     #[arg(long)]
     require_verity: bool,
-
-    /// Re-hash existing CAS objects in userspace when kernel fs-verity is unsupported.
-    #[arg(long)]
-    verify_existing: bool,
-
-    #[command(flatten)]
-    verify: VerifyArgs,
 
     /// Stage the pulled ref into `<name>-next.cfs` (auto-assigns `<name>-<N>.cfs` locally if unversioned).
     #[arg(long)]
@@ -139,10 +93,6 @@ struct PruneCacheArgs {
     /// Retain this many recent publications per ref, plus this many latest releases.
     #[arg(long)]
     keep_releases: NonZeroUsize,
-
-    /// Cache directory used by the registry (default: `<cas>/cache/oci`).
-    #[arg(long)]
-    cache_dir: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -155,16 +105,17 @@ fn main() -> ExitCode {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
-    let cas = resolve_cas_dir(cli.cas);
+    let resolved = resolve_cas();
+    let cas = resolved.path;
+    let user_mode = resolved.user_mode;
     match cli.command {
         Commands::Serve(args) => {
-            let cache = args.cache_dir.unwrap_or_else(|| cas.join("cache/oci"));
-            let _ = args.stdio;
+            let cache = cas.join("cache/oci");
             cfs_oci::serve(cas, cache, args.listen)
         }
-        Commands::Pull(args) => run_pull(cas, args),
+        Commands::Pull(args) => run_pull(cas, user_mode, args),
         Commands::PruneCache(args) => {
-            let cache = args.cache_dir.unwrap_or_else(|| cas.join("cache/oci"));
+            let cache = cas.join("cache/oci");
             let removed = cfs_oci::prune::run(&cache, args.keep_releases.get())?;
             println!("OCI cache: pruned {removed} publication records");
             Ok(())
@@ -206,8 +157,8 @@ fn split_oci_target_spec(
     Ok((ensure_oci_remote(remote)?, normalize_oci_image_spec(spec)))
 }
 
-fn run_pull(cas: PathBuf, args: PullArgs) -> Result<()> {
-    let cfg = CfsConfig::load_for_cas(&cas)?;
+fn run_pull(cas: PathBuf, user_mode: bool, args: PullArgs) -> Result<()> {
+    let cfg = CfsConfig::load_for_mode(&cas, user_mode)?;
     let explicit_remote = args.remote.as_deref();
     let default_remote = explicit_remote
         .map(str::to_owned)
@@ -223,12 +174,14 @@ fn run_pull(cas: PathBuf, args: PullArgs) -> Result<()> {
         )?);
     }
 
-    let verify_input = VerifyInput::from(&args.verify);
-    let env_unsigned = env_bool(&["CFS_UNSIGNED"])?.unwrap_or(false);
-    let unsigned_mode = args.unsigned
-        || (!verify_input.has_explicit_verifier() && (env_unsigned || cfg.unsigned.unwrap_or(false)));
-    let unsigned = !args.require_verity && unsigned_mode;
-    let verify = resolve_verify_config(&cas, &verify_input, &cfg, args.unsigned, true)?;
+    let unverified_mode = resolve_unverified(args.verify, args.unverified, &cfg, false)?;
+    let skip_verity = !args.require_verity && (unverified_mode || user_mode);
+    let skip_hash = user_mode && unverified_mode && !args.require_verity;
+    let verify = if unverified_mode {
+        VerifyConfig::default()
+    } else {
+        VerifyConfig::for_dir(resolve_trust_dir_for_mode(&cas, user_mode))
+    };
 
     let (primary_base, primary_image) = &parsed_targets[0];
     let mut dest_image = args.dest_image.map(|d| normalize_ref_name(&d));
@@ -242,8 +195,9 @@ fn run_pull(cas: PathBuf, args: PullArgs) -> Result<()> {
         dest_image,
         native_dir: args.native_dir,
         require_verity: args.require_verity,
-        verify_existing: args.verify_existing,
-        unsigned,
+        verify_existing: false,
+        unverified: skip_verity,
+        skip_hash,
         verify,
     };
 
@@ -253,9 +207,9 @@ fn run_pull(cas: PathBuf, args: PullArgs) -> Result<()> {
     } else {
         pull_oci(primary_base, &opts)?
     };
-    let _ = ensure_default_config(&cas_for_cfg, &InitConfigOverrides::default())?;
+    let _ = ensure_default_config_for_mode(&cas_for_cfg, user_mode, &InitConfigOverrides::default())?;
     println!(
-        "pull: ref={:?} digest={} required={} transferred={} bytes={} sidecars={}",
+        "pull: ref={:?} digest={} required={} transferred={} bytes={} sigs={}",
         report.ref_name,
         report.erofs_digest,
         report.objects_required,

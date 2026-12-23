@@ -29,7 +29,7 @@ use self::proto::{
     REQ_BYE, REQ_GET_OBJECTS, REQ_GET_REF, REQ_LIST_REFS, REQ_PUT_OBJECTS, REQ_STAGE_REF,
     RESP_ERROR, RESP_MISSING_OBJECTS, RESP_OK, RESP_REF_DATA, RESP_REF_LIST,
 };
-use self::store::{validate_ref_name, CasStore, RefBundle};
+use self::store::{validate_ref_name, CasStore, ObjectWriteMode, RefBundle};
 use self::verify::VerifyConfig;
 
 /// Server configuration for `composefs-sync serve`.
@@ -39,8 +39,26 @@ pub struct ServeOptions {
     pub read_only: bool,
     pub require_verity: bool,
     pub verify_existing: bool,
-    pub unsigned: bool,
+    pub unverified: bool,
+    /// Skip userspace `fsverity-sha256-12` hashing on incoming push objects and EROFS images
+    /// (authenticated regular-user mode without `--verify`).
+    pub skip_hash: bool,
     pub verify: VerifyConfig,
+}
+
+impl ServeOptions {
+    /// Resolve the object write/verification mode for this server.
+    pub fn write_mode(&self) -> ObjectWriteMode {
+        if self.skip_hash {
+            ObjectWriteMode::Unchecked
+        } else if self.unverified {
+            ObjectWriteMode::VerifyDigestOnly
+        } else {
+            ObjectWriteMode::SealVerity {
+                require_verity: self.require_verity,
+            }
+        }
+    }
 }
 
 /// Client configuration for `composefs-sync push`.
@@ -49,21 +67,20 @@ pub struct PushOptions {
     pub cas: PathBuf,
     pub image: String,
     pub dest_image: Option<String>,
-    pub unsigned: bool,
+    pub unverified: bool,
 }
 
-/// Stream one `CFSSYNC1` object payload into `store`, verify its `fsverity-sha256-12`
-/// digest, enable kernel `fs-verity` (when supported), and publish into `objects/xx/<62-hex>`.
+/// Stream one `CFSSYNC1` object payload into `store`, applying `mode`
+/// (optional digest verification and kernel `fs-verity`), and publish into `objects/xx/<62-hex>`.
 pub fn write_verified_object(
     store: &CasStore,
     expected: &[u8; 32],
     size: u64,
     encoding: u8,
     reader: &mut impl Read,
-    require_verity: bool,
-    unsigned: bool,
+    mode: ObjectWriteMode,
 ) -> Result<bool> {
-    store.write_verified_object_with(expected, require_verity, unsigned, |writer| {
+    store.write_verified_object_with(expected, mode, |writer| {
         proto::recv_object_payload(reader, encoding, size, writer)
     })
 }
@@ -74,7 +91,6 @@ pub enum RemoteTarget {
     Unix(PathBuf),
     Mux {
         path: PathBuf,
-        remote_cas: Option<PathBuf>,
         remote_cmd: Option<String>,
         mesh_cmd: Option<String>,
     },
@@ -82,22 +98,15 @@ pub enum RemoteTarget {
     Ssh {
         destination: String,
         port: Option<u16>,
-        remote_cas: Option<PathBuf>,
         remote_cmd: Option<String>,
         ssh_cmd: Option<String>,
-        ssh_opts: Vec<String>,
     },
 }
 
 impl RemoteTarget {
     /// Parse a remote target specification (`ssh://...`, `mux://...`, `unix://...`,
     /// `tcp://...`, `/path`, or `[user@]host`).
-    pub fn parse(
-        remote: Option<&str>,
-        remote_cas: Option<PathBuf>,
-        remote_cmd: Option<String>,
-        ssh_opts: Vec<String>,
-    ) -> Result<Self> {
+    pub fn parse(remote: Option<&str>, remote_cmd: Option<String>) -> Result<Self> {
         let remote = remote.context("a remote target is required")?;
         if let Some(path) = remote.strip_prefix("unix://") {
             ensure!(!path.is_empty(), "empty unix:// socket path");
@@ -107,7 +116,6 @@ impl RemoteTarget {
             ensure!(!path.is_empty(), "empty mux:// socket path");
             return Ok(Self::Mux {
                 path: PathBuf::from(path),
-                remote_cas,
                 remote_cmd,
                 mesh_cmd: None,
             });
@@ -123,25 +131,21 @@ impl RemoteTarget {
             ensure!(!spec.is_empty(), "empty ssh:// target");
             ensure!(
                 !spec.contains('/'),
-                "ssh:// URI must not contain a path (use --remote-cas instead): {remote:?}"
+                "ssh:// URI must not contain a path (use --remote-cmd instead): {remote:?}"
             );
             let (destination, port) = parse_ssh_authority(spec)?;
             return Ok(Self::Ssh {
                 destination,
                 port,
-                remote_cas,
                 remote_cmd,
                 ssh_cmd: None,
-                ssh_opts,
             });
         }
         Ok(Self::Ssh {
             destination: remote.to_owned(),
             port: None,
-            remote_cas,
             remote_cmd,
             ssh_cmd: None,
-            ssh_opts,
         })
     }
 
@@ -153,6 +157,12 @@ impl RemoteTarget {
             Self::Unix(_) | Self::Tcp(_) => {}
         }
         self
+    }
+
+    /// True for authenticated/local transports (`ssh://`, `mux://`, `unix://`),
+    /// false for raw unauthenticated `tcp://`.
+    pub fn is_authenticated_transport(&self) -> bool {
+        !matches!(self, RemoteTarget::Tcp(_))
     }
 }
 
@@ -195,29 +205,20 @@ fn parse_ssh_authority(spec: &str) -> Result<(String, Option<u16>)> {
     Ok((destination, port))
 }
 
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 fn build_remote_serve_cmd(
     remote_cmd: Option<&str>,
-    remote_cas: Option<&Path>,
     remote_allow_push: bool,
     remote_unsigned: bool,
 ) -> String {
     if let Some(cmd) = remote_cmd {
         return cmd.to_owned();
     }
-    let mut prog = String::from("cfs-sync serve --stdio");
+    let mut prog = String::from("cfs-sync serve");
     if remote_allow_push {
         prog.push_str(" --allow-push");
     }
-    if let Some(rcas) = remote_cas {
-        prog.push_str(" --cas ");
-        prog.push_str(&shell_quote(&rcas.to_string_lossy()));
-    }
     if remote_unsigned {
-        prog.push_str(" --unsigned");
+        prog.push_str(" --unverified");
     }
     prog
 }
@@ -232,26 +233,16 @@ fn connect_and_run<T>(
         RemoteTarget::Ssh {
             destination,
             port,
-            remote_cas,
             remote_cmd,
             ssh_cmd,
-            ssh_opts,
         } => {
-            let remote_prog = build_remote_serve_cmd(
-                remote_cmd.as_deref(),
-                remote_cas.as_deref(),
-                remote_allow_push,
-                remote_unsigned,
-            );
-            let env_cmd = crate::config::env_string(&["CFS_SYNC_SSH"]);
-            let raw_cmd = ssh_cmd.as_deref().or(env_cmd.as_deref()).unwrap_or("ssh");
+            let remote_prog =
+                build_remote_serve_cmd(remote_cmd.as_deref(), remote_allow_push, remote_unsigned);
+            let raw_cmd = ssh_cmd.as_deref().unwrap_or("ssh");
             let words = crate::config::split_words(raw_cmd);
-            ensure!(!words.is_empty(), "empty --ssh / CFS_SYNC_SSH command");
+            ensure!(!words.is_empty(), "empty --ssh command");
             let mut cmd = Command::new(&words[0]);
             cmd.args(&words[1..]);
-            for opt in ssh_opts {
-                cmd.arg(opt);
-            }
             if let Some(p) = port {
                 cmd.arg("-p").arg(p.to_string());
             }
@@ -268,18 +259,12 @@ fn connect_and_run<T>(
         }
         RemoteTarget::Mux {
             path,
-            remote_cas,
             remote_cmd,
             mesh_cmd,
         } => {
-            let remote_prog = build_remote_serve_cmd(
-                remote_cmd.as_deref(),
-                remote_cas.as_deref(),
-                remote_allow_push,
-                remote_unsigned,
-            );
-            let env_cmd = crate::config::env_string(&["CFS_SYNC_MESH", "CFS_SYNC_SSH"]);
-            let raw_cmd = mesh_cmd.as_deref().or(env_cmd.as_deref()).unwrap_or("mesh");
+            let remote_prog =
+                build_remote_serve_cmd(remote_cmd.as_deref(), remote_allow_push, remote_unsigned);
+            let raw_cmd = mesh_cmd.as_deref().unwrap_or("mesh");
             let words = crate::config::split_words(raw_cmd);
             ensure!(!words.is_empty(), "empty mesh command");
             let mux_uri = format!("mux://{}", path.display());
@@ -349,13 +334,20 @@ fn run_child_stdio<T>(
     }
 }
 
-fn recv_ref_bundle(mut r: impl Read, mut w: impl Write, image: &str) -> Result<RefBundle> {
+fn recv_ref_bundle(
+    mut r: impl Read,
+    mut w: impl Write,
+    image: &str,
+    verify_digest: bool,
+) -> Result<RefBundle> {
     let req = proto::encode_get_ref(image)?;
     proto::write_frame(&mut w, REQ_GET_REF, &req)?;
     w.flush()?;
 
     match proto::read_frame(&mut r, MAX_CONTROL_FRAME)? {
-        Some((RESP_REF_DATA, payload)) => RefBundle::from_payload(proto::decode_ref_data(&payload)?),
+        Some((RESP_REF_DATA, payload)) => {
+            RefBundle::from_payload_with_verify(proto::decode_ref_data(&payload)?, verify_digest)
+        }
         Some((RESP_ERROR, payload)) => {
             let (code, msg) = proto::decode_error(&payload)?;
             bail!("remote error ({code}): {msg}");
@@ -396,7 +388,7 @@ pub fn fetch_ref_bundle(target: &RemoteTarget, image: &str) -> Result<RefBundle>
     validate_ref_name(image)?;
     connect_and_run(target, false, false, |mut r, mut w| {
         let _neg = proto::client_handshake(&mut r, &mut w)?;
-        let bundle = recv_ref_bundle(&mut r, &mut w, image)?;
+        let bundle = recv_ref_bundle(&mut r, &mut w, image, true)?;
         let _ = proto::write_frame(&mut w, REQ_BYE, &[]);
         let _ = w.flush();
         Ok(bundle)
@@ -439,16 +431,22 @@ fn pull_with_expected(
     expected_digest: Option<[u8; 32]>,
 ) -> Result<SyncReport> {
     ensure!(
-        !(opts.unsigned && opts.require_verity),
-        "--unsigned and --require-verity cannot be used together"
+        !(opts.unverified && opts.require_verity),
+        "--unverified and --require-verity cannot be used together"
     );
+    ensure!(
+        !(opts.skip_hash && (opts.require_verity || opts.verify.is_enabled())),
+        "skip_hash cannot be combined with require_verity or signature verification"
+    );
+    let write_mode = opts.write_mode();
+    let verify_erofs = write_mode.verify_digest() || expected_digest.is_some();
     validate_ref_name(&opts.image)?;
     let dest_ref = opts.dest_image.as_deref().unwrap_or(&opts.image);
     validate_ref_name(dest_ref)?;
 
     connect_and_run(target, false, false, |mut r, mut w| {
         let _neg = proto::client_handshake(&mut r, &mut w)?;
-        let bundle = recv_ref_bundle(&mut r, &mut w, &opts.image)?;
+        let bundle = recv_ref_bundle(&mut r, &mut w, &opts.image, verify_erofs)?;
 
         if let Some(expected) = expected_digest {
             ensure!(
@@ -485,7 +483,7 @@ fn pull_with_expected(
                     &plan,
                     opts.require_verity,
                     opts.verify_existing,
-                    opts.unsigned,
+                    opts.unverified,
                 )?;
                 let (transferred, bytes) = fetch_missing_object_batches(
                     &mut r,
@@ -500,8 +498,7 @@ fn pull_with_expected(
                             &native_root_fd,
                             target,
                             digest,
-                            opts.require_verity,
-                            opts.unsigned,
+                            write_mode,
                             |writer| proto::recv_object_payload(reader, encoding, size, writer),
                         )
                     },
@@ -511,14 +508,9 @@ fn pull_with_expected(
                     &native_root,
                     &native_root_fd,
                     &plan,
-                    opts.unsigned,
+                    opts.unverified,
                 )?;
-                store.commit_ref_native(
-                    dest_ref,
-                    &bundle,
-                    opts.require_verity,
-                    opts.unsigned,
-                )?;
+                store.commit_ref_native(dest_ref, &bundle, write_mode)?;
                 (plan.required.len(), transferred, bytes)
             } else {
                 let required = collect_objects(&bundle.erofs)?;
@@ -526,7 +518,7 @@ fn pull_with_expected(
                     &required,
                     opts.require_verity,
                     opts.verify_existing,
-                    opts.unsigned,
+                    opts.unverified,
                 )?;
                 let (transferred, bytes) = fetch_missing_object_batches(
                     &mut r,
@@ -539,18 +531,12 @@ fn pull_with_expected(
                             size,
                             encoding,
                             reader,
-                            opts.require_verity,
-                            opts.unsigned,
+                            write_mode,
                         )
                         .map(|_| ())
                     },
                 )?;
-                store.commit_ref_and_sidecars(
-                    dest_ref,
-                    &bundle,
-                    opts.require_verity,
-                    opts.unsigned,
-                )?;
+                store.commit_ref_and_sidecars(dest_ref, &bundle, write_mode)?;
                 (required.len(), transferred, bytes)
             };
 
@@ -650,7 +636,7 @@ pub fn push(target: &RemoteTarget, opts: &PushOptions) -> Result<SyncReport> {
     let sidecars_transferred = bundle.sidecars.len();
     let stage_payload = proto::encode_stage_ref(dest_ref, &bundle.into_payload())?;
 
-    connect_and_run(target, true, opts.unsigned, |mut r, mut w| {
+    connect_and_run(target, true, opts.unverified, |mut r, mut w| {
         let neg = proto::client_handshake(&mut r, &mut w)?;
         ensure!(!neg.read_only, "remote composefs-sync server is read-only");
 
@@ -736,9 +722,14 @@ pub fn serve_stream(
     opts: &ServeOptions,
 ) -> Result<()> {
     ensure!(
-        !(opts.unsigned && opts.require_verity),
-        "--unsigned and --require-verity cannot be used together"
+        !(opts.unverified && opts.require_verity),
+        "--unverified and --require-verity cannot be used together"
     );
+    ensure!(
+        !(opts.skip_hash && (opts.require_verity || opts.verify.is_enabled())),
+        "skip_hash cannot be combined with require_verity or signature verification"
+    );
+    let write_mode = opts.write_mode();
     let _neg = proto::server_handshake(&mut r, &mut w, opts.read_only)?;
     let mut staged: Option<StagedPush> = None;
 
@@ -870,7 +861,10 @@ pub fn serve_stream(
                     proto::write_error(&mut w, ERR_INVALID, &format!("{e:#}"))?;
                     continue;
                 }
-                let bundle = match RefBundle::from_payload(ref_payload) {
+                let bundle = match RefBundle::from_payload_with_verify(
+                    ref_payload,
+                    write_mode.verify_digest(),
+                ) {
                     Ok(b) => b,
                     Err(e) => {
                         proto::write_error(&mut w, ERR_VERIFY_FAILED, &format!("{e:#}"))?;
@@ -896,7 +890,7 @@ pub fn serve_stream(
                     &required,
                     opts.require_verity,
                     opts.verify_existing,
-                    opts.unsigned,
+                    opts.unverified,
                 ) {
                     Ok(m) => m,
                     Err(e) => {
@@ -974,8 +968,7 @@ pub fn serve_stream(
                                 size,
                                 encoding,
                                 &mut r,
-                                opts.require_verity,
-                                opts.unsigned,
+                                write_mode,
                             ) {
                                 proto::write_error(
                                     &mut w,
@@ -1001,7 +994,7 @@ pub fn serve_stream(
                     &stage.required,
                     opts.require_verity,
                     false,
-                    opts.unsigned,
+                    opts.unverified,
                 ) {
                     Ok(m) => m,
                     Err(e) => {
@@ -1023,8 +1016,7 @@ pub fn serve_stream(
                 if let Err(e) = store.commit_ref_and_sidecars(
                     &stage.ref_name,
                     &stage.bundle,
-                    opts.require_verity,
-                    opts.unsigned,
+                    write_mode,
                 ) {
                     proto::write_error(&mut w, ERR_VERIFY_FAILED, &format!("{e:#}"))?;
                     return Err(e);
@@ -1051,4 +1043,44 @@ pub fn object_rel_path(digest: &[u8; 32]) -> PathBuf {
     Path::new("objects")
         .join(format!("{:02x}", digest[0]))
         .join(hex::encode(&digest[1..]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_remote_serve_cmd_is_minimal() {
+        let cmd = build_remote_serve_cmd(None, false, false);
+        assert_eq!(cmd, "cfs-sync serve");
+        assert!(!cmd.contains("--stdio"));
+        assert!(!cmd.contains("--cas"));
+
+        let push = build_remote_serve_cmd(None, true, true);
+        assert_eq!(push, "cfs-sync serve --allow-push --unverified");
+
+        assert_eq!(
+            build_remote_serve_cmd(Some("custom-serve"), true, true),
+            "custom-serve"
+        );
+    }
+
+    #[test]
+    fn remote_target_is_authenticated_transport() {
+        assert!(RemoteTarget::parse(Some("user@host"), None)
+            .unwrap()
+            .is_authenticated_transport());
+        assert!(RemoteTarget::parse(Some("ssh://user@host:22"), None)
+            .unwrap()
+            .is_authenticated_transport());
+        assert!(RemoteTarget::parse(Some("mux:///run/mesh/mux.sock"), None)
+            .unwrap()
+            .is_authenticated_transport());
+        assert!(RemoteTarget::parse(Some("unix:///run/cfs.sock"), None)
+            .unwrap()
+            .is_authenticated_transport());
+        assert!(!RemoteTarget::parse(Some("tcp://127.0.0.1:7777"), None)
+            .unwrap()
+            .is_authenticated_transport());
+    }
 }

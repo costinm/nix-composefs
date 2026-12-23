@@ -34,6 +34,7 @@ hex = "0.4"
 
 [dev-dependencies]
 base64 = { version = "0.22", features = ["std"] }
+cfs-sig = { path = "crates/cfs-sig" }
 composefs-sync = { path = "crates/composefs-sync" }
 ed25519-dalek = { version = "2", features = ["std", "rand_core"] }
 rand = "0.8"

@@ -1,6 +1,6 @@
 # Example mesh-init unit for sudo-free verified composefs mounts and A/B slots.
 [Service]
-ExecStart = "cfs-sync ctl --restricted --"
+ExecStart = "cfs-sync ctl --"
 Restart = "no"
 NoNewPrivileges = true
 CapabilityBoundingSet = ["CAP_SYS_ADMIN", "CAP_DAC_OVERRIDE", "CAP_FOWNER"]
