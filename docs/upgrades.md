@@ -1,6 +1,6 @@
 # A/B Versioned Upgrades (Optional)
 
-Regular builds and signing work with unversioned refs (`app.cfs`). For atomic `stable`/`next` upgrades on workers, use `pull --next` and a restricted mount service unit running `cfs-sync ctl --` (not interactive `sudo`).
+Regular builds and signing work with unversioned refs (`app.cfs`). For atomic `stable`/`next` upgrades on verified EROFS worker mounts, use `cfs pull --next` and a restricted mount service unit running `cfs ctl --` (not interactive `sudo`). Plain user `cfs checkout` does not use versioning.
 
 ## 1. Worker A/B Flow
 
@@ -8,24 +8,24 @@ Builders and signers continue publishing unversioned `app.cfs`. On the worker, `
 
 ```sh
 # 1. Stage next unprivileged (verifies signature + enables fs-verity):
-cfs-sync pull --next app              # or: cfs-oci pull --next app
+cfs pull --next app                   # or: cfs-oci pull --next app
 ```
 
-The locked-down mount unit (e.g. [etc/mesh-init/cfs-mount.toml](../etc/mesh-init/cfs-mount.toml), running `cfs-sync ctl --` with `CAP_SYS_ADMIN`, `CAP_DAC_OVERRIDE`, `CAP_FOWNER`, or an equivalent `systemd` unit) executes the privileged slot verbs:
+The locked-down mount unit (e.g. [etc/mesh-init/cfs-mount.toml](../etc/mesh-init/cfs-mount.toml), running `cfs ctl --` with `CAP_SYS_ADMIN`, `CAP_DAC_OVERRIDE`, `CAP_FOWNER`, or an equivalent `systemd` unit) executes the privileged slot verbs:
 
-| Step | Restricted service args (`cfs-sync ctl -- ...`) | Effect |
+| Step | Restricted service args (`cfs ctl -- ...`) | Effect |
 | --- | --- | --- |
 | Switch | `switch app` | Verifies `-next`, saves prior active in `-stable`, mounts idempotently, flips `/mnt/app` (and `/opt/<NAME>` if `opt/` is present); restart `app` |
 | Rollback | `rollback app` | Reverts active (and `/opt/<NAME>`) back to `-stable`, keeping `-next` mounted for inspection; restart `app` |
-| Promote | `promote app` | Sets `-stable` to active, clears `-next`, and prunes older `-<old>.cfs` (then run `nix-cfs gc` unprivileged) |
+| Promote | `promote app` | Sets `-stable` to active, clears `-next`, and prunes older `-<old>.cfs` (then run `cfs gc` unprivileged) |
 | Boot reconcile | `mount-all` | Idempotently mounts all slotted active/stable/next releases (`cfs-mount-all.service`) |
 
 Enable `lib/systemd/system/cfs-mount-all.service` to reconcile all slotted mounts at boot.
 
-For unprivileged user installs under `$HOME/opt`, no mount unit is needed:
+For unprivileged user installs without mounts, extract directly to a plain directory (or pass a custom `<DEST>`):
 
 ```sh
-nix-cfs checkout --opt --prune app
+cfs checkout app                      # -> $HOME/opt/app (or /opt/app if writable)
 ```
 
 ## 2. Ref & Mount Layout
@@ -52,8 +52,7 @@ nix-cfs checkout --opt --prune app
 - Slot symlinks always target the concrete leaf (`app-2.cfs`), never `-next.cfs`.
 - `pull --next` and `slot switch` enforce non-decreasing `-<N>` versions under an exclusive CAS lock (`slot rollback` allows reverting to `-stable`).
 
-## 3. Publisher Versioning & Nested Namespaces (Optional)
+## 3. Nested Namespaces (Optional)
 
-- `cfs-sync sign --versioned app` — snapshot `app.cfs` as `app-<N>.cfs`, sign it, and update `app.cfs -> app-<N>.cfs`.
-- `nix-cfs build --versioned target/app` — auto-increment `app-<N>.cfs` at build time.
 - `--image owner/project/app` — nested namespace; mounts default to `/mnt/cfs/owner/project/app` (`--link-mnt` maintains `/mnt/app`).
+- Explicit versioned leaf refs (`app-1.cfs`) continue to be supported on verified worker mounts via `cfs pull --next`.

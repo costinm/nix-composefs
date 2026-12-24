@@ -401,14 +401,14 @@ fn commit_cli_in_place_preexisting_hardlinks_and_cross_fs_rejection() {
     write_file_mode(&src.join("b/script.sh"), &script_bytes, 0o755);
     write_file_mode(&src.join("b/inline.txt"), b"hi\n", 0o644);
 
-    let out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+    let out = Command::new(env!("CARGO_BIN_EXE_cfs"))
         .env("CFS_CAS", &cas)
         .args(["commit", src.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(
         out.status.success(),
-        "nix-cfs commit failed: {}",
+        "cfs commit failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -434,7 +434,7 @@ fn commit_cli_in_place_preexisting_hardlinks_and_cross_fs_rejection() {
     {
         if let Ok(shm_td) = tempfile::tempdir_in(shm) {
             let shm_cas = shm_td.path().join("cas");
-            let cross = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+            let cross = Command::new(env!("CARGO_BIN_EXE_cfs"))
                 .env("CFS_CAS", &shm_cas)
                 .args(["commit", src.to_str().unwrap()])
                 .output()
@@ -464,21 +464,21 @@ fn import_cli_leaves_source_rw_and_rejects_in_place() {
     write_file_mode(&src.join("b/run.sh"), &script, 0o755);
     write_file_mode(&src.join("b/inline.txt"), b"rw\n", 0o644);
 
-    let rejected = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+    let rejected = Command::new(env!("CARGO_BIN_EXE_cfs"))
         .env("CFS_CAS", &cas)
         .args(["import", "--in-place", src.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!rejected.status.success(), "`import --in-place` must be rejected");
 
-    let out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+    let out = Command::new(env!("CARGO_BIN_EXE_cfs"))
         .env("CFS_CAS", &cas)
         .args(["import", src.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(
         out.status.success(),
-        "nix-cfs import failed: {}",
+        "cfs import failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(cas.join("images/refs/rw-src.cfs").exists());
@@ -603,18 +603,13 @@ fn build_cli_target_symlink_resolves_closure_and_auto_in_place() {
 
     let ck = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
         .env("CFS_CAS", &seed_cas)
-        .args([
-            "checkout",
-            "seed.cfs",
-            cli_store.to_str().unwrap(),
-            "--import",
-        ])
+        .args(["checkout", "seed.cfs"])
         .env("NIX_CONFIG", &nix_cfg)
         .output()
         .unwrap();
     assert!(
         ck.status.success(),
-        "checkout --import failed: {}",
+        "nix-cfs checkout failed: {}",
         String::from_utf8_lossy(&ck.stderr)
     );
     std::fs::remove_dir_all(&seed_cas).unwrap();
@@ -732,14 +727,29 @@ fn build_cli_target_directory_packs_tree_without_mutating_source() {
     let link = root.join("my-bundle");
     std::os::unix::fs::symlink(&raw, &link).unwrap();
 
-    let out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+    let bad_nix = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
         .env("CFS_CAS", &cas)
         .args(["build", link.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(
+        !bad_nix.status.success(),
+        "nix-cfs build must reject non-Nix directories"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_nix.stderr).contains("cfs import"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_nix.stderr)
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_cfs"))
+        .env("CFS_CAS", &cas)
+        .args(["import", link.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
         out.status.success(),
-        "nix-cfs build <dir-symlink> failed: {}",
+        "cfs import <dir-symlink> failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);

@@ -92,7 +92,7 @@ ncp-install() {
     nix build "path:${NCP_ROOT}#nix-composefs" -o "${CFS_OPT}" "$@"
     if [ -d "${SSH_MESH_DEV}" ]; then
         mkdir -p "${SSH_MESH_DEV}/bin"
-        for _tool in nix-cfs cfs-sync cfs-oci; do
+        for _tool in cfs nix-cfs cfs-oci; do
             [ -x "${CFS_OPT}/bin/${_tool}" ] && ln -sfn "${CFS_OPT}/bin/${_tool}" "${SSH_MESH_DEV}/bin/${_tool}"
         done
         unset _tool
@@ -103,8 +103,8 @@ ncp() {
     "${CARGO_TARGET_DIR}/${NCP_MUSL_TARGET}/release/nix-cfs" "$@"
 }
 
-cfs-sync-bin() {
-    "${CARGO_TARGET_DIR}/${NCP_MUSL_TARGET}/release/cfs-sync" "$@"
+cfs-bin() {
+    "${CARGO_TARGET_DIR}/${NCP_MUSL_TARGET}/release/cfs" "$@"
 }
 
 cfs-oci-bin() {

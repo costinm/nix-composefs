@@ -213,7 +213,7 @@ fn build_remote_serve_cmd(
     if let Some(cmd) = remote_cmd {
         return cmd.to_owned();
     }
-    let mut prog = String::from("cfs-sync serve");
+    let mut prog = String::from("cfs serve");
     if remote_allow_push {
         prog.push_str(" --allow-push");
     }
@@ -1038,6 +1038,112 @@ pub fn serve_stream(
     Ok(())
 }
 
+/// Parse a CLI target spec (`HOST/REF`, `HOST:REF`, `ssh://HOST/REF`, `tcp://HOST:PORT/REF`,
+/// or bare `REF` with `explicit_remote` / `default_remote`) into `(RemoteTarget, normalized_ref)`.
+pub fn split_target_spec(
+    spec: &str,
+    explicit_remote: Option<&str>,
+    default_remote: Option<&str>,
+    remote_cmd: Option<String>,
+) -> Result<(RemoteTarget, String)> {
+    if let Some(remote) = explicit_remote {
+        let target = RemoteTarget::parse(Some(remote), remote_cmd)?;
+        return Ok((target, config::normalize_ref_name(spec)));
+    }
+
+    if let Some(after) = spec.strip_prefix("ssh://") {
+        let (authority, ref_part) = after.split_once('/').with_context(|| {
+            format!("ssh:// target must be `ssh://[user@]host[:port]/<ref>`: {spec:?}")
+        })?;
+        let remote = format!("ssh://{authority}");
+        let target = RemoteTarget::parse(Some(&remote), remote_cmd)?;
+        return Ok((target, config::normalize_ref_name(ref_part)));
+    }
+
+    if let Some(after) = spec.strip_prefix("tcp://") {
+        let (authority, ref_part) = after.split_once('/').with_context(|| {
+            format!("tcp:// target must be `tcp://host:port/<ref>`: {spec:?}")
+        })?;
+        let remote = format!("tcp://{authority}");
+        let target = RemoteTarget::parse(Some(&remote), remote_cmd)?;
+        return Ok((target, config::normalize_ref_name(ref_part)));
+    }
+
+    if !spec.contains("://") {
+        if let Some((host, ref_part)) = spec.split_once(':') {
+            let looks_like_host_port = ref_part
+                .split_once('/')
+                .is_some_and(|(port, _)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+            if !host.is_empty()
+                && !host.contains('/')
+                && !ref_part.is_empty()
+                && !ref_part.starts_with('/')
+                && !looks_like_host_port
+            {
+                let target = RemoteTarget::parse(Some(host), remote_cmd)?;
+                return Ok((target, config::normalize_ref_name(ref_part)));
+            }
+        }
+    }
+
+    if let Some((head, tail)) = spec.split_once('/') {
+        ensure!(!head.is_empty() && !tail.is_empty(), "invalid target {spec:?}");
+        if tail.contains('/') && !head.contains('.') && !head.contains('@') {
+            if let Some(remote) = default_remote {
+                let target = RemoteTarget::parse(Some(remote), remote_cmd)?;
+                return Ok((target, config::normalize_ref_name(spec)));
+            }
+        }
+        let target = RemoteTarget::parse(Some(head), remote_cmd)?;
+        return Ok((target, config::normalize_ref_name(tail)));
+    }
+
+    let remote = default_remote.with_context(|| {
+        format!(
+            "no pull remote specified for {spec:?}; pass `HOST/{spec}`, `--remote <REMOTE>`, or set `remote = ...` in config"
+        )
+    })?;
+    let target = RemoteTarget::parse(Some(remote), remote_cmd)?;
+    Ok((target, config::normalize_ref_name(spec)))
+}
+
+/// Pull a single image target into `cas` for `checkout --pull`, honoring `user_mode`,
+/// `CFS_REMOTE` / `worker.conf` `remote`, and `require_verity`. Returns the committed ref name.
+pub fn pull_ref_for_checkout(
+    cas: &Path,
+    user_mode: bool,
+    spec: &str,
+    require_verity: bool,
+) -> Result<String> {
+    let cfg = config::CfsConfig::load_for_mode(cas, user_mode)?;
+    let default_remote = config::env_string(&["CFS_REMOTE"]).or_else(|| cfg.remote.clone());
+    let (target, image) = split_target_spec(spec, None, default_remote.as_deref(), None)?;
+    let default_unverified = user_mode && target.is_authenticated_transport();
+    let unverified_mode = verify::resolve_unverified(false, false, &cfg, default_unverified)?;
+    let skip_verity = !require_verity && (unverified_mode || user_mode);
+    let skip_hash = user_mode && unverified_mode && !require_verity;
+    let verify_cfg = if unverified_mode {
+        VerifyConfig::default()
+    } else {
+        VerifyConfig::for_dir(verify::resolve_trust_dir_for_mode(cas, user_mode))
+    };
+    let report = pull(
+        &target,
+        &PullOptions {
+            cas: cas.to_path_buf(),
+            image,
+            dest_image: None,
+            native_dir: None,
+            require_verity,
+            verify_existing: false,
+            unverified: skip_verity,
+            skip_hash,
+            verify: verify_cfg,
+        },
+    )?;
+    Ok(report.ref_name)
+}
+
 /// Relative object path under `<cas>` for a 32-byte digest (`objects/xx/<62-hex>`).
 pub fn object_rel_path(digest: &[u8; 32]) -> PathBuf {
     Path::new("objects")
@@ -1052,12 +1158,12 @@ mod tests {
     #[test]
     fn build_remote_serve_cmd_is_minimal() {
         let cmd = build_remote_serve_cmd(None, false, false);
-        assert_eq!(cmd, "cfs-sync serve");
+        assert_eq!(cmd, "cfs serve");
         assert!(!cmd.contains("--stdio"));
         assert!(!cmd.contains("--cas"));
 
         let push = build_remote_serve_cmd(None, true, true);
-        assert_eq!(push, "cfs-sync serve --allow-push --unverified");
+        assert_eq!(push, "cfs serve --allow-push --unverified");
 
         assert_eq!(
             build_remote_serve_cmd(Some("custom-serve"), true, true),

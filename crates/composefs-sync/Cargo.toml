@@ -2,13 +2,8 @@
 name = "composefs-sync"
 version = "0.1.0"
 edition = "2021"
-autobins = false
-description = "Serverless, pure-Rust sync service and CLI for composefs EROFS images and CAS objects"
+description = "Serverless, pure-Rust sync library for composefs EROFS images and CAS objects"
 license = "MIT"
-
-[[bin]]
-name = "cfs-sync"
-path = "src/main.rs"
 
 [features]
 default = ["index"]
@@ -16,7 +11,6 @@ index = ["cfs-cas/index"]
 
 [dependencies]
 anyhow = { version = "1", default-features = false }
-clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 cfs-cas = { path = "../cfs-cas", features = ["mount"] }
 cfs-sig = { path = "../cfs-sig" }
 fs-verity = { path = "../fs-verity", features = ["merkle", "ioctl"] }

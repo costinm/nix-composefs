@@ -17,33 +17,34 @@ Companion to [flow.md](flow.md).
 
 ## CLI Reference
 
+### `cfs`
+
+| Command | Action |
+| --- | --- |
+| `init` | Optional explicit setup: create `<cas>`, `<cas>/trust/`, and default `worker.conf` (auto-runs on first command) |
+| `import <DIR>` | Copy/CoW (`FICLONE`) directory into CAS; source stays R/W |
+| `pack <IMAGE> --bin/--file/--dir/--symlink` | Assemble a flat normalized non-Nix bundle (always adds `/opt/<NAME> -> ..`) |
+| `commit <TARGET>` | Zero-copy in-place hardlink + `fs-verity` into CAS (same FS) |
+| `checkout [--pull] <IMAGE> [<DEST>]` | Plain directory extraction: 1-arg defaults to `/opt/<app>` (root/writable `/opt`) or `$HOME/opt/<app>`; 2-arg uses `<DEST>` |
+| `export <IMAGE> <DEST>` | Copy/CoW independent writable files out of CAS |
+| `ls [REMOTE] [PREFIX]`, `info <REF>`, `diff <A> <B>` | Inspect local or remote refs, image metadata, and filesystem deltas |
+| `gc [--dry-run]` | Collect unreferenced objects while keeping refs, locks, and `st_nlink > 1` hardlinks |
+| `serve` | Serve refs and objects on stdin/stdout (SSH or socket-activated; read-only by default) |
+| `pull [--next] <REMOTE/REF>` | Pull ref + missing objects, verify `.<key-id>.sig`, seal `fs-verity` |
+| `push <REMOTE/REF>` | Push ref + missing objects to a peer started with `--allow-push` |
+| `keygen [DIR]` | Generate Ed25519 signing keypair (`image_key.raw` + `image_key.pub`), export `<cas>/trust/<key-id>`, and print `key_id` |
+| `sign <REF>` | Sign image with Ed25519 and/or RSA X.509 keys (`<ref>.<key-id>.sig`); auto-generates keypair + `<cas>/trust/<key-id>` on first sign |
+| `verify <REF>` | Verify image detached signature against `/run/trust/cfs` or `<cas>/trust` |
+| `mount <NAME> [DIR]` / `umount` | Verify and mount/unmount read-only via Linux `>= 6.15` new-mount API (`--restricted` in service units) |
+| `slot status\|switch\|rollback\|promote\|mount-all` | Manage atomic A/B (`-stable`/`-next`) versioned slots |
+
 ### `nix-cfs`
 
 | Command | Action |
 | --- | --- |
-| `init` | Create `/nix/var/cfs`, `/nix/var/cfs/trust/`, default `worker.conf`, and builder Ed25519 keypair |
-| `build <TARGET>` | Pack a Nix closure (or dir) into a container-rootfs `.cfs` image |
-| `pack <IMAGE> --bin/--file/--dir/--symlink` | Assemble a flat normalized non-Nix bundle (adds `/opt/<NAME> -> ..`) |
-| `commit <TARGET>` | Zero-copy in-place hardlink + `fs-verity` into CAS (same FS) |
-| `import <DIR>` | Copy/CoW (`FICLONE`) directory into CAS; source stays R/W |
-| `checkout <IMAGE> [<DEST>]` | Hardlink read-only CAS objects (`nix/store` + DB import, custom dir, or `--opt`) |
-| `export <IMAGE> <DEST>` | Copy/CoW independent writable files out of CAS |
-| `ls`, `info <REF>`, `diff <A> <B>` | Inspect local refs, image metadata, and filesystem deltas |
-| `gc [--dry-run]` | Collect unreferenced objects while keeping refs, locks, and `st_nlink > 1` hardlinks |
-
-### `cfs-sync`
-
-| Command | Action |
-| --- | --- |
-| `serve` | Serve `CFSSYNC1` on stdin/stdout (SSH or socket-activated; read-only by default) |
-| `ls <REMOTE>` | List remote refs, digests, sizes, and detached signatures |
-| `pull [--next] <REMOTE/REF>` | Pull ref + missing objects, verify `.<key-id>.sig`, seal `fs-verity` |
-| `push <REMOTE/REF>` | Push ref + missing objects to a peer started with `--allow-push` |
-| `keygen [DIR]` | Generate Ed25519 signing keypair (`image_key.raw` + `image_key.pub`) and print `key_id` |
-| `sign [--versioned] <REF>` | Sign image with Ed25519 and/or RSA X.509 keys (`<ref>.<key-id>.sig`) |
-| `verify <REF>` | Verify image detached signature against `/run/trust/cfs` or `<cas>/trust` |
-| `mount <NAME> [DIR]` / `umount` | Verify and mount/unmount read-only via Linux `>= 6.15` new-mount API (`--restricted` in service units) |
-| `slot status\|switch\|rollback\|promote\|mount-all` | Manage atomic A/B (`-stable`/`-next`) versioned slots |
+| `build <TARGET>` | Pack a Nix closure into a container-rootfs `.cfs` image (use `cfs import`/`pack` for non-Nix dirs) |
+| `commit <TARGET>` | Zero-copy in-place hardlink + `fs-verity` of a Nix closure into CAS |
+| `checkout [--pull] <IMAGE>` | 1-arg only: hardlink `/nix/store/*` read-only and register paths via `nix-store --load-db` (unless `--no-import`) |
 
 ### `cfs-oci`
 
@@ -61,7 +62,7 @@ See [rootless.md](rootless.md) for zero-root, zero-mount non-Nix sync/checkout/e
 
 - **`--unverified`:** skips signature checks, kernel `fs-verity`, and per-object `fsync` (still verifies wire digests and sets `0444`). For dev or untrusted build fetches by a signer only:
   ```sh
-  cfs-sync pull --unverified builder/app
+  cfs pull --unverified builder/app
   ```
   Production mounts go through `--restricted` service units; `--unverified` is disallowed with `--restricted` and `--require-verity`.
 - **`--no-copy`:** computes userspace fs-verity digests and indexes source paths in `<cas>/sources.redb` without copying objects into `<cas>/objects`:
@@ -70,8 +71,8 @@ See [rootless.md](rootless.md) for zero-root, zero-mount non-Nix sync/checkout/e
   ```
 - **`--native`:** keeps `objects/xx/` virtual by storing canonical tree redirects (`trusted.overlay.redirect`). Workers pull into an allowlisted native directory (`<cas>/native/<stem>` or `/var/lib/cfs/native/<stem>`), then activate the restricted mount unit:
   ```sh
-  nix-cfs pack myapp --native --bin ./myapp
-  cfs-sync pull --native /nix/var/cfs/native/myapp myapp
+  cfs pack myapp --native --bin ./myapp
+  cfs pull --native /nix/var/cfs/native/myapp myapp
   systemctl start cfs-mount@myapp
   ```
   Use per-version directories (e.g. `/nix/var/cfs/native/myapp-2`) for zero-downtime live remounts; overwriting a file backing an active mount returns `EIO` until remounted.
@@ -81,31 +82,31 @@ See [rootless.md](rootless.md) for zero-root, zero-mount non-Nix sync/checkout/e
 
 ```sh
 # Deterministic non-Nix bundle (uid/gid=0, normalized modes/mtime, /opt/myapp -> ..):
-nix-cfs pack myapp --bin ./myapp --file app.toml:etc/app.toml --dir assets:share/myapp
+cfs pack myapp --bin ./myapp --file app.toml:etc/app.toml --dir assets:share/myapp
 
 # Normalized directory import:
-nix-cfs import --normalize --mtime 1700000000 --image myapp ./stage
+cfs import --normalize --mtime 1700000000 --image myapp ./stage
 
-# Unprivileged $HOME/opt A/B hardlink checkout:
-nix-cfs checkout --opt --prune myapp          # add --copy across filesystems
+# Default plain checkout ($HOME/opt/myapp, or /opt/myapp if writable; auto-copies across FS):
+cfs checkout myapp
 
 # Zero-copy in-place commit & hardlink checkout (same FS, 0444/0555, fs-verity):
-nix-cfs commit ./tree
+cfs commit ./tree
 nix-cfs checkout app --require-verity         # 1-arg: /nix/store + nix-store --load-db (requires /nix/store write access)
-nix-cfs checkout app /srv/app                 # 2-arg: full rootfs
+cfs checkout app /srv/app                     # 2-arg: full rootfs
 
 # Cross-FS R/W copy/CoW (FICLONE, st_nlink == 1):
-nix-cfs import ./src-tree
-nix-cfs export app /srv/app-rw
+cfs import ./src-tree
+cfs export app /srv/app-rw
 ```
 
 ## Inspection (`ls`, `info`, `diff`)
 
 ```sh
-nix-cfs ls [PREFIX] [--json]
-nix-cfs info <REF> [--json]
-nix-cfs diff <REF_A> <REF_B> [--json]
-cfs-sync ls <REMOTE> [PREFIX] [--json]
+cfs ls [PREFIX] [--json]
+cfs ls <REMOTE> [PREFIX] [--json]
+cfs info <REF> [--json]
+cfs diff <REF_A> <REF_B> [--json]
 ```
 
 ## OCI Serving & Pulling (`cfs-oci`)
@@ -134,23 +135,23 @@ Packaged units ship in [lib/systemd/system/](../lib/systemd/system/) (`cfs-mount
 
 - **Restricted OpenSSH pull user (`~cfs/.ssh/authorized_keys`):** if the pull user does not own `/nix/var/cfs`, set `CFS_CAS=/nix/var/cfs`:
   ```text
-  command="CFS_CAS=/nix/var/cfs /usr/bin/cfs-sync serve",restrict ssh-ed25519 AAAA...
+  command="CFS_CAS=/nix/var/cfs /usr/bin/cfs serve",restrict ssh-ed25519 AAAA...
   ```
-- **Push over SSH (`--allow-push`):** `cfs-sync serve` is read-only by default. Opt in explicitly on trusted targets:
+- **Push over SSH (`--allow-push`):** `cfs serve` is read-only by default. Opt in explicitly on trusted targets:
   ```sh
-  cfs-sync push host/app \
-    --remote-cmd 'cfs-sync serve --allow-push --require-verity'
+  cfs push host/app \
+    --remote-cmd 'cfs serve --allow-push --require-verity'
   ```
 - **Socket-activated OCI (`systemd`):** during root host setup, pre-create `/nix/var/cfs/cache/oci` owned by `cfs:cfs` and run `systemctl enable --now cfs-oci.socket` (`cfs-oci@.service` sets `Environment=CFS_CAS=/nix/var/cfs`).
 - **Restricted mount service:** `cfs-mount@.service`, `cfs-mount-all.service`, and `cfs-mount.toml` are the intended mount interface (not interactive `sudo`). They lock CAS to `/nix/var/cfs`, ignore `CFS_*` env vars, disallow `--unverified`, require a matching key in `/run/trust/cfs/<key-id>` (exclusive when present) or `/nix/var/cfs/trust/<key-id>` plus `verity=require`, and cache per-image fs-verity sealing completion under `<cas>/cache/verity/<erofs_digest>`. When `/run/initos/verified` exists, mount also fails closed unless the EROFS image fd itself has kernel `fs-verity` enabled matching the verified digest.
 
 ## Signing & Multi-Builder Verification
 
-- `cfs-sync keygen [DIR] [--force]`: generates `image_key.raw` (`0600`) and `image_key.pub` (`0644`) under `$XDG_CONFIG_HOME/cfs/keys` or `$HOME/.config/cfs/keys`, and prints `key_id` plus the trust install command.
-- `cfs-sync sign [--versioned] <REF>`: searches keys in order: `--keys <DIR>` -> `sign_keys` in `~/.config/cfs/signer.conf` -> `$XDG_CONFIG_HOME/cfs/keys` -> `$HOME/.config/cfs/keys`. Supports Ed25519 (`image_key.pem`/`image_key.raw` + `<subdir>/image_key.{pem,raw}` rotation subdirs) and RSA X.509 pairs (`rsa.{key,crt}` + `<subdir>/` rotation subdirs). Always writes `.<16-hex-key-id>.sig`.
+- `cfs keygen [DIR] [--force]`: generates `image_key.raw` (`0600`) and `image_key.pub` (`0644`) under `$XDG_CONFIG_HOME/cfs/keys` or `$HOME/.config/cfs/keys`, exports `<cas>/trust/<key-id>`, and prints `key_id` plus the trust install command.
+- `cfs sign <REF>`: searches keys in order: `--keys <DIR>` -> `sign_keys` in `~/.config/cfs/signer.conf` -> `$XDG_CONFIG_HOME/cfs/keys` -> `$HOME/.config/cfs/keys`. If neither `--keys` nor `sign_keys` is set and the default directory has no keys, it auto-generates an Ed25519 keypair and exports `<cas>/trust/<key-id>`. Supports Ed25519 (`image_key.pem`/`image_key.raw` + `<subdir>/image_key.{pem,raw}` rotation subdirs) and RSA X.509 pairs (`rsa.{key,crt}` + `<subdir>/` rotation subdirs). Always writes `.<16-hex-key-id>.sig`.
 - Multi-builder determinism check (verifies each builder's detached signature and asserts identical EROFS digests before fetching objects):
   ```sh
-  cfs-sync pull builder1/app builder2/app
+  cfs pull builder1/app builder2/app
   ```
 
 ## Configuration Files (Worker vs Builder/Signer)
@@ -164,7 +165,7 @@ Path: `$CFS_CONFIG` if set, else `$XDG_CONFIG_HOME/cfs/worker.conf` (`~/.config/
 | Key | Description |
 | --- | --- |
 | `remote` | Default pull remote (`signer`, `ssh://cfs@HOST:22`, `mux:///...`, `tcp://...`, `unix://...`, `oci://...`, `http(s)://...`, `ocidir://...`). |
-| `unverified` | `true`/`false`: override signature verification on `pull`/`push`/`serve`/`mount` (defaults to `true` for regular-user `cfs-sync` over `ssh://`/`mux://`/`unix://` and `serve --allow-push`, which also skip download/checkout hashing unless `--verify` is passed; defaults to `false` for root/owner `/nix/var/cfs`, `tcp://`, `cfs-oci pull`, and `mount`; ignored by `verify` and `--restricted`). |
+| `unverified` | `true`/`false`: override signature verification on `pull`/`push`/`serve`/`mount` (defaults to `true` for regular-user `cfs` over `ssh://`/`mux://`/`unix://` and `serve --allow-push`, which also skip download/checkout hashing unless `--verify` is passed; defaults to `false` for root/owner `/nix/var/cfs`, `tcp://`, `cfs-oci pull`, and `mount`; ignored by `verify` and `--restricted`). |
 
 ### Builder / Signer (`signer.conf`)
 
@@ -172,15 +173,15 @@ Path: `$XDG_CONFIG_HOME/cfs/signer.conf` (`~/.config/cfs/signer.conf`). Never re
 
 | Key | Description |
 | --- | --- |
-| `sign_keys` | Default directory for `cfs-sync sign` (default: `~/.config/cfs/keys`). |
+| `sign_keys` | Default directory for `cfs sign` (default: `~/.config/cfs/keys`). |
 | `remote` | Default `push` (and `ls` fallback) remote. |
 
 ## Environment Variables
 
 | Variable | Effect |
 | --- | --- |
-| `CFS_CAS` | CAS root override. On workers, when unset, uses `/nix/var/cfs` if `root` or matching owner UID of `/nix/var/cfs` (or nearest existing ancestor); otherwise regular-user mode uses `$XDG_DATA_HOME/cfs` or `~/.local/share/cfs`. Builds (`nix-cfs build`/`import`/`pack`) always run identically as regular users with userspace hashing. |
+| `CFS_CAS` | CAS root override. On workers, when unset, uses `/nix/var/cfs` if `root` or matching owner UID of `/nix/var/cfs` (or nearest existing ancestor); otherwise regular-user mode uses `$XDG_DATA_HOME/cfs` or `~/.local/share/cfs`. Builds (`nix-cfs build`, `cfs import`/`pack`) always run identically as regular users with userspace hashing. |
 | `CFS_CONFIG` | Override worker config file path (default `<cas>/worker.conf`, or `~/.config/cfs/worker.conf` in regular-user mode). Never affects `signer.conf`. |
 | `CFS_REMOTE` | Default `pull`/`push`/`ls` remote. |
-| `CFS_UNVERIFIED` | `1`/`true` or `0`/`false`: override signature checks, kernel `fs-verity`, and `fsync` (in regular-user mode, authenticated `cfs-sync` transports and `serve --allow-push` also skip hashing unless `--verify`, `CFS_UNVERIFIED=0`, or `unverified = false`; ignored by `verify` and `--restricted`). |
+| `CFS_UNVERIFIED` | `1`/`true` or `0`/`false`: override signature checks, kernel `fs-verity`, and `fsync` (in regular-user mode, authenticated `cfs` transports and `serve --allow-push` also skip hashing unless `--verify`, `CFS_UNVERIFIED=0`, or `unverified = false`; ignored by `verify` and `--restricted`). |
 | `CFS_OCI_TOKEN` | Bearer token for authenticated OCI HTTPS pulls. |

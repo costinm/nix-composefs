@@ -90,9 +90,10 @@ fn build_populates_repository_from_nix32_completion() {
     assert_eq!(nested.entries, 2);
     assert!(cas.join("images/refs/slots/101.cfs").exists());
 
-    // Operator visibility CLI commands (`ls`, `info`, `diff`) and rejection of dropped legacy top-level flags.
+    // Operator visibility CLI commands (`cfs ls`, `cfs info`, `cfs diff`) and rejection of dropped legacy flags.
     let nix_cfs = env!("CARGO_BIN_EXE_nix-cfs");
-    let ls_out = Command::new(nix_cfs)
+    let cfs = env!("CARGO_BIN_EXE_cfs");
+    let ls_out = Command::new(cfs)
         .env("CFS_CAS", &cas)
         .args(["ls", "--json"])
         .output()
@@ -102,7 +103,7 @@ fn build_populates_repository_from_nix32_completion() {
     assert!(ls_s.contains("system.cfs"), "{ls_s}");
     assert!(ls_s.contains("slots/101.cfs"), "{ls_s}");
 
-    let info_out = Command::new(nix_cfs)
+    let info_out = Command::new(cfs)
         .env("CFS_CAS", &cas)
         .args(["info", "system", "--json"])
         .output()
@@ -112,7 +113,7 @@ fn build_populates_repository_from_nix32_completion() {
     assert!(info_s.contains("\"ref\":\"system.cfs\""), "{info_s}");
     assert!(info_s.contains("\"missing_count\":0"), "{info_s}");
 
-    let diff_out = Command::new(nix_cfs)
+    let diff_out = Command::new(cfs)
         .env("CFS_CAS", &cas)
         .args(["diff", "system.cfs", "slots/101.cfs"])
         .output()
@@ -122,7 +123,7 @@ fn build_populates_repository_from_nix32_completion() {
     assert!(diff_s.contains("- /home/system"), "{diff_s}");
     assert!(diff_s.contains("+ /home/101"), "{diff_s}");
 
-    // Delete one backing payload object and verify `nix-cfs info` reports missing_count=1.
+    // Delete one backing payload object and verify `cfs info` reports missing_count=1.
     let mut removed_one = false;
     for shard in std::fs::read_dir(cas.join("objects")).unwrap() {
         let shard = shard.unwrap().path();
@@ -143,7 +144,7 @@ fn build_populates_repository_from_nix32_completion() {
         }
     }
     assert!(removed_one);
-    let info_missing = Command::new(nix_cfs)
+    let info_missing = Command::new(cfs)
         .env("CFS_CAS", &cas)
         .args(["info", "system.cfs", "--json"])
         .output()
@@ -163,23 +164,52 @@ fn build_populates_repository_from_nix32_completion() {
         vec!["build", "--verify-existing", "--image", "foo"],
         vec!["build", "--threads", "2", "--image", "foo"],
         vec!["build", "--sign-key", "/tmp/k", "--image", "foo"],
+        vec!["build", "--versioned", "--image", "foo"],
+        vec!["import", "/tmp"],
+        vec!["pack", "app"],
+        vec!["ls"],
+        vec!["init"],
+        vec!["export", "app", "/tmp/dest"],
+        vec!["gc"],
+        vec!["info", "app"],
+        vec!["diff", "a", "b"],
+        vec!["checkout", "--opt", "app"],
+        vec!["checkout", "--import", "app"],
+        vec!["checkout", "--load-db", "app"],
+        vec!["checkout", "--print-db", "app"],
+        vec!["checkout", "app", "/tmp/dest"],
+    ] {
+        assert!(
+            !Command::new(nix_cfs).args(&bad_args).output().unwrap().status.success(),
+            "legacy/moved nix-cfs CLI invocation {bad_args:?} should be rejected"
+        );
+    }
+
+    for bad_cfs in [
         vec!["import", "--copy", "/tmp"],
         vec!["import", "--direct", "/tmp"],
         vec!["import", "--verify-existing", "/tmp"],
         vec!["import", "--threads", "2", "/tmp"],
         vec!["import", "--sign-key", "/tmp/k", "/tmp"],
+        vec!["import", "--versioned", "/tmp"],
         vec!["pack", "--copy", "app"],
         vec!["pack", "--direct", "app"],
         vec!["pack", "--verify-existing", "app"],
         vec!["pack", "--threads", "2", "app"],
         vec!["pack", "--sign-key", "/tmp/k", "app"],
-        vec!["checkout", "--load-db", "app"],
-        vec!["checkout", "--print-db", "app"],
+        vec!["pack", "--versioned", "app"],
+        vec!["pack", "--opt", "app"],
+        vec!["pack", "--no-opt", "app"],
+        vec!["checkout", "--opt", "app"],
+        vec!["checkout", "--prune", "app"],
+        vec!["checkout", "--name", "app", "app"],
+        vec!["checkout", "--copy", "app"],
         vec!["init", "--sign-keys", "/tmp/keys"],
+        vec!["ls", "a", "b"],
     ] {
         assert!(
-            !Command::new(nix_cfs).args(&bad_args).output().unwrap().status.success(),
-            "legacy CLI invocation {bad_args:?} should be rejected"
+            !Command::new(cfs).args(&bad_cfs).output().unwrap().status.success(),
+            "legacy/removed cfs CLI invocation {bad_cfs:?} should be rejected"
         );
     }
 }
@@ -490,49 +520,4 @@ fn build_closure_emits_docker_aligned_container_rootfs_with_inline_etc() {
         &versioned_fs.leaves[id.0].content,
         LeafContent::Symlink(target) if target.to_str() == Some("/nix/store/a1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-myapp-1.0")
     ));
-}
-
-#[test]
-fn build_versioned_auto_increments_and_updates_active_alias() {
-    let td = tempfile::tempdir().unwrap();
-    let root = td.path();
-    let src1 = root.join("src1");
-    let src2 = root.join("src2");
-    let cas = root.join("cas");
-    write(&src1.join("bin/app"), &[0x31; 4096]);
-    write(&src2.join("bin/app"), &[0x32; 4096]);
-
-    let nix_cfs = env!("CARGO_BIN_EXE_nix-cfs");
-    let out1 = Command::new(nix_cfs)
-        .env("CFS_CAS", &cas)
-        .args(["build", "--copy", "--versioned", "--image", "app"])
-        .arg(&src1)
-        .output()
-        .unwrap();
-    assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
-    let builder_pub = std::fs::read_to_string(cas.join("builder.pub")).unwrap();
-    let builder_kid = cfs_sig::verify::ed25519_key_id_from_b64(&builder_pub).unwrap();
-    assert!(cas.join("images/refs/app-1.cfs").exists());
-    assert!(cas.join(format!("images/refs/app-1.cfs.{builder_kid}.sig")).is_file());
-    assert_eq!(
-        std::fs::read_link(cas.join("images/refs/app.cfs")).unwrap(),
-        Path::new("app-1.cfs")
-    );
-    assert!(!cas.join(format!("images/refs/app.cfs.{builder_kid}.sig")).exists());
-    assert!(!cas.join("images/refs/app.cfs.sig").exists());
-
-    let out2 = Command::new(nix_cfs)
-        .env("CFS_CAS", &cas)
-        .args(["build", "--copy", "--versioned", "--image", "app"])
-        .arg(&src2)
-        .output()
-        .unwrap();
-    assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
-    assert!(cas.join("images/refs/app-1.cfs").exists());
-    assert!(cas.join("images/refs/app-2.cfs").exists());
-    assert!(cas.join(format!("images/refs/app-2.cfs.{builder_kid}.sig")).is_file());
-    assert_eq!(
-        std::fs::read_link(cas.join("images/refs/app.cfs")).unwrap(),
-        Path::new("app-2.cfs")
-    );
 }

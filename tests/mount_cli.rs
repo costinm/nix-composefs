@@ -7,7 +7,7 @@ use ed25519_dalek::SigningKey;
 use rand::rngs::OsRng;
 
 fn cfs_sync_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_cfs-sync")
+    env!("CARGO_BIN_EXE_cfs")
 }
 
 #[test]

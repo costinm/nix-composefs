@@ -1,5 +1,5 @@
-//! Standalone serverless CLI for sync, signing, and verification of composefs
-//! EROFS images and CAS objects.
+//! Unified composefs CAS CLI (`cfs`): local image build/pack/import/commit/checkout/export/gc,
+//! inspection, peer sync (`serve`/`ls`/`pull`/`push`), signing/verification, and mounts/slots.
 
 #![forbid(unsafe_code)]
 
@@ -8,20 +8,25 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{bail, ensure, Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{ArgAction, Args, Parser, Subcommand};
 
 use cfs_cas::config::{
     default_keygen_dir, default_sign_keys_dir, ensure_default_config_for_mode, env_string,
     normalize_ref_name, resolve_cas, CfsConfig, InitConfigOverrides, SignerConfig,
-    DEFAULT_CAS_DIR,
+    DEFAULT_CAS_DIR, DEFAULT_TRUST_DIR_NAME,
 };
-use cfs_cas::mount::{mount_image, mount_image_with_opt, umount_image, validate_mount_name, MountOptions};
-use cfs_cas::sign::{generate_ed25519_keypair, sign_ref_in_cas, SignOptions};
+use cfs_cas::mount::{
+    mount_image, mount_image_with_opt, umount_image, validate_mount_name, MountOptions,
+};
+use cfs_cas::sign::{
+    ed25519_key_id_from_b64, ensure_builder_keypair, generate_ed25519_keypair, sign_ref_in_cas,
+    write_atomic_mode, SignOptions,
+};
 use cfs_cas::slots::{
-    format_slot_status_json, list_slot_apps, mount_all_slots, parse_app_ref, promote_active,
-    publish_versioned_signed_ref, resolve_next_pull_dest, rollback_to_stable, slot_status,
-    stage_next_slot, switch_to_next, MountAllOptions, SlotActionOptions, SlotActionReport,
-    SlotPromoteOptions, SlotPromoteReport, SlotStatus,
+    format_slot_status_json, list_slot_apps, mount_all_slots, parse_app_ref, parse_versioned_ref,
+    promote_active, resolve_next_pull_dest, rollback_to_stable, slot_status, stage_next_slot,
+    switch_to_next, MountAllOptions, SlotActionOptions, SlotActionReport, SlotPromoteOptions,
+    SlotPromoteReport, SlotStatus,
 };
 use cfs_cas::store::{is_valid_sidecar_suffix, CasStore, RefBundle, Sidecar, MAX_SIDECAR_SIZE};
 use cfs_cas::verify::{
@@ -29,16 +34,25 @@ use cfs_cas::verify::{
     resolve_unverified, verify_bundle, VerifyConfig,
 };
 use composefs_sync::{
-    list_refs, pull, pull_multi, push, serve_stdio, PullOptions, PushOptions, RemoteTarget,
-    ServeOptions,
+    list_refs, pull, pull_multi, pull_ref_for_checkout, push, serve_stdio, split_target_spec,
+    PullOptions, PushOptions, RemoteTarget, ServeOptions,
 };
 use fs_verity::compute_verity_sha256 as compute_verity;
+use nix_composefs::build::{
+    build_pack, build_source_dir, BuildMode, BuildOptions, BuildReport, PackOptions,
+};
+use nix_composefs::checkout::{
+    checkout, default_checkout_app_name, default_opt_base, export, is_cross_device_err,
+    CheckoutOptions, ExportOptions,
+};
+use nix_composefs::gc::{gc, GcOptions};
+use nix_composefs::inspect::{diff_images, inspect_image, list_cas_refs};
 
 #[derive(Parser)]
 #[command(
-    name = "cfs-sync",
+    name = "cfs",
     version,
-    about = "Serverless, pure-Rust sync, signing, and verification for composefs CAS"
+    about = "Build, sync, sign, verify, and mount deduplicated images"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -47,42 +61,210 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Serve composefs CAS refs and objects over stdin/stdout (SSH or xinetd/`mesh-init` `Accept = true`).
-    Serve(ServeArgs),
-    /// List available refs and versions on a remote `cfs-sync serve` peer.
-    Ls(LsArgs),
-    /// Pull composefs image ref(s), detached signatures, and missing CAS objects from a remote peer.
+    /// Import a directory into the local store
+    Import(ImportArgs),
+    /// Assemble a bundle from files, binaries, and dirs
+    Pack(PackArgs),
+    /// Hardlink a directory in-place into the local store
+    Commit(CommitArgs),
+    /// Extract an image to ~/opt/<app> (/opt/<app> if writable) or <DEST>
+    Checkout(CheckoutArgs),
+    /// Copy an image out as independent writable files
+    Export(ExportArgs),
+    /// Pull an image and missing files from a remote host
     Pull(PullArgs),
-    /// Push a composefs image ref, detached signatures, and missing CAS objects to a remote peer.
+    /// Push an image and missing files to a remote host
     Push(PushArgs),
-    /// Generate an Ed25519 signing keypair (`image_key.raw` + `image_key.pub`) for `cfs-sync sign`.
-    Keygen(KeygenArgs),
-    /// Sign a composefs EROFS image in CAS (or by file path) using Ed25519 and/or RSA X.509 keys.
+    /// Serve images over stdin/stdout (SSH or socket activation)
+    Serve(ServeArgs),
+    /// List local or remote images
+    Ls(LsArgs),
+    /// Show image metadata, signatures, and missing objects
+    Info(InfoArgs),
+    /// Show changes between two images
+    Diff(DiffArgs),
+    /// Remove unreferenced objects and old images
+    Gc(GcArgs),
+    /// Sign an image (auto-generates a key on first run)
     Sign(SignArgs),
-    /// Verify a composefs EROFS image in CAS (or by file path) against trusted keys in `/run/trust/cfs` or `<cas>/trust`.
+    /// Verify an image signature against trusted keys
     Verify(VerifyCmdArgs),
-    /// Verify and mount a composefs image read-only (`/mnt/<NAME>` or `/mnt/cfs/<NAME>` or `MOUNTPOINT`).
+    /// Generate a signing keypair
+    Keygen(KeygenArgs),
+    /// Verify and mount an image read-only
     Mount(MountArgs),
-    /// Unmount a composefs mountpoint (`/mnt/<NAME>`, `/mnt/cfs/<NAME>`, or `MOUNTPOINT`).
+    /// Unmount an image
     Umount(UmountArgs),
-    /// Manage A/B (`stable`/`next`) versioned image slots.
+    /// Manage A/B versioned mount slots
     Slot(SlotArgs),
+    /// Explicitly initialize the store and default config (optional)
+    Init(InitArgs),
     /// Restricted service entrypoint for `mesh-init` (`cfs-mount`): mount, umount, switch, rollback, promote, mount-all.
     #[command(hide = true)]
     Ctl(CtlArgs),
 }
 
 #[derive(Args)]
+struct InitArgs {
+    /// Pre-populate `remote = <REMOTE>` in a newly created worker config file.
+    #[arg(long)]
+    remote: Option<String>,
+
+    /// Skip generating `<cas>/keys/builder.key` and `<cas>/builder.pub`.
+    #[arg(long)]
+    no_key: bool,
+}
+
+#[derive(Args)]
+struct ImportArgs {
+    /// Directory tree to import into `<cas>/objects` and pack into an EROFS image.
+    #[arg(value_name = "DIR")]
+    source: PathBuf,
+
+    /// Name of the composefs image reference created in `<cas>/images/refs` (default: `<DIR>.cfs`).
+    #[arg(long)]
+    image: Option<String>,
+
+    /// Normalize uid/gid to 0, mode to 0755/0644/0777, uniform mtime, and strip xattrs for reproducible builds.
+    #[arg(long)]
+    normalize: bool,
+
+    /// Override normalized modification timestamp in epoch seconds (requires `--normalize`; default: $SOURCE_DATE_EPOCH or 0).
+    #[arg(long, value_name = "SECS", requires = "normalize")]
+    mtime: Option<i64>,
+
+    /// Index source paths in `<cas>/sources.redb` without copying object files into `<cas>/objects`.
+    #[arg(long)]
+    no_copy: bool,
+
+    /// Emit native tree-relative `trusted.overlay.redirect` paths (`/<path>`), storing the
+    /// EROFS image directly in `<cas>/images/<hex>` with virtual `objects/xx/` (implies `--no-copy`).
+    #[arg(long)]
+    native: bool,
+
+    /// Skip automatic builder Ed25519 signing after importing.
+    #[arg(long)]
+    no_sign: bool,
+}
+
+#[derive(Args)]
+struct PackArgs {
+    /// Image reference name under `<cas>/images/refs` (e.g. `myapp` or `costinm/nix-composefs/nix-composefs`).
+    #[arg(value_name = "IMAGE")]
+    image: String,
+
+    /// Add an executable file to `/bin/<NAME>` (`SRC` or `SRC:NAME`; repeatable).
+    #[arg(long = "bin", value_name = "SRC[:NAME]", action = ArgAction::Append)]
+    bins: Vec<String>,
+
+    /// Add a file at `/<DEST>` (`SRC:DEST`; repeatable).
+    #[arg(long = "file", value_name = "SRC:DEST", action = ArgAction::Append)]
+    files: Vec<String>,
+
+    /// Merge a host directory into `/` or `/<DEST>` (`SRC` or `SRC:DEST`; repeatable).
+    #[arg(long = "dir", value_name = "SRC[:DEST]", action = ArgAction::Append)]
+    dirs: Vec<String>,
+
+    /// Create a symlink at `/<DEST>` pointing to `TARGET` (`DEST:TARGET`; repeatable).
+    #[arg(long = "symlink", value_name = "DEST:TARGET", action = ArgAction::Append)]
+    symlinks: Vec<String>,
+
+    /// Preserve original uid/gid/mtime/xattrs instead of normalizing metadata for reproducibility.
+    #[arg(long)]
+    preserve_meta: bool,
+
+    /// Override normalized modification timestamp in epoch seconds (default: $SOURCE_DATE_EPOCH or 0).
+    #[arg(long, value_name = "SECS", conflicts_with = "preserve_meta")]
+    mtime: Option<i64>,
+
+    /// Index source paths in `<cas>/sources.redb` without copying object files into `<cas>/objects`.
+    #[arg(long)]
+    no_copy: bool,
+
+    /// Emit native tree-relative `trusted.overlay.redirect` paths (`/<path>`).
+    #[arg(long)]
+    native: bool,
+
+    /// Skip automatic builder Ed25519 signing after packing.
+    #[arg(long)]
+    no_sign: bool,
+}
+
+#[derive(Args)]
+struct CommitArgs {
+    /// Directory tree to hardlink in-place into CAS with `fs-verity` (same FS only).
+    #[arg(value_name = "DIR")]
+    dir: PathBuf,
+
+    /// Name of the composefs image reference created in `<cas>/images/refs` (default: `<DIR>.cfs`).
+    #[arg(long)]
+    image: Option<String>,
+
+    /// Skip automatic builder Ed25519 signing after committing.
+    #[arg(long)]
+    no_sign: bool,
+}
+
+#[derive(Args)]
+struct CheckoutArgs {
+    /// Pull IMAGE first via `CFS_REMOTE` / `worker.conf` `remote` (or peer URI/HOST/REF).
+    #[arg(long)]
+    pull: bool,
+
+    /// Image ref name (`app` -> `app.cfs`), digest under `<cas>/images/`, or path to an EROFS image.
+    #[arg(value_name = "IMAGE")]
+    image: String,
+
+    /// Destination directory (defaults to `/opt/<app>` when root or writable, else `$HOME/opt/<app>`).
+    #[arg(value_name = "DEST")]
+    dest: Option<PathBuf>,
+
+    /// Optional subpath within the EROFS image to check out.
+    #[arg(long)]
+    subpath: Option<PathBuf>,
+
+    /// Require kernel fs-verity to be enabled on every checked-out external file.
+    #[arg(long)]
+    require_verity: bool,
+}
+
+#[derive(Args)]
+struct ExportArgs {
+    /// Image ref name (`app` -> `app.cfs`), digest under `<cas>/images/`, or path to an EROFS image.
+    #[arg(value_name = "IMAGE")]
+    image: String,
+
+    /// Destination directory (or file path when exporting a single-file `--subpath`) for independent R/W copies.
+    #[arg(value_name = "DEST")]
+    dest: PathBuf,
+
+    /// Optional subpath within the EROFS image to export.
+    #[arg(long)]
+    subpath: Option<PathBuf>,
+
+    /// Require kernel fs-verity to be enabled on every backing CAS object.
+    #[arg(long)]
+    require_verity: bool,
+}
+
+#[derive(Args)]
+struct GcArgs {
+    /// Preview what would be deleted without modifying the repository.
+    #[arg(short = 'n', long)]
+    dry_run: bool,
+}
+
+#[derive(Args)]
 struct LsArgs {
-    /// Remote peer (`ssh://`, `[user@]host`, `unix://`, `tcp://`), or ref prefix when `--remote` is set.
-    #[arg(value_name = "REMOTE")]
+    /// Local ref prefix, or remote URI (`ssh://`, `tcp://`, `unix://`, `mux://`), or prefix when `--remote` is set.
+    #[arg(value_name = "PREFIX_OR_REMOTE")]
     first: Option<String>,
 
-    /// Optional ref prefix filter when `REMOTE` is passed positionally (e.g. `costinm/ssh-mesh`).
+    /// Optional ref prefix filter when a remote URI is passed positionally.
     #[arg(value_name = "PREFIX", conflicts_with = "remote")]
     second: Option<String>,
 
-    /// Override remote peer (`ssh://`, `[user@]host`, `unix://`, `tcp://`).
+    /// List refs on a remote peer (`ssh://`, `[user@]host`, `unix://`, `tcp://`, `mux://`).
     #[arg(long)]
     remote: Option<String>,
 
@@ -90,11 +272,37 @@ struct LsArgs {
     #[arg(long)]
     remote_cmd: Option<String>,
 
-    /// Override the transport command (`ssh` for `ssh://`, `mesh` for `mux://`), e.g. `ssh -i ~/.ssh/key` or `mesh -S /run/mux.sock`.
+    /// Override the transport command (`ssh` for `ssh://`, `mesh` for `mux://`).
     #[arg(long = "ssh", value_name = "CMD")]
     ssh_cmd: Option<String>,
 
     /// Output JSON instead of a formatted table.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct InfoArgs {
+    /// Image ref name (`app` -> `app.cfs`), digest under `<cas>/images/`, or EROFS file path.
+    #[arg(value_name = "REF")]
+    image: String,
+
+    /// Output JSON instead of a formatted summary.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct DiffArgs {
+    /// Baseline image ref name, digest, or EROFS file path.
+    #[arg(value_name = "REF_A")]
+    ref_a: String,
+
+    /// Target image ref name, digest, or EROFS file path.
+    #[arg(value_name = "REF_B")]
+    ref_b: String,
+
+    /// Output JSON instead of a formatted diff.
     #[arg(long)]
     json: bool,
 }
@@ -185,7 +393,7 @@ struct PushArgs {
     #[arg(long = "ssh", value_name = "CMD")]
     ssh_cmd: Option<String>,
 
-    /// Pass `--unverified` to remote `cfs-sync serve` over SSH (skip signature check, kernel fs-verity, and per-object fsync).
+    /// Pass `--unverified` to remote `cfs serve` over SSH (skip signature check, kernel fs-verity, and per-object fsync).
     #[arg(long, conflicts_with = "remote_cmd")]
     unverified: bool,
 }
@@ -212,10 +420,6 @@ struct SignArgs {
     /// and/or RSA X.509 pairs (`rsa.{key,crt}` plus `<subdir>/` rotation subdirs).
     #[arg(long = "keys", value_name = "DIR")]
     sign_keys: Option<PathBuf>,
-
-    /// Publish as auto-incremented `<name>-<N>.cfs`, sign it, and point `<name>.cfs` at it.
-    #[arg(long)]
-    versioned: bool,
 }
 
 #[derive(Args)]
@@ -382,7 +586,7 @@ struct CtlArgs {
 
 fn main() -> ExitCode {
     if let Err(e) = run() {
-        eprintln!("cfs-sync: {e:#}");
+        eprintln!("cfs: {e:#}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
@@ -391,7 +595,6 @@ fn main() -> ExitCode {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Keygen(args) => run_keygen(args),
         Commands::Mount(args) => run_mount(args),
         Commands::Umount(args) => run_umount(args),
         Commands::Slot(args) => run_slot(args),
@@ -401,44 +604,400 @@ fn run() -> Result<()> {
             let cas = resolved.path;
             let user_mode = resolved.user_mode;
             match cmd {
-                Commands::Serve(args) => run_serve(cas, user_mode, args),
+                Commands::Init(args) => run_init(cas, user_mode, args),
+                Commands::Import(args) => run_import(cas, args),
+                Commands::Pack(args) => run_pack(cas, args),
+                Commands::Commit(args) => run_commit(cas, args),
+                Commands::Checkout(args) => run_checkout(cas, user_mode, args),
+                Commands::Export(args) => run_export(cas, user_mode, args),
+                Commands::Gc(args) => run_gc(cas, args.dry_run),
                 Commands::Ls(args) => run_ls(cas, user_mode, args),
+                Commands::Info(args) => run_info(cas, args),
+                Commands::Diff(args) => run_diff(cas, args),
+                Commands::Serve(args) => run_serve(cas, user_mode, args),
                 Commands::Pull(args) => run_pull(cas, user_mode, args),
                 Commands::Push(args) => run_push(cas, user_mode, args),
+                Commands::Keygen(args) => run_keygen(&cas, args),
                 Commands::Sign(args) => run_sign(cas, args),
                 Commands::Verify(args) => run_verify(cas, user_mode, args),
-                Commands::Keygen(_)
-                | Commands::Mount(_)
+                Commands::Mount(_)
                 | Commands::Umount(_)
                 | Commands::Slot(_)
-                | Commands::Ctl(_) => {
-                    unreachable!()
-                }
+                | Commands::Ctl(_) => unreachable!(),
             }
         }
     }
 }
 
-fn run_keygen(args: KeygenArgs) -> Result<()> {
-    let dir = match args.dir {
-        Some(d) => d,
-        None => default_keygen_dir()?,
-    };
-    let priv_path = dir.join("image_key.raw");
-    let pub_path = dir.join("image_key.pub");
-    if !args.force && (priv_path.exists() || pub_path.exists()) {
-        bail!(
-            "signing key already exists in {:?} (pass --force to overwrite)",
-            dir
+fn default_thread_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 64)
+}
+
+fn derive_image_name(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_owned)
+        .or_else(|| {
+            fs::canonicalize(path)
+                .ok()
+                .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+        })
+        .unwrap_or_else(|| "root".to_owned());
+    normalize_ref_name(&name)
+}
+
+fn select_build_mode(no_copy: bool, native: bool) -> BuildMode {
+    if no_copy || native {
+        BuildMode::Direct
+    } else {
+        BuildMode::Copy
+    }
+}
+
+fn run_init(cas: PathBuf, user_mode: bool, args: InitArgs) -> Result<()> {
+    let _ = CasStore::open_or_create(&cas)?;
+    let (cfg_path, created) = ensure_default_config_for_mode(
+        &cas,
+        user_mode,
+        &InitConfigOverrides {
+            remote: args.remote,
+        },
+    )?;
+    println!(
+        "init:    cas={:?} config={:?} ({})",
+        cas,
+        cfg_path,
+        if created { "created" } else { "existing" }
+    );
+    if !args.no_key {
+        let (priv_path, pub_b64) = ensure_builder_keypair(&cas)?;
+        println!(
+            "keypair: priv={:?} pub={:?} pub_b64={}",
+            priv_path,
+            cas.join("builder.pub"),
+            pub_b64
         );
     }
-    let pub_b64 = generate_ed25519_keypair(&priv_path, &pub_path)?;
-    let key_id = cfs_sig::verify::ed25519_key_id_from_b64(&pub_b64)?;
-    println!("private: {}", priv_path.display());
-    println!("public:  {}", pub_path.display());
-    println!("key_id:  {key_id}");
-    println!("config:  sign_keys = {} (default; or set in ~/.config/cfs/signer.conf)", dir.display());
-    println!("install: install -Dm644 {} /nix/var/cfs/trust/{key_id}", pub_path.display());
+    Ok(())
+}
+
+fn run_import(cas: PathBuf, args: ImportArgs) -> Result<()> {
+    let image = match args.image {
+        Some(img) => normalize_ref_name(&img),
+        None => derive_image_name(&args.source),
+    };
+    let mode = select_build_mode(args.no_copy, args.native);
+    let report = build_source_dir(
+        &args.source,
+        &BuildOptions {
+            store: PathBuf::from("/nix/store"),
+            cas: cas.clone(),
+            image: image.clone(),
+            threads: default_thread_count(),
+            mode,
+            native_redirects: args.native,
+            verify_existing: false,
+            skip_verity: true,
+            normalize: args.normalize,
+            mtime: args.mtime,
+        },
+    )?;
+    finalize_built_ref(&cas, &image, &report, args.no_sign)
+}
+
+fn run_commit(cas: PathBuf, args: CommitArgs) -> Result<()> {
+    let image = match args.image {
+        Some(img) => normalize_ref_name(&img),
+        None => derive_image_name(&args.dir),
+    };
+    let resolved =
+        fs::canonicalize(&args.dir).with_context(|| format!("resolving {:?}", args.dir))?;
+    ensure!(resolved.is_dir(), "{:?} is not a directory", args.dir);
+    let report = build_source_dir(
+        &resolved,
+        &BuildOptions {
+            store: PathBuf::from("/nix/store"),
+            cas: cas.clone(),
+            image: image.clone(),
+            threads: default_thread_count(),
+            mode: BuildMode::InPlace,
+            native_redirects: false,
+            verify_existing: false,
+            skip_verity: false,
+            normalize: false,
+            mtime: None,
+        },
+    )?;
+    finalize_built_ref(&cas, &image, &report, args.no_sign)
+}
+
+fn parse_bin_spec(spec: &str) -> Result<(PathBuf, String)> {
+    if let Some((src, name)) = spec.split_once(':') {
+        ensure!(!src.is_empty() && !name.is_empty(), "invalid --bin spec {:?}", spec);
+        return Ok((PathBuf::from(src), name.to_owned()));
+    }
+    let src = PathBuf::from(spec);
+    let name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .with_context(|| format!("cannot derive binary name from --bin {:?}", spec))?
+        .to_owned();
+    Ok((src, name))
+}
+
+fn parse_file_spec(spec: &str) -> Result<(PathBuf, PathBuf)> {
+    let (src, dest) = spec
+        .split_once(':')
+        .with_context(|| format!("--file spec must be SRC:DEST, got {:?}", spec))?;
+    ensure!(!src.is_empty() && !dest.is_empty(), "invalid --file spec {:?}", spec);
+    Ok((PathBuf::from(src), PathBuf::from(dest)))
+}
+
+fn parse_dir_spec(spec: &str) -> Result<(PathBuf, PathBuf)> {
+    if let Some((src, dest)) = spec.split_once(':') {
+        ensure!(!src.is_empty(), "invalid --dir spec {:?}", spec);
+        return Ok((PathBuf::from(src), PathBuf::from(dest)));
+    }
+    ensure!(!spec.is_empty(), "empty --dir spec");
+    Ok((PathBuf::from(spec), PathBuf::new()))
+}
+
+fn parse_symlink_spec(spec: &str) -> Result<(PathBuf, String)> {
+    let (dest, target) = spec
+        .split_once(':')
+        .with_context(|| format!("--symlink spec must be DEST:TARGET, got {:?}", spec))?;
+    ensure!(!dest.is_empty() && !target.is_empty(), "invalid --symlink spec {:?}", spec);
+    Ok((PathBuf::from(dest), target.to_owned()))
+}
+
+fn default_opt_name_from_ref(base_image: &str) -> Result<String> {
+    if let Some(vr) = parse_versioned_ref(base_image)? {
+        return Ok(vr.app_name);
+    }
+    Ok(parse_app_ref(base_image)?.app_name)
+}
+
+fn run_pack(cas: PathBuf, args: PackArgs) -> Result<()> {
+    let image = normalize_ref_name(&args.image);
+    let opt_name = Some(default_opt_name_from_ref(&image)?);
+    let bins = args
+        .bins
+        .iter()
+        .map(|s| parse_bin_spec(s))
+        .collect::<Result<Vec<_>>>()?;
+    let files = args
+        .files
+        .iter()
+        .map(|s| parse_file_spec(s))
+        .collect::<Result<Vec<_>>>()?;
+    let dirs = args
+        .dirs
+        .iter()
+        .map(|s| parse_dir_spec(s))
+        .collect::<Result<Vec<_>>>()?;
+    let symlinks = args
+        .symlinks
+        .iter()
+        .map(|s| parse_symlink_spec(s))
+        .collect::<Result<Vec<_>>>()?;
+    let mode = select_build_mode(args.no_copy, args.native);
+
+    let report = build_pack(&PackOptions {
+        cas: cas.clone(),
+        image: image.clone(),
+        bins,
+        files,
+        dirs,
+        symlinks,
+        opt_name,
+        threads: default_thread_count(),
+        mode,
+        native_redirects: args.native,
+        verify_existing: false,
+        skip_verity: true,
+        normalize: !args.preserve_meta,
+        mtime: args.mtime,
+    })?;
+
+    finalize_built_ref(&cas, &image, &report, args.no_sign)
+}
+
+fn finalize_built_ref(
+    cas: &Path,
+    image: &str,
+    report: &BuildReport,
+    no_sign: bool,
+) -> Result<()> {
+    let duplicate_files = report.external_files.saturating_sub(report.unique_objects);
+    let duplicate_bytes = report.external_bytes.saturating_sub(report.unique_bytes);
+
+    println!(
+        "image:   {:?} in {:?}/images/refs ({} bytes)",
+        image, cas, report.image_size
+    );
+    println!(
+        "entries: {}  symlink entries: {}",
+        report.entries, report.symlinks
+    );
+    println!(
+        "objects: {} unique ({} bytes) from {} files ({} bytes), {} duplicates ({} bytes), elapsed={:.2}s",
+        report.unique_objects,
+        report.unique_bytes,
+        report.external_files,
+        report.external_bytes,
+        duplicate_files,
+        duplicate_bytes,
+        report.elapsed_ms as f64 / 1000.0
+    );
+    if report.direct_indexed > 0 {
+        println!(
+            "direct:  indexed={} cache_hits={} (sources.redb, zero CAS object copies)",
+            report.direct_indexed, report.direct_cache_hits
+        );
+    } else if report.used_in_place {
+        println!(
+            "in-place: added={} reused={} linked={} deduped={} ({} bytes) verity_enabled={} verity_existing={} mode_mismatch={}",
+            report.objects_added,
+            report.objects_reused,
+            report.in_place_linked,
+            report.duplicates_deduped,
+            report.bytes_deduped,
+            report.verity_enabled,
+            report.verity_already_enabled,
+            report.mode_mismatch_kept
+        );
+    } else if report.reflinked > 0 || report.objects_added > 0 || report.objects_reused > 0 {
+        let mode_label = if report.reflinked > 0 { "reflink" } else { "copy" };
+        println!(
+            "mode:    {} (added={} reused={} reflinked={})",
+            mode_label, report.objects_added, report.objects_reused, report.reflinked
+        );
+    }
+
+    if !no_sign {
+        let (key_path, pub_b64) = ensure_builder_keypair(cas)?;
+        let key_id = ed25519_key_id_from_b64(&pub_b64)?;
+        let sign_report = sign_ref_in_cas(
+            cas,
+            image,
+            &SignOptions {
+                sign_keys_dir: None,
+                rsa_key: None,
+                rsa_cert: None,
+                ed25519_key: Some(key_path),
+                replace_sigs: true,
+            },
+        )?;
+        if let Some(sc) = sign_report.written_sidecars.first() {
+            println!("signed:  {:?} (key_id={})", sc, key_id);
+        }
+    }
+
+    Ok(())
+}
+
+fn run_checkout(cas: PathBuf, user_mode: bool, mut args: CheckoutArgs) -> Result<()> {
+    if args.pull {
+        args.image = pull_ref_for_checkout(&cas, user_mode, &args.image, args.require_verity)?;
+    }
+    let skip_verity = user_mode && !args.require_verity;
+    let (dest, is_default_opt) = match args.dest {
+        Some(d) => (d, false),
+        None => {
+            let app_name = default_checkout_app_name(&args.image)?;
+            (default_opt_base()?.join(app_name), true)
+        }
+    };
+
+    let result = checkout(&CheckoutOptions {
+        cas: cas.clone(),
+        image: args.image.clone(),
+        dest: dest.clone(),
+        subpath: args.subpath.clone(),
+        require_verity: args.require_verity,
+        skip_verity,
+        register_nix_db: false,
+        force: false,
+        print_nix_db: false,
+        nix_store_prefix: String::new(),
+    });
+
+    match result {
+        Ok(report) => {
+            println!(
+                "checkout: dest={:?} dirs={} hardlinked={} inline={} symlinks={} verity={}",
+                dest,
+                report.directories,
+                report.hardlinked_files,
+                report.inlined_files,
+                report.symlinks,
+                report.verity_enabled
+            );
+            Ok(())
+        }
+        Err(err) if is_default_opt && !args.require_verity && is_cross_device_err(&err) => {
+            let report = export(&ExportOptions {
+                cas,
+                image: args.image,
+                dest: dest.clone(),
+                subpath: args.subpath,
+                require_verity: false,
+                skip_verity,
+            })?;
+            println!(
+                "checkout: dest={:?} (copied across FS) dirs={} copied={} reflinked={} inline={} symlinks={} verity={}",
+                dest,
+                report.directories,
+                report.copied_files,
+                report.reflinked_files,
+                report.inlined_files,
+                report.symlinks,
+                report.verity_enabled
+            );
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn run_export(cas: PathBuf, user_mode: bool, args: ExportArgs) -> Result<()> {
+    let report = export(&ExportOptions {
+        cas,
+        image: args.image,
+        dest: args.dest.clone(),
+        subpath: args.subpath,
+        require_verity: args.require_verity,
+        skip_verity: user_mode && !args.require_verity,
+    })?;
+    println!(
+        "export:  dest={:?} dirs={} copied={} reflinked={} inline={} symlinks={} verity={}",
+        args.dest,
+        report.directories,
+        report.copied_files,
+        report.reflinked_files,
+        report.inlined_files,
+        report.symlinks,
+        report.verity_enabled
+    );
+    Ok(())
+}
+
+fn run_gc(cas: PathBuf, dry_run: bool) -> Result<()> {
+    let report = gc(&GcOptions { cas, dry_run })?;
+    println!(
+        "gc: reachable={} hardlinked_kept={} ({} bytes) removed={} ({} bytes) images_pruned={} dry_run={}",
+        report.objects_reachable,
+        report.objects_hardlinked_kept,
+        report.hardlinked_bytes,
+        report.objects_removed,
+        report.bytes_removed,
+        report.images_pruned,
+        dry_run
+    );
     Ok(())
 }
 
@@ -460,44 +1019,110 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn run_ls(cas: PathBuf, user_mode: bool, args: LsArgs) -> Result<()> {
-    let worker_cfg = CfsConfig::load_for_mode(&cas, user_mode)?;
-    let signer_cfg = SignerConfig::load()?;
-    let ssh_cmd = merged_ssh_cmd(args.ssh_cmd.as_deref());
-    let default_remote = env_string(&["CFS_REMOTE"])
-        .or(worker_cfg.remote)
-        .or(signer_cfg.remote);
+fn opt_json_str(val: Option<&str>) -> String {
+    match val {
+        Some(s) => json_escape(s),
+        None => "null".to_owned(),
+    }
+}
 
-    let (remote_spec, prefix) = match (args.remote, args.first, args.second) {
-        (Some(r), p, None) => (r, p),
-        (None, Some(r), p) => (r, p),
-        (None, None, None) => {
-            let fallback = default_remote
-                .context("remote target is required (`cfs-sync ls <REMOTE>`, `--remote`, or config `remote`)")?;
-            (fallback, None)
+fn is_remote_uri(s: &str) -> bool {
+    s.starts_with("ssh://")
+        || s.starts_with("tcp://")
+        || s.starts_with("unix://")
+        || s.starts_with("mux://")
+}
+
+fn run_ls(cas: PathBuf, user_mode: bool, args: LsArgs) -> Result<()> {
+    let remote_spec = if let Some(r) = args.remote {
+        Some((r, args.first.clone()))
+    } else if let Some(first) = &args.first {
+        if is_remote_uri(first) {
+            Some((first.clone(), args.second.clone()))
+        } else {
+            ensure!(
+                args.second.is_none(),
+                "unexpected second argument {:?} for local `cfs ls` (use `--remote` or a transport URI to list remote refs)",
+                args.second.unwrap_or_default()
+            );
+            None
         }
-        _ => unreachable!("clap enforces second positional conflicts with --remote"),
+    } else {
+        None
     };
 
-    let target = RemoteTarget::parse(Some(&remote_spec), args.remote_cmd)?.with_ssh_cmd(ssh_cmd);
-    let entries = list_refs(&target, prefix.as_deref())?;
+    if let Some((remote, prefix)) = remote_spec {
+        let _ = (user_mode, &cas);
+        let ssh_cmd = merged_ssh_cmd(args.ssh_cmd.as_deref());
+        let target = RemoteTarget::parse(Some(&remote), args.remote_cmd)?.with_ssh_cmd(ssh_cmd);
+        let entries = list_refs(&target, prefix.as_deref())?;
 
+        if args.json {
+            println!("[");
+            for (i, e) in entries.iter().enumerate() {
+                let comma = if i + 1 == entries.len() { "" } else { "," };
+                let leaf_json = opt_json_str(e.leaf_ref.as_deref());
+                let sc_json: Vec<String> = e.sidecars.iter().map(|s| json_escape(s)).collect();
+                println!(
+                    "  {{\"ref\":{},\"leaf\":{},\"digest\":{},\"size\":{},\"sidecars\":[{}]}}{}",
+                    json_escape(&e.ref_name),
+                    leaf_json,
+                    json_escape(&hex::encode(e.erofs_digest)),
+                    e.erofs_size,
+                    sc_json.join(","),
+                    comma
+                );
+            }
+            println!("]");
+            return Ok(());
+        }
+
+        if entries.is_empty() {
+            println!("no refs found on remote");
+            return Ok(());
+        }
+        for e in entries {
+            let sigs = if e.sidecars.is_empty() {
+                "-".to_owned()
+            } else {
+                e.sidecars.join(",")
+            };
+            let target_note = e
+                .leaf_ref
+                .as_deref()
+                .map(|l| format!(" -> {l}"))
+                .unwrap_or_default();
+            println!(
+                "{}  {:>10}  {}  sigs=[{}]{}",
+                e.ref_name,
+                e.erofs_size,
+                hex::encode(e.erofs_digest),
+                sigs,
+                target_note
+            );
+        }
+        return Ok(());
+    }
+
+    let items = list_cas_refs(&cas, args.first.as_deref())?;
     if args.json {
         println!("[");
-        for (i, e) in entries.iter().enumerate() {
-            let comma = if i + 1 == entries.len() { "" } else { "," };
-            let leaf_json = match &e.leaf_ref {
-                Some(l) => json_escape(l),
-                None => "null".to_owned(),
-            };
-            let sc_json: Vec<String> = e.sidecars.iter().map(|s| json_escape(s)).collect();
+        for (i, it) in items.iter().enumerate() {
+            let comma = if i + 1 == items.len() { "" } else { "," };
+            let sc: Vec<String> = it.sidecars.iter().map(|s| json_escape(s)).collect();
+            let size_s = it
+                .size
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".to_owned());
             println!(
-                "  {{\"ref\":{},\"leaf\":{},\"digest\":{},\"size\":{},\"sidecars\":[{}]}}{}",
-                json_escape(&e.ref_name),
-                leaf_json,
-                json_escape(&hex::encode(e.erofs_digest)),
-                e.erofs_size,
-                sc_json.join(","),
+                "  {{\"ref\":{},\"slot\":{},\"leaf\":{},\"digest\":{},\"size\":{},\"sidecars\":[{}],\"broken\":{}}}{}",
+                json_escape(&it.ref_name),
+                json_escape(&it.slot),
+                json_escape(&it.leaf_ref),
+                opt_json_str(it.digest.as_deref()),
+                size_s,
+                sc.join(","),
+                it.broken,
                 comma
             );
         }
@@ -505,30 +1130,289 @@ fn run_ls(cas: PathBuf, user_mode: bool, args: LsArgs) -> Result<()> {
         return Ok(());
     }
 
-    if entries.is_empty() {
-        println!("no refs found on remote");
+    if items.is_empty() {
+        println!("no refs found in {:?}", cas.join("images/refs"));
         return Ok(());
     }
-    for e in entries {
-        let sigs = if e.sidecars.is_empty() {
+    for it in items {
+        let dig = it.digest.as_deref().unwrap_or("<broken>");
+        let size_str = it
+            .size
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "-".to_owned());
+        let sigs = if it.sidecars.is_empty() {
             "-".to_owned()
         } else {
-            e.sidecars.join(",")
+            it.sidecars.join(",")
         };
-        let target_note = e
-            .leaf_ref
-            .as_deref()
-            .map(|l| format!(" -> {l}"))
-            .unwrap_or_default();
+        let target_note = if it.leaf_ref != it.ref_name {
+            format!(" -> {}", it.leaf_ref)
+        } else {
+            String::new()
+        };
         println!(
-            "{}  {:>10}  {}  sigs=[{}]{}",
-            e.ref_name,
-            e.erofs_size,
-            hex::encode(e.erofs_digest),
-            sigs,
-            target_note
+            "{}  slot=[{}]  {:>10}  {}  sigs=[{}]{}",
+            it.ref_name, it.slot, size_str, dig, sigs, target_note
         );
     }
+    Ok(())
+}
+
+fn run_info(cas: PathBuf, args: InfoArgs) -> Result<()> {
+    let info = inspect_image(&cas, &args.image)?;
+    if args.json {
+        let sc: Vec<String> = info.sidecars.iter().map(|s| json_escape(s)).collect();
+        let ol: Vec<String> = info.opt_links.iter().map(|s| json_escape(s)).collect();
+        let miss: Vec<String> = info.missing_objects.iter().map(|s| json_escape(s)).collect();
+        let cf_ver = info
+            .composefs_version
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "null".to_owned());
+        let cf_flags = info
+            .composefs_flags
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "null".to_owned());
+        println!(
+            "{{\"spec\":{},\"image_path\":{},\"ref\":{},\"leaf\":{},\"slot\":{},\"stem\":{},\"container_opt_stem\":{},\"opt_links\":[{}],\"digest\":{},\"image_size\":{},\"block_size\":{},\"inodes\":{},\"composefs_version\":{},\"composefs_flags\":{},\"uuid\":{},\"redirect_mode\":{},\"sidecars\":[{}],\"directories\":{},\"regular_external\":{},\"regular_inline\":{},\"regular_sparse\":{},\"symlinks\":{},\"other_inodes\":{},\"logical_bytes\":{},\"unique_objects\":{},\"unique_object_bytes\":{},\"missing_count\":{},\"missing_objects\":[{}]}}",
+            json_escape(&info.spec),
+            json_escape(&info.image_path),
+            opt_json_str(info.ref_name.as_deref()),
+            opt_json_str(info.leaf_ref.as_deref()),
+            opt_json_str(info.slot.as_deref()),
+            opt_json_str(info.stem.as_deref()),
+            opt_json_str(info.container_opt_stem.as_deref()),
+            ol.join(","),
+            json_escape(&info.digest),
+            info.image_size,
+            info.block_size,
+            info.inodes,
+            cf_ver,
+            cf_flags,
+            json_escape(&info.uuid),
+            json_escape(&info.redirect_mode),
+            sc.join(","),
+            info.directories,
+            info.regular_external,
+            info.regular_inline,
+            info.regular_sparse,
+            info.symlinks,
+            info.other_inodes,
+            info.logical_bytes,
+            info.unique_object_count,
+            info.unique_object_bytes,
+            info.missing_objects.len(),
+            miss.join(","),
+        );
+        return Ok(());
+    }
+
+    println!("spec:            {}", info.spec);
+    if let Some(r) = &info.ref_name {
+        println!("ref:             {}", r);
+    }
+    if let Some(l) = &info.leaf_ref {
+        if info.ref_name.as_deref() != Some(l.as_str()) {
+            println!("leaf:            {}", l);
+        }
+    }
+    if let Some(sl) = &info.slot {
+        println!("slot:            {}", sl);
+    }
+    if let Some(st) = &info.stem {
+        println!("stem:            {}", st);
+    }
+    if !info.opt_links.is_empty() {
+        println!("opt_links:       {}", info.opt_links.join(", "));
+    }
+    println!("path:            {}", info.image_path);
+    println!("digest:          {}", info.digest);
+    println!("image_size:      {} bytes", info.image_size);
+    println!(
+        "erofs:           blksz={} inodes={} uuid={} redirect={}",
+        info.block_size, info.inodes, info.uuid, info.redirect_mode
+    );
+    if let Some(v) = info.composefs_version {
+        println!(
+            "composefs:       version={} flags=0x{:x}",
+            v,
+            info.composefs_flags.unwrap_or(0)
+        );
+    }
+    println!(
+        "signatures:      {}",
+        if info.sidecars.is_empty() {
+            "none".to_owned()
+        } else {
+            info.sidecars.join(", ")
+        }
+    );
+    println!(
+        "tree:            dirs={} ext_files={} inline_files={} sparse={} symlinks={} other={} logical_bytes={}",
+        info.directories,
+        info.regular_external,
+        info.regular_inline,
+        info.regular_sparse,
+        info.symlinks,
+        info.other_inodes,
+        info.logical_bytes
+    );
+    println!(
+        "objects:         unique={} total_bytes={} missing={}",
+        info.unique_object_count,
+        info.unique_object_bytes,
+        info.missing_objects.len()
+    );
+    for m in info.missing_objects.iter().take(20) {
+        println!("  missing: {}", m);
+    }
+    if info.missing_objects.len() > 20 {
+        println!("  ... and {} more", info.missing_objects.len() - 20);
+    }
+    Ok(())
+}
+
+fn format_signed_delta(delta: i128) -> String {
+    if delta >= 0 {
+        format!("+{delta}")
+    } else {
+        delta.to_string()
+    }
+}
+
+fn run_diff(cas: PathBuf, args: DiffArgs) -> Result<()> {
+    let diff = diff_images(&cas, &args.ref_a, &args.ref_b)?;
+    if args.json {
+        let added_s: Vec<String> = diff
+            .added
+            .iter()
+            .map(|a| {
+                format!(
+                    "{{\"path\":{},\"kind\":{},\"size\":{}}}",
+                    json_escape(&a.path),
+                    json_escape(&a.kind),
+                    a.size
+                )
+            })
+            .collect();
+        let removed_s: Vec<String> = diff
+            .removed
+            .iter()
+            .map(|r| {
+                format!(
+                    "{{\"path\":{},\"kind\":{},\"size\":{}}}",
+                    json_escape(&r.path),
+                    json_escape(&r.kind),
+                    r.size
+                )
+            })
+            .collect();
+        let changed_s: Vec<String> = diff
+            .changed
+            .iter()
+            .map(|c| {
+                format!(
+                    "{{\"path\":{},\"detail\":{},\"old_size\":{},\"new_size\":{}}}",
+                    json_escape(&c.path),
+                    json_escape(&c.detail),
+                    c.old_size,
+                    c.new_size
+                )
+            })
+            .collect();
+        println!(
+            "{{\"ref_a\":{},\"ref_b\":{},\"digest_a\":{},\"digest_b\":{},\"image_size_a\":{},\"image_size_b\":{},\"image_size_delta\":{},\"logical_bytes_a\":{},\"logical_bytes_b\":{},\"logical_bytes_delta\":{},\"object_count_a\":{},\"object_count_b\":{},\"objects_added\":{},\"objects_removed\":{},\"object_bytes_a\":{},\"object_bytes_b\":{},\"object_bytes_delta\":{},\"added\":[{}],\"removed\":[{}],\"changed\":[{}]}}",
+            json_escape(&diff.ref_a),
+            json_escape(&diff.ref_b),
+            json_escape(&diff.digest_a),
+            json_escape(&diff.digest_b),
+            diff.image_size_a,
+            diff.image_size_b,
+            diff.image_size_delta,
+            diff.logical_bytes_a,
+            diff.logical_bytes_b,
+            diff.logical_bytes_delta,
+            diff.object_count_a,
+            diff.object_count_b,
+            diff.objects_added,
+            diff.objects_removed,
+            diff.object_bytes_a,
+            diff.object_bytes_b,
+            diff.object_bytes_delta,
+            added_s.join(","),
+            removed_s.join(","),
+            changed_s.join(","),
+        );
+        return Ok(());
+    }
+
+    println!("from: {} ({})", diff.ref_a, diff.digest_a);
+    println!("to:   {} ({})", diff.ref_b, diff.digest_b);
+    println!(
+        "delta: image={} bytes ({} -> {}) logical={} bytes ({} -> {}) objects={} bytes (+{} / -{} unique objs)",
+        format_signed_delta(diff.image_size_delta),
+        diff.image_size_a,
+        diff.image_size_b,
+        format_signed_delta(diff.logical_bytes_delta),
+        diff.logical_bytes_a,
+        diff.logical_bytes_b,
+        format_signed_delta(diff.object_bytes_delta),
+        diff.objects_added,
+        diff.objects_removed,
+    );
+    for r in &diff.removed {
+        println!("- {} ({}, {} bytes)", r.path, r.kind, r.size);
+    }
+    for a in &diff.added {
+        println!("+ {} ({}, {} bytes)", a.path, a.kind, a.size);
+    }
+    for c in &diff.changed {
+        let delta = format_signed_delta(c.new_size as i128 - c.old_size as i128);
+        println!(
+            "~ {} [{}] ({} -> {}, {} bytes)",
+            c.path, c.detail, c.old_size, c.new_size, delta
+        );
+    }
+    Ok(())
+}
+
+fn export_trust_key_best_effort(cas: &Path, key_id: &str, pub_b64: &str) -> Option<PathBuf> {
+    let trust_dir = cas.join(DEFAULT_TRUST_DIR_NAME);
+    let dest = trust_dir.join(key_id);
+    if let Err(e) = fs::create_dir_all(&trust_dir)
+        .and_then(|()| write_atomic_mode(&dest, format!("{pub_b64}\n").as_bytes(), 0o644).map_err(|e| std::io::Error::other(e.to_string())))
+    {
+        eprintln!("cfs: warning: could not export trust key {}: {e}", dest.display());
+        return None;
+    }
+    Some(dest)
+}
+
+fn run_keygen(cas: &Path, args: KeygenArgs) -> Result<()> {
+    let dir = match args.dir {
+        Some(d) => d,
+        None => default_keygen_dir()?,
+    };
+    let priv_path = dir.join("image_key.raw");
+    let pub_path = dir.join("image_key.pub");
+    if !args.force && (priv_path.exists() || pub_path.exists()) {
+        bail!(
+            "signing key already exists in {:?} (pass --force to overwrite)",
+            dir
+        );
+    }
+    let pub_b64 = generate_ed25519_keypair(&priv_path, &pub_path)?;
+    let key_id = ed25519_key_id_from_b64(&pub_b64)?;
+    let trust_path = export_trust_key_best_effort(cas, &key_id, &pub_b64);
+    println!("private: {}", priv_path.display());
+    println!("public:  {}", pub_path.display());
+    println!("key_id:  {key_id}");
+    if let Some(tp) = trust_path {
+        println!("trust:   {}", tp.display());
+    }
+    println!(
+        "config:  sign_keys = {} (default; or set in ~/.config/cfs/signer.conf)",
+        dir.display()
+    );
     Ok(())
 }
 
@@ -562,73 +1446,6 @@ fn run_serve(cas: PathBuf, user_mode: bool, args: ServeArgs) -> Result<()> {
     };
 
     serve_stdio(opts)
-}
-
-fn split_target_spec(
-    spec: &str,
-    explicit_remote: Option<&str>,
-    default_remote: Option<&str>,
-    remote_cmd: Option<String>,
-) -> Result<(RemoteTarget, String)> {
-    if let Some(remote) = explicit_remote {
-        let target = RemoteTarget::parse(Some(remote), remote_cmd)?;
-        return Ok((target, normalize_ref_name(spec)));
-    }
-
-    if let Some(after) = spec.strip_prefix("ssh://") {
-        let (authority, ref_part) = after.split_once('/').with_context(|| {
-            format!("ssh:// target must be `ssh://[user@]host[:port]/<ref>`: {spec:?}")
-        })?;
-        let remote = format!("ssh://{authority}");
-        let target = RemoteTarget::parse(Some(&remote), remote_cmd)?;
-        return Ok((target, normalize_ref_name(ref_part)));
-    }
-
-    if let Some(after) = spec.strip_prefix("tcp://") {
-        let (authority, ref_part) = after.split_once('/').with_context(|| {
-            format!("tcp:// target must be `tcp://host:port/<ref>`: {spec:?}")
-        })?;
-        let remote = format!("tcp://{authority}");
-        let target = RemoteTarget::parse(Some(&remote), remote_cmd)?;
-        return Ok((target, normalize_ref_name(ref_part)));
-    }
-
-    if !spec.contains("://") {
-        if let Some((host, ref_part)) = spec.split_once(':') {
-            let looks_like_host_port = ref_part
-                .split_once('/')
-                .is_some_and(|(port, _)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
-            if !host.is_empty()
-                && !host.contains('/')
-                && !ref_part.is_empty()
-                && !ref_part.starts_with('/')
-                && !looks_like_host_port
-            {
-                let target = RemoteTarget::parse(Some(host), remote_cmd)?;
-                return Ok((target, normalize_ref_name(ref_part)));
-            }
-        }
-    }
-
-    if let Some((head, tail)) = spec.split_once('/') {
-        ensure!(!head.is_empty() && !tail.is_empty(), "invalid target {spec:?}");
-        if tail.contains('/') && !head.contains('.') && !head.contains('@') {
-            if let Some(remote) = default_remote {
-                let target = RemoteTarget::parse(Some(remote), remote_cmd)?;
-                return Ok((target, normalize_ref_name(spec)));
-            }
-        }
-        let target = RemoteTarget::parse(Some(head), remote_cmd)?;
-        return Ok((target, normalize_ref_name(tail)));
-    }
-
-    let remote = default_remote.with_context(|| {
-        format!(
-            "no pull remote specified for {spec:?}; pass `HOST/{spec}`, `--remote <REMOTE>`, or set `remote = ...` in config"
-        )
-    })?;
-    let target = RemoteTarget::parse(Some(remote), remote_cmd)?;
-    Ok((target, normalize_ref_name(spec)))
 }
 
 fn run_pull(cas: PathBuf, user_mode: bool, args: PullArgs) -> Result<()> {
@@ -766,10 +1583,24 @@ fn run_push(cas: PathBuf, user_mode: bool, args: PushArgs) -> Result<()> {
 
 fn run_sign(cas: PathBuf, args: SignArgs) -> Result<()> {
     let signer_cfg = SignerConfig::load()?;
-    let sign_keys_dir = args
-        .sign_keys
-        .or(signer_cfg.sign_keys)
-        .or_else(default_sign_keys_dir);
+    let explicit_dir = args.sign_keys.or(signer_cfg.sign_keys);
+    let sign_keys_dir = if let Some(dir) = explicit_dir {
+        Some(dir)
+    } else if let Some(dir) = default_sign_keys_dir() {
+        Some(dir)
+    } else {
+        let dir = default_keygen_dir()?;
+        let priv_path = dir.join("image_key.raw");
+        let pub_path = dir.join("image_key.pub");
+        let pub_b64 = generate_ed25519_keypair(&priv_path, &pub_path)?;
+        let key_id = ed25519_key_id_from_b64(&pub_b64)?;
+        let trust_path = export_trust_key_best_effort(&cas, &key_id, &pub_b64);
+        println!("generated: {} (key_id={})", priv_path.display(), key_id);
+        if let Some(tp) = trust_path {
+            println!("trust:     {}", tp.display());
+        }
+        Some(dir)
+    };
 
     let sign_opts = SignOptions {
         sign_keys_dir,
@@ -778,11 +1609,7 @@ fn run_sign(cas: PathBuf, args: SignArgs) -> Result<()> {
         ed25519_key: None,
         replace_sigs: true,
     };
-    let report = if args.versioned {
-        publish_versioned_signed_ref(&cas, &args.target, &sign_opts)?
-    } else {
-        sign_ref_in_cas(&cas, &args.target, &sign_opts)?
-    };
+    let report = sign_ref_in_cas(&cas, &args.target, &sign_opts)?;
     let sig_names: Vec<String> = report
         .written_sidecars
         .iter()
@@ -1011,7 +1838,6 @@ fn run_ctl(args: CtlArgs) -> Result<()> {
             Ok(())
         }
         action => {
-            // `ctl` is unconditionally restricted.
             let (cas, verify, require_verity) = resolve_runtime_policy(true, false)?;
             match action {
                 CtlAction::Mount(name) => {

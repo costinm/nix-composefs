@@ -31,7 +31,7 @@ check() {
 build() {
     cargo build --release --workspace --manifest-path "${ROOT}/Cargo.toml" \
         --target ${MUSL_TARGET}
-    echo "Binaries: ${NCP_TARGET}/cargo/${MUSL_TARGET}/release/{nix-cfs,cfs-sync,cfs-oci}"
+    echo "Binaries: ${NCP_TARGET}/cargo/${MUSL_TARGET}/release/{cfs,nix-cfs,cfs-oci}"
 }
 
 test() {

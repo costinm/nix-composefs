@@ -26,7 +26,7 @@ use cfs_oci::pull::{
 #[command(
     name = "cfs-oci",
     version,
-    about = "Read-only OCI Distribution server and pull CLI for composefs CAS"
+    about = "OCI registry server and pull client for cfs stores"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -35,11 +35,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Serve composefs images and backing objects via a read-only OCI Distribution registry.
+    /// Serve images as a read-only OCI registry (stdin/stdout default)
     Serve(ServeArgs),
-    /// Pull composefs image ref(s), detached signatures, and missing CAS objects from an OCI remote or `ocidir://`.
+    /// Pull an image from an OCI registry or ocidir://
     Pull(PullArgs),
-    /// Prune retained OCI metadata while the registry is stopped.
+    /// Prune cached OCI tag history
     PruneCache(PruneCacheArgs),
 }
 

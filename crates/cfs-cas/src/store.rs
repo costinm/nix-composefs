@@ -219,13 +219,15 @@ impl CasStore {
         })
     }
 
-    /// Open or initialize a composefs repository for receiving objects and refs.
+    /// Open or initialize a composefs repository for receiving objects, refs, and trust keys.
     pub fn open_or_create(cas: &Path) -> Result<Self> {
         fs::create_dir_all(cas.join("objects"))
             .with_context(|| format!("creating objects directory {:?}", cas.join("objects")))?;
         fs::create_dir_all(cas.join("images/refs")).with_context(|| {
             format!("creating refs directory {:?}", cas.join("images/refs"))
         })?;
+        fs::create_dir_all(cas.join("trust"))
+            .with_context(|| format!("creating trust directory {:?}", cas.join("trust")))?;
         Self::open_existing(cas)
     }
 

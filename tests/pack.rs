@@ -1,5 +1,5 @@
-//! Integration tests for `nix-cfs pack`, deterministic tree normalization,
-//! `detect_opt_links`, and unprivileged `nix-cfs checkout --opt` A/B slots.
+//! Integration tests for `cfs pack`, deterministic tree normalization,
+//! `detect_opt_links`, and `cfs checkout` (default `$HOME/opt/<app>` and `--pull`).
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -7,16 +7,16 @@ use std::process::{Command, Output};
 
 use cfs_cas::erofs::{detect_opt_links, OptLinkSpec, OptLinkTarget};
 
-fn nix_cfs() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nix-cfs"))
+fn cfs() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_cfs"))
 }
 
-fn run_nix_cfs(cas: &Path, args: &[&str]) -> Output {
-    Command::new(nix_cfs())
+fn run_cfs(cas: &Path, args: &[&str]) -> Output {
+    Command::new(cfs())
         .env("CFS_CAS", cas)
         .args(args)
         .output()
-        .expect("spawn nix-cfs")
+        .expect("spawn cfs")
 }
 
 fn assert_ok(out: &Output, label: &str) -> String {
@@ -58,7 +58,6 @@ fn pack_creates_reproducible_erofs_and_detects_opt_links() {
     let cas1 = td.path().join("cas1");
     let cas2 = td.path().join("cas2");
 
-    // Stage two separate trees with differing mtimes, filenames, and extra dirs.
     let s1 = td.path().join("src1");
     let s2 = td.path().join("src2");
     let bin_bytes = vec![0x55u8; 4096];
@@ -76,14 +75,12 @@ fn pack_creates_reproducible_erofs_and_detects_opt_links() {
     std::fs::create_dir_all(s2.join("share/sub")).unwrap();
     std::fs::write(s2.join("share/sub/data.bin"), &asset_bytes).unwrap();
 
-    // Sleep slightly or rely on normalized metadata with SOURCE_DATE_EPOCH=1700000000.
-    let out1 = Command::new(nix_cfs())
+    let out1 = Command::new(cfs())
         .env("SOURCE_DATE_EPOCH", "1700000000")
         .env("CFS_CAS", &cas1)
         .args([
             "pack",
             "costinm/tools/mytool",
-            "--versioned",
             "--bin",
             &format!("{}:mytool", s1.join("tool-bin").display()),
             "--file",
@@ -98,13 +95,12 @@ fn pack_creates_reproducible_erofs_and_detects_opt_links() {
         .unwrap();
     assert_ok(&out1, "pack cas1");
 
-    let out2 = Command::new(nix_cfs())
+    let out2 = Command::new(cfs())
         .env("SOURCE_DATE_EPOCH", "1700000000")
         .env("CFS_CAS", &cas2)
         .args([
             "pack",
             "costinm/tools/mytool",
-            "--versioned",
             "--bin",
             &format!("{}:mytool", s2.join("tool-bin").display()),
             "--file",
@@ -119,16 +115,12 @@ fn pack_creates_reproducible_erofs_and_detects_opt_links() {
         .unwrap();
     assert_ok(&out2, "pack cas2");
 
-    // Versioned ref + symlink pointer created cleanly, with identical digest across cas1/cas2.
-    let ref1 = cas1.join("images/refs/costinm/tools/mytool-1.cfs");
-    assert!(ref1.exists(), "expected versioned ref {:?}", ref1);
     let dig1 = read_cas_ref_digest(&cas1, "costinm/tools/mytool.cfs");
     let dig2 = read_cas_ref_digest(&cas2, "costinm/tools/mytool.cfs");
     assert_eq!(dig1, dig2, "normalized pack must be byte-for-byte deterministic");
 
-    // `nix-cfs info --json` reports Option B opt_links.
     let info_out = assert_ok(
-        &run_nix_cfs(&cas1, &["info", "--json", "costinm/tools/mytool"]),
+        &run_cfs(&cas1, &["info", "--json", "costinm/tools/mytool"]),
         "info --json",
     );
     assert!(
@@ -136,7 +128,6 @@ fn pack_creates_reproducible_erofs_and_detects_opt_links() {
         "expected opt_links in info json, got: {info_out}"
     );
 
-    // Direct EROFS image inspection via `detect_opt_links`.
     let img_bytes = std::fs::read(cas1.join("images/refs/costinm/tools/mytool.cfs")).unwrap();
     assert_eq!(
         detect_opt_links(&img_bytes).unwrap(),
@@ -145,24 +136,6 @@ fn pack_creates_reproducible_erofs_and_detects_opt_links() {
             target: OptLinkTarget::MountRoot,
         }]
     );
-
-    // `--no-opt` omits `opt/` completely.
-    assert_ok(
-        &run_nix_cfs(
-            &cas1,
-            &[
-                "pack",
-                "noopt",
-                "--no-opt",
-                "--bin",
-                &format!("{}:mytool", s1.join("tool-bin").display()),
-                "--no-sign",
-            ],
-        ),
-        "pack --no-opt",
-    );
-    let bytes_noopt = std::fs::read(cas1.join("images/refs/noopt.cfs")).unwrap();
-    assert!(detect_opt_links(&bytes_noopt).unwrap().is_empty());
 }
 
 #[test]
@@ -184,7 +157,7 @@ fn import_normalize_is_deterministic_across_mtimes_and_modes() {
     std::fs::set_permissions(d2.join("data.txt"), std::fs::Permissions::from_mode(0o600)).unwrap();
 
     assert_ok(
-        &run_nix_cfs(
+        &run_cfs(
             &cas,
             &[
                 "import",
@@ -200,7 +173,7 @@ fn import_normalize_is_deterministic_across_mtimes_and_modes() {
         "import norm1",
     );
     assert_ok(
-        &run_nix_cfs(
+        &run_cfs(
             &cas,
             &[
                 "import",
@@ -223,130 +196,155 @@ fn import_normalize_is_deterministic_across_mtimes_and_modes() {
 }
 
 #[test]
-fn checkout_opt_manages_ab_symlinks_pruning_gc_and_protects_real_dirs() {
+fn checkout_defaults_to_home_opt_plain_dir_and_pull_fails_closed() {
     let td = tempfile::tempdir().unwrap();
+    let src_cas = td.path().join("src-cas");
     let cas = td.path().join("cas");
-    let opt_dir = td.path().join("home-opt");
+    let home = td.path().join("home");
+    let custom = td.path().join("custom-out");
+    std::fs::create_dir_all(&home).unwrap();
 
-    for (ver, byte) in [(1u8, 0x11u8), (2, 0x22), (3, 0x33)] {
-        let bin = td.path().join(format!("app-v{ver}"));
-        write_exec(&bin, &vec![byte; 4096]);
+    let bin1 = td.path().join("app-v1");
+    let bin2 = td.path().join("app-v2");
+    write_exec(&bin1, &vec![0x11u8; 4096]);
+    write_exec(&bin2, &vec![0x22u8; 4096]);
+
+    assert_ok(
+        &run_cfs(
+            &cas,
+            &[
+                "pack",
+                "mycli",
+                "--bin",
+                &format!("{}:mycli", bin1.display()),
+                "--no-sign",
+            ],
+        ),
+        "pack v1",
+    );
+
+    // 1-arg `cfs checkout mycli` defaults to `$HOME/opt/mycli` (plain directory, no `.cfs/` or `-stable`).
+    if rustix::process::geteuid().as_raw() != 0
+        && rustix::fs::access("/opt", rustix::fs::Access::WRITE_OK).is_err()
+    {
+        let out = Command::new(cfs())
+            .env("HOME", &home)
+            .env("CFS_CAS", &cas)
+            .args(["checkout", "mycli"])
+            .output()
+            .unwrap();
+        assert_ok(&out, "cfs checkout mycli -> $HOME/opt/mycli");
+        let app_dir = home.join("opt/mycli");
+        assert!(app_dir.is_dir());
+        assert!(!home.join("opt/.cfs").exists());
+        assert!(!home.join("opt/mycli-stable").exists());
+        assert!(
+            std::fs::symlink_metadata(app_dir.join("bin/mycli"))
+                .unwrap()
+                .nlink()
+                > 1,
+            "regular object in $HOME/opt/mycli should be hardlinked to CAS"
+        );
+        assert_eq!(
+            std::fs::read(app_dir.join("bin/mycli")).unwrap(),
+            vec![0x11u8; 4096]
+        );
+
+        // Re-packing and re-checking out updates the directory in place cleanly.
         assert_ok(
-            &run_nix_cfs(
+            &run_cfs(
                 &cas,
                 &[
                     "pack",
                     "mycli",
-                    "--versioned",
                     "--bin",
-                    &format!("{}:mycli", bin.display()),
+                    &format!("{}:mycli", bin2.display()),
                     "--no-sign",
                 ],
             ),
-            &format!("pack v{ver}"),
+            "pack v2",
+        );
+        let out2 = Command::new(cfs())
+            .env("HOME", &home)
+            .env("CFS_CAS", &cas)
+            .args(["checkout", "mycli"])
+            .output()
+            .unwrap();
+        assert_ok(&out2, "cfs checkout mycli v2");
+        assert_eq!(
+            std::fs::read(app_dir.join("bin/mycli")).unwrap(),
+            vec![0x22u8; 4096]
+        );
+        assert_ok(&run_cfs(&cas, &["gc"]), "gc after checkout");
+        assert_eq!(
+            std::fs::read(app_dir.join("bin/mycli")).unwrap(),
+            vec![0x22u8; 4096]
         );
     }
 
-    // Checkout v1 into `opt_dir`: creates `<opt_dir>/mycli` -> v1 (no `-stable` yet).
+    // 2-arg `cfs checkout mycli <DEST>` extracts directly into `<DEST>`.
     assert_ok(
-        &run_nix_cfs(
-            &cas,
-            &["checkout", "--opt", "mycli-1", opt_dir.to_str().unwrap()],
-        ),
-        "checkout --opt v1",
+        &run_cfs(&cas, &["checkout", "mycli", custom.to_str().unwrap()]),
+        "cfs checkout mycli <DEST>",
     );
-    let active_1 = std::fs::read_link(opt_dir.join("mycli")).unwrap();
-    assert!(!opt_dir.join("mycli-stable").exists());
-    assert!(
-        std::fs::symlink_metadata(opt_dir.join("mycli/bin/mycli"))
-            .unwrap()
-            .nlink()
-            > 1,
-        "regular object in $HOME/opt slot should be hardlinked to CAS"
-    );
+    assert!(custom.join("bin/mycli").is_file());
 
-    // Checkout v2: active moves to v2, `-stable` records previous v1.
+    // Failed `--pull` must fail closed without checking out even a locally cached ref.
+    let stale_dest = td.path().join("must-not-exist");
+    let failed = Command::new(cfs())
+        .env("CFS_CAS", &cas)
+        .env("CFS_REMOTE", "tcp://127.0.0.1:1")
+        .args(["checkout", "--pull", "mycli"])
+        .arg(&stale_dest)
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(!stale_dest.exists());
+
+    // End-to-end `cfs checkout --pull` over a real unix socket served by `cfs serve`.
     assert_ok(
-        &run_nix_cfs(
-            &cas,
-            &["checkout", "--opt", "mycli-2", opt_dir.to_str().unwrap()],
-        ),
-        "checkout --opt v2",
-    );
-    let active_2 = std::fs::read_link(opt_dir.join("mycli")).unwrap();
-    let stable_2 = std::fs::read_link(opt_dir.join("mycli-stable")).unwrap();
-    assert_ne!(active_2, active_1);
-    assert_eq!(stable_2, active_1);
-
-    // Checkout v3 with `--prune`: active moves to v3, `-stable` becomes v2, v1 slot dir removed.
-    let out_v3 = assert_ok(
-        &run_nix_cfs(
-            &cas,
+        &run_cfs(
+            &src_cas,
             &[
-                "checkout",
-                "--opt",
-                "--prune",
-                "mycli-3",
-                opt_dir.to_str().unwrap(),
+                "pack",
+                "remoteapp",
+                "--bin",
+                &format!("{}:remoteapp", bin2.display()),
+                "--no-sign",
             ],
         ),
-        "checkout --opt --prune v3",
+        "pack remoteapp",
     );
-    assert!(out_v3.contains("pruned=1"), "expected pruned=1, got: {out_v3}");
-    let active_3 = std::fs::read_link(opt_dir.join("mycli")).unwrap();
-    let stable_3 = std::fs::read_link(opt_dir.join("mycli-stable")).unwrap();
-    assert_ne!(active_3, active_2);
-    assert_eq!(stable_3, active_2);
-    assert!(
-        !opt_dir.join(&active_1).exists(),
-        "superseded v1 slot {:?} should be pruned",
-        active_1
-    );
-    assert!(opt_dir.join(&active_3).exists());
-    assert!(opt_dir.join(&stable_3).exists());
-
-    // Refuse overwriting a non-symlink real directory at `<opt_dir>/protected`.
-    std::fs::create_dir_all(opt_dir.join("protected")).unwrap();
-    std::fs::write(opt_dir.join("protected/keep.txt"), b"important").unwrap();
-    let blocked = run_nix_cfs(
-        &cas,
-        &[
-            "checkout",
-            "--opt",
-            "--name",
-            "protected",
-            "mycli-3",
-            opt_dir.to_str().unwrap(),
-        ],
-    );
-    assert!(!blocked.status.success());
+    let sock = td.path().join("serve.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let srv_cas = src_cas.clone();
+    let handle = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let fd_in: std::os::fd::OwnedFd = stream.try_clone().unwrap().into();
+        let fd_out: std::os::fd::OwnedFd = stream.into();
+        let mut child = Command::new(cfs())
+            .env("CFS_CAS", &srv_cas)
+            .args(["serve", "--unverified"])
+            .stdin(std::process::Stdio::from(fd_in))
+            .stdout(std::process::Stdio::from(fd_out))
+            .spawn()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    });
+    let pull_cas = td.path().join("pull-cas");
+    let pull_dest = td.path().join("pulled-app");
+    let pull_out = Command::new(cfs())
+        .env("CFS_CAS", &pull_cas)
+        .env("CFS_REMOTE", format!("unix://{}", sock.display()))
+        .env("CFS_UNVERIFIED", "1")
+        .args(["checkout", "--pull", "remoteapp"])
+        .arg(&pull_dest)
+        .output()
+        .unwrap();
+    handle.join().unwrap();
+    assert_ok(&pull_out, "cfs checkout --pull remoteapp");
     assert_eq!(
-        std::fs::read(opt_dir.join("protected/keep.txt")).unwrap(),
-        b"important"
-    );
-
-    // `--copy` mode works independently (`nlink == 1` possible on copy).
-    assert_ok(
-        &run_nix_cfs(
-            &cas,
-            &[
-                "checkout",
-                "--opt",
-                "--copy",
-                "--name",
-                "copied",
-                "mycli-3",
-                opt_dir.to_str().unwrap(),
-            ],
-        ),
-        "checkout --opt --copy",
-    );
-    assert!(opt_dir.join("copied/bin/mycli").exists());
-
-    // `nix-cfs gc` leaves active/hardlinked objects intact.
-    assert_ok(&run_nix_cfs(&cas, &["gc"]), "gc after checkout --opt");
-    assert_eq!(
-        std::fs::read(opt_dir.join("mycli/bin/mycli")).unwrap(),
-        vec![0x33u8; 4096]
+        std::fs::read(pull_dest.join("bin/remoteapp")).unwrap(),
+        vec![0x22u8; 4096]
     );
 }

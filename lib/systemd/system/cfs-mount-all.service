@@ -5,7 +5,7 @@ After=local-fs.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/bin/cfs-sync slot mount-all --restricted --link-mnt --link-opt
+ExecStart=/usr/bin/cfs slot mount-all --restricted --link-mnt --link-opt
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_FOWNER
 ProtectHome=yes

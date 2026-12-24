@@ -17,12 +17,12 @@
 | `/tmp`, `/var/tmp` | Directories (`1777`) | Volatile writable `tmpfs` mountpoints |
 | `/run`, `/dev`, `/proc`, `/sys`, `/mnt` | Directories (`0755`) | Runtime/kernel mountpoints |
 
-- `nix-cfs commit` hardlinks source files into CAS in-place (`fs-verity`); `nix-cfs import <DIR>` copies/CoWs arbitrary directories unchanged with no synthetic rootfs wrapper.
-- `nix-cfs checkout <IMAGE>` (1 arg, or `--import`) hardlinks `/nix/store/*` read-only and registers paths via `nix-store --load-db`; `nix-cfs checkout <IMAGE> <DIR>` hardlinks the full rootfs; `nix-cfs export <IMAGE> <DIR>` writes independent R/W copies (`FICLONE`/copy).
+- `cfs commit` / `nix-cfs commit` hardlinks source files into CAS in-place (`fs-verity`); `cfs import <DIR>` copies/CoWs arbitrary directories unchanged with no synthetic rootfs wrapper.
+- `nix-cfs checkout <IMAGE>` (1 arg) hardlinks `/nix/store/*` read-only and registers paths via `nix-store --load-db`; `cfs checkout <IMAGE> <DIR>` extracts the full rootfs; `cfs export <IMAGE> <DIR>` writes independent R/W copies (`FICLONE`/copy).
 
 ## 2. Running an Image
 
-Point the examples below at either a verified `/mnt/app` mount (via `cfs-mount@app.service`) or a rootless checkout/export directory (`nix-cfs checkout app ~/apps/app` or `nix-cfs export app ~/apps/app` — no mount, no root, and no host `/nix` needed for `bwrap`).
+Point the examples below at either a verified `/mnt/app` mount (via `cfs-mount@app.service`) or a rootless checkout/export directory (`cfs checkout app ~/apps/app` or `cfs export app ~/apps/app` — no mount, no root, and no host `/nix` needed for `bwrap`).
 
 ### `bwrap`
 

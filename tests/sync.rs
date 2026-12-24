@@ -333,7 +333,7 @@ fn real_v1_erofs_pull_push_verify_and_checkout_roundtrip() {
 
 #[test]
 fn end_to_end_builder_signer_worker() {
-    let nix_cfs = env!("CARGO_BIN_EXE_nix-cfs");
+    let cfs = env!("CARGO_BIN_EXE_cfs");
 
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -341,18 +341,19 @@ fn end_to_end_builder_signer_worker() {
     let signer_cas = root.join("signer-cas");
     let worker_cas = root.join("worker-cas");
 
-    // 1. Builder init (auto-creates config + keys/builder.key + builder.pub).
-    let init_out = Command::new(nix_cfs)
+    // 1. Builder init (auto-creates worker.conf + trust/ + keys/builder.key + builder.pub).
+    let init_out = Command::new(cfs)
         .env("CFS_CAS", &builder_cas)
         .args(["init"])
         .output()
         .unwrap();
     assert!(
         init_out.status.success(),
-        "nix-cfs init failed: {}",
+        "cfs init failed: {}",
         String::from_utf8_lossy(&init_out.stderr)
     );
     assert!(builder_cas.join("worker.conf").exists());
+    assert!(builder_cas.join("trust").is_dir());
     assert_eq!(
         fs::metadata(builder_cas.join("keys/builder.key"))
             .unwrap()
@@ -363,7 +364,7 @@ fn end_to_end_builder_signer_worker() {
     );
     assert!(builder_cas.join("builder.pub").exists());
 
-    // Build `target/app` -> `app.cfs` + auto `app.cfs.sig`.
+    // Import `target/app` -> `app.cfs` + auto `app.cfs.<kid>.sig`.
     let target_app = root.join("target/app");
     fs::create_dir_all(target_app.join("bin")).unwrap();
     let payload_bin = b"#!/bin/sh\necho hello-cfs-payload-".repeat(20);
@@ -371,15 +372,15 @@ fn end_to_end_builder_signer_worker() {
     fs::set_permissions(target_app.join("bin/hello"), fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(target_app.join("VERSION"), b"1.0\n").unwrap();
 
-    let build_out = Command::new(nix_cfs)
+    let build_out = Command::new(cfs)
         .env("CFS_CAS", &builder_cas)
-        .args(["build"])
+        .args(["import"])
         .arg(&target_app)
         .output()
         .unwrap();
     assert!(
         build_out.status.success(),
-        "nix-cfs build target/app failed: {}",
+        "cfs import target/app failed: {}",
         String::from_utf8_lossy(&build_out.stderr)
     );
     let builder_pub = fs::read_to_string(builder_cas.join("builder.pub")).unwrap();
@@ -387,22 +388,22 @@ fn end_to_end_builder_signer_worker() {
     assert!(builder_cas.join("images/refs/app.cfs").exists());
     assert!(builder_cas.join(format!("images/refs/app.cfs.{builder_kid}.sig")).exists());
 
-    // Direct `--no-copy` build writes `sources.redb` with zero backing-object copies in CAS.
+    // Direct `--no-copy` import writes `sources.redb` with zero backing-object copies in CAS.
     let direct_tree = root.join("direct-tree");
     let direct_cas = root.join("direct-cas");
     fs::create_dir_all(&direct_tree).unwrap();
     let direct_bytes = b"direct-source-indexed-object\n".repeat(250);
     let direct_digest = sync_compute_verity(&direct_bytes);
     fs::write(direct_tree.join("payload.bin"), &direct_bytes).unwrap();
-    let direct_out = Command::new(nix_cfs)
+    let direct_out = Command::new(cfs)
         .env("CFS_CAS", &direct_cas)
-        .args(["build", "--no-copy", "--image", "direct-app"])
+        .args(["import", "--no-copy", "--image", "direct-app"])
         .arg(&direct_tree)
         .output()
         .unwrap();
     assert!(
         direct_out.status.success(),
-        "nix-cfs build --no-copy failed: {}",
+        "cfs import --no-copy failed: {}",
         String::from_utf8_lossy(&direct_out.stderr)
     );
     assert!(direct_cas.join("sources.redb").exists());
@@ -611,9 +612,9 @@ fn end_to_end_builder_signer_worker() {
     s_srv.stop();
     assert!(worker_cas.join("images/refs/app.cfs").exists());
 
-    // 4. Positional checkout `nix-cfs checkout app <DEST>` restores exact files.
+    // 4. Positional checkout `cfs checkout app <DEST>` restores exact files.
     let checkout_out_dir = root.join("checked-out");
-    let ck = Command::new(nix_cfs)
+    let ck = Command::new(cfs)
         .env("CFS_CAS", &worker_cas)
         .args(["checkout", "app"])
         .arg(&checkout_out_dir)
@@ -621,7 +622,7 @@ fn end_to_end_builder_signer_worker() {
         .unwrap();
     assert!(
         ck.status.success(),
-        "nix-cfs checkout app <dest> failed: {}",
+        "cfs checkout app <dest> failed: {}",
         String::from_utf8_lossy(&ck.stderr)
     );
     assert_eq!(fs::read(checkout_out_dir.join("bin/hello")).unwrap(), payload_bin);

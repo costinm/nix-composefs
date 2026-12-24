@@ -67,8 +67,6 @@
             strictDeps = true;
             doCheck = true;
             postInstall = ''
-              ln -s nix-cfs "$out/bin/nix-composefs"
-              ln -s cfs-sync "$out/bin/composefs-sync"
               install -Dm644 "${./lib/systemd/system}/cfs-mount@.service" "$out/lib/systemd/system/cfs-mount@.service"
               install -Dm644 "${./lib/systemd/system}/cfs-mount-all.service" "$out/lib/systemd/system/cfs-mount-all.service"
               install -Dm644 "${./lib/systemd/system}/cfs-oci.socket" "$out/lib/systemd/system/cfs-oci.socket"
@@ -76,7 +74,7 @@
               substituteInPlace \
                 "$out/lib/systemd/system/cfs-mount@.service" \
                 "$out/lib/systemd/system/cfs-mount-all.service" \
-                --replace-fail '/usr/bin/cfs-sync' "$out/bin/cfs-sync"
+                --replace-fail '/usr/bin/cfs' "$out/bin/cfs"
               substituteInPlace "$out/lib/systemd/system/cfs-oci@.service" \
                 --replace-fail '/usr/bin/cfs-oci' "$out/bin/cfs-oci"
               install -Dm644 ${./etc/mesh-init/cfs-mount.toml} "$out/etc/mesh-init/cfs-mount.toml"

@@ -11,38 +11,38 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 use anyhow::{bail, ensure, Context, Result};
-use cfs_cas::erofs::{detect_opt_links, validate_opt_entry_name, OptLinkTarget};
-use cfs_cas::slots::parse_versioned_ref;
-use cfs_cas::store::{replace_symlinkat, CasStore};
+use cfs_cas::erofs::validate_opt_entry_name;
+use cfs_cas::store::replace_symlinkat;
 use composefs::digest::{Digest, Sha256};
 use composefs::erofs::reader::erofs_to_filesystem;
 use composefs::generic_tree::{Directory, Inode, Leaf, LeafContent};
 use composefs::tree::{FileSystem, RegularFile};
 use fs_verity::{
-    compute_verity_sha256, enable_verity_with_temp_write, is_verity_unsupported_measure,
-    measure_verity, measure_verity_with_fallback, EnableVerityError, FsVerityHashValue,
-    MeasureVerityError, Sha256HashValue,
+    enable_verity_with_temp_write, is_verity_unsupported_measure, measure_verity,
+    measure_verity_with_fallback, EnableVerityError, FsVerityHashValue, MeasureVerityError,
+    Sha256HashValue,
 };
 use rustix::fs::{
-    fchmod, fstat, ioctl_ficlone, linkat, mkdirat, open, openat, renameat, statat, unlinkat,
-    AtFlags, FileType, Mode, OFlags,
+    access, fchmod, fstat, ioctl_ficlone, linkat, mkdirat, open, openat, renameat, statat,
+    unlinkat, Access, AtFlags, FileType, Mode, OFlags,
 };
 use rustix::io::Errno;
+use rustix::process::geteuid;
 
 use crate::store::StorePath;
 
 const IO_BUF_SIZE: usize = 64 * 1024;
 const NIX32_HASH_LEN: usize = 32;
-static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Options for [`checkout`].
 #[derive(Debug, Clone)]
@@ -110,41 +110,8 @@ pub struct CheckoutReport {
 /// Summary statistics returned by [`export`].
 pub type ExportReport = CheckoutReport;
 
-/// Options for unprivileged atomic checkout slots into `<opt_dir>/.cfs/<slot>` (`nix-cfs checkout --opt`).
-#[derive(Debug, Clone)]
-pub struct OptCheckoutOptions {
-    /// Composefs repository root (`<cas>`).
-    pub cas: PathBuf,
-    /// Image ref name under `<cas>/images/refs/`, digest in `<cas>/images/`, or path to an image file.
-    pub image: String,
-    /// Target opt directory (typically `$HOME/opt`).
-    pub opt_dir: PathBuf,
-    /// Optional symlink name override under `<opt_dir>` (defaults to image opt stem / leaf).
-    pub name: Option<String>,
-    /// Require kernel fs-verity to be enabled on every external object (hardlink mode only).
-    pub require_verity: bool,
-    /// Skip kernel fs-verity ioctls while still verifying userspace `fsverity-sha256-12` digests.
-    pub skip_verity: bool,
-    /// Copy/CoW (`export`) instead of hardlinking when `<cas>` and `<opt_dir>` span filesystems.
-    pub copy: bool,
-    /// Remove superseded `<opt_dir>/.cfs/<name>-*` slot directories older than active and `-stable`.
-    pub prune: bool,
-}
-
-/// Summary returned by [`checkout_opt`].
-#[derive(Debug, Clone)]
-pub struct OptCheckoutReport {
-    pub app_name: String,
-    pub link_path: PathBuf,
-    pub slot_dir: PathBuf,
-    pub stable_link: Option<PathBuf>,
-    pub digest: String,
-    pub reused: bool,
-    pub pruned: Vec<PathBuf>,
-    pub checkout: CheckoutReport,
-}
-
-fn derive_opt_app_name(image: &str) -> Result<String> {
+/// Derive the default destination directory leaf name for 1-arg `cfs checkout <IMAGE>`.
+pub fn default_checkout_app_name(image: &str) -> Result<String> {
     let leaf = Path::new(image)
         .file_name()
         .and_then(|n| n.to_str())
@@ -153,10 +120,6 @@ fn derive_opt_app_name(image: &str) -> Result<String> {
         .strip_suffix(".cfs")
         .or_else(|| leaf.strip_suffix(".erofs"))
         .unwrap_or(leaf);
-    let stem = stem
-        .strip_suffix("-stable")
-        .or_else(|| stem.strip_suffix("-next"))
-        .unwrap_or(stem);
     let base = match stem.rsplit_once('-') {
         Some((b, ver))
             if !b.is_empty() && !ver.is_empty() && ver.bytes().all(|c| c.is_ascii_digit()) =>
@@ -169,7 +132,31 @@ fn derive_opt_app_name(image: &str) -> Result<String> {
     Ok(base.to_owned())
 }
 
-fn is_cross_device_err(err: &anyhow::Error) -> bool {
+fn resolve_default_opt_base_inner(
+    euid: u32,
+    opt_writable: bool,
+    home: Option<&Path>,
+) -> Result<PathBuf> {
+    if euid == 0 || opt_writable {
+        return Ok(PathBuf::from("/opt"));
+    }
+    home.filter(|h| !h.as_os_str().is_empty())
+        .map(|h| h.join("opt"))
+        .context("HOME is not set; pass explicit DEST directory to `cfs checkout`")
+}
+
+/// Resolve the default parent directory for 1-arg `cfs checkout <IMAGE>`:
+/// `/opt` when running as root or when `/opt` is writable by the current user,
+/// otherwise `$HOME/opt`.
+pub fn default_opt_base() -> Result<PathBuf> {
+    let euid = geteuid().as_raw();
+    let opt_writable = euid == 0 || access("/opt", Access::WRITE_OK).is_ok();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    resolve_default_opt_base_inner(euid, opt_writable, home.as_deref())
+}
+
+/// True if `err` (or any source in its chain) represents `EXDEV` (cross-device link).
+pub fn is_cross_device_err(err: &anyhow::Error) -> bool {
     let xdev_raw = Errno::XDEV.raw_os_error();
     err.chain().any(|cause| {
         cause
@@ -178,260 +165,6 @@ fn is_cross_device_err(err: &anyhow::Error) -> bool {
             || cause
                 .downcast_ref::<Errno>()
                 .is_some_and(|e| *e == Errno::XDEV)
-    })
-}
-
-/// Remove a checked-out directory tree without touching permissions on hardlinked regular files.
-fn remove_readonly_tree(dir: &Path) -> Result<()> {
-    let meta = match std::fs::symlink_metadata(dir) {
-        Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("statting {:?}", dir)),
-    };
-    if !meta.file_type().is_dir() {
-        return std::fs::remove_file(dir).with_context(|| format!("removing {:?}", dir));
-    }
-    let mode = meta.permissions().mode() & 0o7777;
-    if (mode & 0o700) != 0o700 {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o700))
-            .with_context(|| format!("making slot directory {:?} removable", dir))?;
-    }
-    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {:?}", dir))? {
-        let entry = entry?;
-        let path = entry.path();
-        let child_meta = std::fs::symlink_metadata(&path)
-            .with_context(|| format!("statting {:?}", path))?;
-        if child_meta.file_type().is_dir() {
-            remove_readonly_tree(&path)?;
-        } else {
-            std::fs::remove_file(&path).with_context(|| format!("unlinking {:?}", path))?;
-        }
-    }
-    std::fs::remove_dir(dir).with_context(|| format!("removing directory {:?}", dir))
-}
-
-fn slot_dir_name_from_link(link_path: &Path) -> Option<String> {
-    let target = std::fs::read_link(link_path).ok()?;
-    let rel = target.to_str()?;
-    rel.strip_prefix(".cfs/")
-        .filter(|name| !name.is_empty() && !name.contains('/'))
-        .map(str::to_owned)
-}
-
-/// Check out a composefs image into `<opt_dir>/.cfs/<name>-<digest>` via zero-copy read-only
-/// hardlinks (or `--copy` CoW copies across filesystems) and atomically flip `<opt_dir>/<name>`
-/// while preserving the prior slot under `<opt_dir>/<name>-stable`.
-pub fn checkout_opt(opts: &OptCheckoutOptions) -> Result<OptCheckoutReport> {
-    let image_path = resolve_image_path(&opts.cas, &opts.image)?;
-    let image_bytes = std::fs::read(&image_path)
-        .with_context(|| format!("reading EROFS image {:?}", image_path))?;
-    let digest_hex = encode_hex(&compute_verity_sha256(&image_bytes));
-    let digest_short = &digest_hex[..12];
-
-    let detected = detect_opt_links(&image_bytes)?;
-    let (app_name, subpath) = if let Some(explicit) = &opts.name {
-        validate_opt_entry_name(explicit)?;
-        let sub = detected.iter().find_map(|spec| {
-            if spec.name == *explicit {
-                match &spec.target {
-                    OptLinkTarget::MountRoot => None,
-                    OptLinkTarget::OptSubdir(sub) => Some(PathBuf::from("opt").join(sub)),
-                }
-            } else {
-                None
-            }
-        });
-        (explicit.clone(), sub)
-    } else if detected.len() == 1 {
-        let spec = &detected[0];
-        let sub = match &spec.target {
-            OptLinkTarget::MountRoot => None,
-            OptLinkTarget::OptSubdir(s) => Some(PathBuf::from("opt").join(s)),
-        };
-        (spec.name.clone(), sub)
-    } else {
-        (derive_opt_app_name(&opts.image)?, None)
-    };
-
-    let link_path = opts.opt_dir.join(&app_name);
-    if let Ok(meta) = std::fs::symlink_metadata(&link_path) {
-        ensure!(
-            meta.file_type().is_symlink(),
-            "refusing to replace non-symlink path {:?}; move or remove it first",
-            link_path
-        );
-    }
-
-    let version_suffix = if let Ok(store) = CasStore::open_existing(&opts.cas) {
-        store
-            .resolve_ref_name(&opts.image)
-            .ok()
-            .flatten()
-            .and_then(|resolved| store.resolve_leaf_ref(&resolved).ok())
-            .and_then(|leaf| parse_versioned_ref(&leaf).ok().flatten())
-            .map(|vr| vr.version)
-    } else {
-        None
-    };
-    let slot_name = match version_suffix {
-        Some(ver) => format!("{app_name}-{ver}-{digest_short}"),
-        None => format!("{app_name}-{digest_short}"),
-    };
-
-    let slots_root = opts.opt_dir.join(".cfs");
-    std::fs::create_dir_all(&slots_root)
-        .with_context(|| format!("creating user slot root {:?}", slots_root))?;
-    let slot_dir = slots_root.join(&slot_name);
-
-    let (reused, checkout_report) = if slot_dir.is_dir() {
-        (true, CheckoutReport::default())
-    } else {
-        let seq = EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(".{}.{}.{}", slot_name, std::process::id(), seq);
-        let tmp_dir = slots_root.join(&tmp_name);
-        let _ = remove_readonly_tree(&tmp_dir);
-
-        let subpath_for_fallback = subpath.clone();
-        let skip_verity = opts.skip_verity && !opts.require_verity;
-        let mat = if opts.copy {
-            export(&ExportOptions {
-                cas: opts.cas.clone(),
-                image: opts.image.clone(),
-                dest: tmp_dir.clone(),
-                subpath,
-                require_verity: opts.require_verity,
-                skip_verity,
-            })
-        } else {
-            checkout(&CheckoutOptions {
-                cas: opts.cas.clone(),
-                image: opts.image.clone(),
-                dest: tmp_dir.clone(),
-                subpath,
-                require_verity: opts.require_verity,
-                skip_verity,
-                register_nix_db: false,
-                force: false,
-                print_nix_db: false,
-                nix_store_prefix: "/nix/store".to_owned(),
-            })
-        };
-        let report = match mat {
-            Ok(rep) => rep,
-            Err(err) if !opts.copy && is_cross_device_err(&err) => {
-                let _ = remove_readonly_tree(&tmp_dir);
-                if opts.require_verity {
-                    return Err(err).context(format!(
-                        "hardlink checkout with --require-verity requires {:?} and {:?} on the same filesystem",
-                        opts.opt_dir, opts.cas
-                    ));
-                }
-                match export(&ExportOptions {
-                    cas: opts.cas.clone(),
-                    image: opts.image.clone(),
-                    dest: tmp_dir.clone(),
-                    subpath: subpath_for_fallback,
-                    require_verity: false,
-                    skip_verity,
-                }) {
-                    Ok(rep) => rep,
-                    Err(export_err) => {
-                        let _ = remove_readonly_tree(&tmp_dir);
-                        return Err(export_err);
-                    }
-                }
-            }
-            Err(err) => {
-                let _ = remove_readonly_tree(&tmp_dir);
-                return Err(err);
-            }
-        };
-
-        if let Err(rename_err) = std::fs::rename(&tmp_dir, &slot_dir) {
-            if slot_dir.is_dir() {
-                let _ = remove_readonly_tree(&tmp_dir);
-                (true, CheckoutReport::default())
-            } else {
-                let _ = remove_readonly_tree(&tmp_dir);
-                return Err(rename_err).with_context(|| {
-                    format!("installing slot directory {:?} -> {:?}", tmp_dir, slot_dir)
-                });
-            }
-        } else {
-            (false, report)
-        }
-    };
-
-    let opt_dirfd = open(
-        &opts.opt_dir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .with_context(|| format!("opening {:?}", opts.opt_dir))?;
-
-    let new_rel = PathBuf::from(".cfs").join(&slot_name);
-    let stable_name = format!("{app_name}-stable");
-    let stable_path = opts.opt_dir.join(&stable_name);
-
-    if let Ok(prev_target) = std::fs::read_link(&link_path) {
-        if prev_target != new_rel && prev_target.starts_with(".cfs/") {
-            if let Ok(meta) = std::fs::symlink_metadata(&stable_path) {
-                ensure!(
-                    meta.file_type().is_symlink(),
-                    "refusing to replace non-symlink path {:?} with -stable slot link",
-                    stable_path
-                );
-            }
-            replace_symlinkat(&prev_target, &opt_dirfd, Path::new(&stable_name))
-                .with_context(|| format!("updating {:?} -> {:?}", stable_path, prev_target))?;
-        }
-    }
-
-    replace_symlinkat(&new_rel, &opt_dirfd, Path::new(&app_name))
-        .with_context(|| format!("updating {:?} -> {:?}", link_path, new_rel))?;
-
-    let stable_link = stable_path.symlink_metadata().ok().map(|_| stable_path.clone());
-    let mut pruned = Vec::new();
-    if opts.prune {
-        let mut keep = HashSet::new();
-        keep.insert(slot_name.clone());
-        if let Some(stable_slot) = slot_dir_name_from_link(&stable_path) {
-            keep.insert(stable_slot);
-        }
-        let prefix = format!("{app_name}-");
-        for entry in std::fs::read_dir(&slots_root)
-            .with_context(|| format!("reading {:?}", slots_root))?
-        {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if name_str.starts_with('.') || !name_str.starts_with(&prefix) || keep.contains(name_str)
-            {
-                continue;
-            }
-            let path = entry.path();
-            if std::fs::symlink_metadata(&path)
-                .ok()
-                .is_some_and(|m| m.file_type().is_dir())
-            {
-                remove_readonly_tree(&path)?;
-                pruned.push(path);
-            }
-        }
-        pruned.sort();
-    }
-
-    Ok(OptCheckoutReport {
-        app_name,
-        link_path,
-        slot_dir,
-        stable_link,
-        digest: digest_hex,
-        reused,
-        pruned,
-        checkout: checkout_report,
     })
 }
 
@@ -590,7 +323,11 @@ pub fn checkout(opts: &CheckoutOptions) -> Result<CheckoutReport> {
     let extract_store_only = subpath_parts.is_empty()
         && (opts.register_nix_db
             || opts.print_nix_db
-            || opts.dest == Path::new(&opts.nix_store_prefix));
+            || (!opts.nix_store_prefix.is_empty()
+                && (opts.dest == Path::new(&opts.nix_store_prefix)
+                    || opts
+                        .dest
+                        .ends_with(opts.nix_store_prefix.trim_start_matches('/')))));
     let checkout_dir = if extract_store_only {
         container_store_dir.unwrap_or(&fs.root)
     } else {
@@ -643,7 +380,7 @@ pub fn checkout(opts: &CheckoutOptions) -> Result<CheckoutReport> {
     ) {
         if is_cross_device_err(&err) {
             return Err(err).context(format!(
-                "hardlink checkout requires {:?} and {:?} on the same filesystem (use `nix-cfs export` across filesystems)",
+                "hardlink checkout requires {:?} and {:?} on the same filesystem (use `cfs export` across filesystems)",
                 opts.dest, opts.cas
             ));
         }
@@ -1947,4 +1684,35 @@ fn encode_hex(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_default_opt_base_checks_root_writable_opt_and_home() {
+        let home = Path::new("/home/alice");
+        assert_eq!(
+            resolve_default_opt_base_inner(0, false, Some(home)).unwrap(),
+            PathBuf::from("/opt")
+        );
+        assert_eq!(
+            resolve_default_opt_base_inner(1000, true, Some(home)).unwrap(),
+            PathBuf::from("/opt")
+        );
+        assert_eq!(
+            resolve_default_opt_base_inner(1000, false, Some(home)).unwrap(),
+            PathBuf::from("/home/alice/opt")
+        );
+        assert!(resolve_default_opt_base_inner(1000, false, None).is_err());
+    }
+
+    #[test]
+    fn default_checkout_app_name_strips_suffix_and_version() {
+        assert_eq!(default_checkout_app_name("myapp").unwrap(), "myapp");
+        assert_eq!(default_checkout_app_name("owner/proj/myapp.cfs").unwrap(), "myapp");
+        assert_eq!(default_checkout_app_name("myapp-2.cfs").unwrap(), "myapp");
+        assert_eq!(default_checkout_app_name("my-tool.erofs").unwrap(), "my-tool");
+    }
 }

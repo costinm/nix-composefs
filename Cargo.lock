@@ -265,7 +265,6 @@ dependencies = [
  "base64",
  "cfs-cas",
  "cfs-sig",
- "clap",
  "ed25519-dalek",
  "fs-verity",
  "hex",
@@ -718,6 +717,7 @@ dependencies = [
  "rand",
  "rsa",
  "rustix",
+ "sha2",
  "tempfile",
  "x509-cert",
 ]

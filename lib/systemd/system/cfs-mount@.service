@@ -5,8 +5,8 @@ After=local-fs.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/bin/cfs-sync mount --restricted -- %i
-ExecStop=/usr/bin/cfs-sync umount --restricted -- %i
+ExecStart=/usr/bin/cfs mount --restricted -- %i
+ExecStop=/usr/bin/cfs umount --restricted -- %i
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_FOWNER
 ProtectHome=yes

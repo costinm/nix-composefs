@@ -37,7 +37,7 @@ use fs_verity::{
 };
 use composefs_sync::RemoteTarget;
 
-const BIN: &str = env!("CARGO_BIN_EXE_cfs-sync");
+const BIN: &str = env!("CARGO_BIN_EXE_cfs");
 
 /// Build a valid composefs V1 EROFS image containing inline dir root + regular external files.
 fn build_minimal_erofs(objects: &[(&str, &[u8; 32], u64)]) -> Vec<u8> {
@@ -1555,7 +1555,7 @@ fn sign_versioned_and_pull_next_unversioned_automate_numbering() {
     fs::create_dir_all(&signing_dir).unwrap();
     fs::create_dir_all(&worker_cas).unwrap();
 
-    let (priv_key, key_id, _cert_der, cert_pem, _efi_db) = build_rsa_cert_and_esl();
+    let (priv_key, _key_id, _cert_der, cert_pem, _efi_db) = build_rsa_cert_and_esl();
     let pkcs8_pem = format!(
         "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
         base64::engine::general_purpose::STANDARD.encode(priv_key.to_pkcs8_der().unwrap().as_bytes())
@@ -1574,53 +1574,24 @@ fn sign_versioned_and_pull_next_unversioned_automate_numbering() {
     )
     .unwrap();
 
-    let s1 = Command::new(BIN)
+    // `cfs sign --versioned` is removed; versioning is worker-side (`pull --next` / `slot`).
+    let bad_ver = Command::new(BIN)
         .env("HOME", &home)
         .env_remove("XDG_CONFIG_HOME")
-        .env_remove("CFS_SIGN_KEYS")
         .env("CFS_CAS", &signer_cas)
         .args(["sign", "--versioned", "app"])
         .output()
         .unwrap();
-    assert!(
-        s1.status.success(),
-        "sign --versioned v1 failed: {}",
-        String::from_utf8_lossy(&s1.stderr)
-    );
-    assert!(signer_cas.join(format!("images/refs/app-1.cfs.{key_id}.sig")).is_file());
-    assert!(!signer_cas.join("images/refs/app.cfs.sig").exists());
-    assert_eq!(
-        fs::read_link(signer_cas.join("images/refs/app.cfs")).unwrap(),
-        Path::new("app-1.cfs")
-    );
+    assert!(!bad_ver.status.success(), "sign --versioned should be rejected");
 
-    // Rebuild unversioned `app.cfs` and run `sign --versioned app` again -> app-2.cfs.
-    let (d2, _) = populate_cas(&signer_cas, "app.cfs", &[("bin", &vec![0x22u8; 4096])], &[]);
-    fs::write(
-        signer_cas.join("images/refs/app.cfs.sig"),
-        builder_key.sign(&d2).to_bytes(),
-    )
-    .unwrap();
-
-    let s2 = Command::new(BIN)
-        .env("HOME", &home)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("CFS_SIGN_KEYS")
+    // Local `cfs ls` with no remote lists local CAS refs.
+    let local_ls = Command::new(BIN)
         .env("CFS_CAS", &signer_cas)
-        .args(["sign", "--versioned", "app"])
+        .args(["ls"])
         .output()
         .unwrap();
-    assert!(
-        s2.status.success(),
-        "sign --versioned v2 failed: {}",
-        String::from_utf8_lossy(&s2.stderr)
-    );
-    assert!(signer_cas.join(format!("images/refs/app-2.cfs.{key_id}.sig")).is_file());
-    assert!(!signer_cas.join("images/refs/app.cfs.sig").exists());
-    assert_eq!(
-        fs::read_link(signer_cas.join("images/refs/app.cfs")).unwrap(),
-        Path::new("app-2.cfs")
-    );
+    assert!(local_ls.status.success(), "{}", String::from_utf8_lossy(&local_ls.stderr));
+    assert!(String::from_utf8_lossy(&local_ls.stdout).contains("app.cfs"));
 
     // Worker pulls unversioned `srv/app` with `--next` twice, seeing automated local -1 then -2.
     fs::create_dir_all(worker_cas.join("trust")).unwrap();
@@ -1717,15 +1688,16 @@ fn keygen_generates_keypair_signs_and_verifies() {
     fs::create_dir_all(&home_dir).unwrap();
     populate_cas(&cas, "demo.cfs", &[("bin", &vec![0x42u8; 4096])], &[]);
 
-    // Explicit directory keygen creates 0600 private + 0644 public key and prints key_id + install hint.
+    // Explicit directory keygen creates 0600 private + 0644 public key and exports <cas>/trust/<key-id>.
     let gen1 = Command::new(BIN)
+        .env("CFS_CAS", &cas)
         .args(["keygen", keys_dir.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(gen1.status.success(), "{}", String::from_utf8_lossy(&gen1.stderr));
     let out1 = String::from_utf8_lossy(&gen1.stdout);
     assert!(out1.contains("key_id:  "), "missing key_id line: {out1}");
-    assert!(out1.contains("/nix/var/cfs/trust/"), "missing trust install line: {out1}");
+    assert!(out1.contains("trust:   "), "missing trust export line: {out1}");
     let priv_path = keys_dir.join("image_key.raw");
     let pub_path = keys_dir.join("image_key.pub");
     assert_eq!(fs::metadata(&priv_path).unwrap().permissions().mode() & 0o777, 0o600);
@@ -1734,11 +1706,13 @@ fn keygen_generates_keypair_signs_and_verifies() {
 
     // Re-running without --force fails; --force rotates the key.
     let gen_dup = Command::new(BIN)
+        .env("CFS_CAS", &cas)
         .args(["keygen", keys_dir.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!gen_dup.status.success());
     let gen_force = Command::new(BIN)
+        .env("CFS_CAS", &cas)
         .args(["keygen", "--force", keys_dir.to_str().unwrap()])
         .output()
         .unwrap();
@@ -1750,21 +1724,15 @@ fn keygen_generates_keypair_signs_and_verifies() {
     let pub2 = fs::read_to_string(&pub_path).unwrap();
     assert_ne!(pub1, pub2);
     let kid2 = cfs_sig::verify::ed25519_key_id_from_b64(&pub2).unwrap();
+    assert!(cas.join("trust").join(&kid2).is_file());
 
-    // Sign with --keys, install pubkey at <cas>/trust/<key_id>, and verify.
+    // Sign with --keys and verify (trust key already exported by keygen).
     let sign = Command::new(BIN)
         .env("CFS_CAS", &cas)
-        .args([
-            "sign",
-            "--keys",
-            keys_dir.to_str().unwrap(),
-            "demo",
-        ])
+        .args(["sign", "--keys", keys_dir.to_str().unwrap(), "demo"])
         .output()
         .unwrap();
     assert!(sign.status.success(), "{}", String::from_utf8_lossy(&sign.stderr));
-    fs::create_dir_all(cas.join("trust")).unwrap();
-    fs::write(cas.join("trust").join(&kid2), &pub2).unwrap();
     let verify = Command::new(BIN)
         .env("CFS_CAS", &cas)
         .args(["verify", "demo"])
@@ -1776,48 +1744,52 @@ fn keygen_generates_keypair_signs_and_verifies() {
         String::from_utf8_lossy(&verify.stderr)
     );
 
-    // Default keygen directory ($HOME/.config/cfs/keys) is auto-discovered by `sign`.
-    let default_gen = Command::new(BIN)
-        .env("HOME", &home_dir)
+    // Auto-keygen on first `cfs sign` (fresh HOME, no keys) generates keys, exports trust key, and verifies.
+    let auto_home = td.path().join("auto-home");
+    let auto_cas = td.path().join("auto-cas");
+    fs::create_dir_all(&auto_home).unwrap();
+    populate_cas(&auto_cas, "demo.cfs", &[("bin", &vec![0x43u8; 4096])], &[]);
+    let auto_sign = Command::new(BIN)
+        .env("HOME", &auto_home)
         .env_remove("XDG_CONFIG_HOME")
-        .args(["keygen"])
-        .output()
-        .unwrap();
-    assert!(
-        default_gen.status.success(),
-        "{}",
-        String::from_utf8_lossy(&default_gen.stderr)
-    );
-    assert!(home_dir.join(".config/cfs/keys/image_key.raw").is_file());
-    let default_pub = home_dir.join(".config/cfs/keys/image_key.pub");
-    let default_pub_text = fs::read_to_string(&default_pub).unwrap();
-    let default_kid = cfs_sig::verify::ed25519_key_id_from_b64(&default_pub_text).unwrap();
-    let default_sign = Command::new(BIN)
-        .env("HOME", &home_dir)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("CFS_SIGN_KEYS")
-        .env("CFS_CAS", &cas)
+        .env("CFS_CAS", &auto_cas)
         .args(["sign", "demo"])
         .output()
         .unwrap();
     assert!(
-        default_sign.status.success(),
-        "{}",
-        String::from_utf8_lossy(&default_sign.stderr)
+        auto_sign.status.success(),
+        "auto-keygen sign failed: {}",
+        String::from_utf8_lossy(&auto_sign.stderr)
     );
-    fs::write(cas.join("trust").join(&default_kid), &default_pub_text).unwrap();
-    let default_verify = Command::new(BIN)
-        .env("CFS_CAS", &cas)
+    assert!(auto_home.join(".config/cfs/keys/image_key.raw").is_file());
+    let auto_pub = fs::read_to_string(auto_home.join(".config/cfs/keys/image_key.pub")).unwrap();
+    let auto_kid = cfs_sig::verify::ed25519_key_id_from_b64(&auto_pub).unwrap();
+    assert!(auto_cas.join("trust").join(&auto_kid).is_file());
+    let auto_verify = Command::new(BIN)
+        .env("CFS_CAS", &auto_cas)
         .args(["verify", "demo"])
         .output()
         .unwrap();
     assert!(
-        default_verify.status.success(),
-        "{}",
-        String::from_utf8_lossy(&default_verify.stderr)
+        auto_verify.status.success(),
+        "verify after auto-keygen sign failed: {}",
+        String::from_utf8_lossy(&auto_verify.stderr)
     );
 
-    // `ctl` is hidden from top-level --help, while `cfs-sync ctl --help` still works.
+    // Explicit empty `--keys` dir must fail closed (never auto-generate keys).
+    let empty_keys = td.path().join("empty-keys");
+    fs::create_dir_all(&empty_keys).unwrap();
+    let bad_empty = Command::new(BIN)
+        .env("HOME", &home_dir)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("CFS_CAS", &cas)
+        .args(["sign", "--keys", empty_keys.to_str().unwrap(), "demo"])
+        .output()
+        .unwrap();
+    assert!(!bad_empty.status.success());
+    assert!(!empty_keys.join("image_key.raw").exists());
+
+    // `ctl` is hidden from top-level --help, while `cfs ctl --help` still works.
     let help = Command::new(BIN).arg("--help").output().unwrap();
     assert!(help.status.success());
     let help_out = String::from_utf8_lossy(&help.stdout);

@@ -299,7 +299,7 @@ fn checkout_nix_closure_generates_exact_nar_registration_and_loads_nix_db() {
     );
 
     // When `nix-store` is available on PATH (dev/host runs; skipped inside pure nix build sandbox),
-    // test the full `nix-composefs checkout --import` CLI flow plus `nix-store --verify-path` and `-qR`.
+    // test the full `nix-cfs checkout` CLI flow plus `nix-store --verify-path` and `-qR`.
     if Command::new("nix-store").arg("--version").output().is_ok() {
         let cli_root = root.join("cli-nix-root");
         let cli_store = cli_root.join("nix/store");
@@ -307,18 +307,13 @@ fn checkout_nix_closure_generates_exact_nar_registration_and_loads_nix_db() {
 
         let cli_out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
             .env("CFS_CAS", &cas)
-            .args([
-                "checkout",
-                "nix-closure.cfs",
-                cli_store.to_str().unwrap(),
-                "--import",
-            ])
+            .args(["checkout", "nix-closure.cfs"])
             .env("NIX_CONFIG", &nix_cfg)
             .output()
             .unwrap();
         assert!(
             cli_out.status.success(),
-            "nix-cfs checkout --import failed: {}",
+            "nix-cfs checkout failed: {}",
             String::from_utf8_lossy(&cli_out.stderr)
         );
         let stdout = String::from_utf8_lossy(&cli_out.stdout);
@@ -366,18 +361,13 @@ fn checkout_nix_closure_generates_exact_nar_registration_and_loads_nix_db() {
         // Incremental re-checkout skips all 3 already-valid store paths without re-registering.
         let rerun_out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
             .env("CFS_CAS", &cas)
-            .args([
-                "checkout",
-                "nix-closure.cfs",
-                cli_store.to_str().unwrap(),
-                "--import",
-            ])
+            .args(["checkout", "nix-closure.cfs"])
             .env("NIX_CONFIG", &nix_cfg)
             .output()
             .unwrap();
         assert!(
             rerun_out.status.success(),
-            "incremental nix-cfs checkout --import failed: {}",
+            "incremental nix-cfs checkout failed: {}",
             String::from_utf8_lossy(&rerun_out.stderr)
         );
         let rerun_stdout = String::from_utf8_lossy(&rerun_out.stdout);
@@ -418,18 +408,13 @@ fn checkout_nix_closure_generates_exact_nar_registration_and_loads_nix_db() {
 
         let inc_out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
             .env("CFS_CAS", &cas)
-            .args([
-                "checkout",
-                "nix-closure-v2.cfs",
-                cli_store.to_str().unwrap(),
-                "--import",
-            ])
+            .args(["checkout", "nix-closure-v2.cfs"])
             .env("NIX_CONFIG", &nix_cfg)
             .output()
             .unwrap();
         assert!(
             inc_out.status.success(),
-            "incremental v2 checkout --import failed: {}",
+            "incremental v2 nix-cfs checkout failed: {}",
             String::from_utf8_lossy(&inc_out.stderr)
         );
         let inc_stdout = String::from_utf8_lossy(&inc_out.stdout);
@@ -461,19 +446,13 @@ fn checkout_nix_closure_generates_exact_nar_registration_and_loads_nix_db() {
         // `--force` bypasses valid-path skipping and registers all paths again.
         let force_out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
             .env("CFS_CAS", &cas)
-            .args([
-                "checkout",
-                "nix-closure.cfs",
-                cli_store.to_str().unwrap(),
-                "--import",
-                "--force",
-            ])
+            .args(["checkout", "nix-closure.cfs", "--force"])
             .env("NIX_CONFIG", &nix_cfg)
             .output()
             .unwrap();
         assert!(
             force_out.status.success(),
-            "forced nix-cfs checkout --import failed: {}",
+            "forced nix-cfs checkout failed: {}",
             String::from_utf8_lossy(&force_out.stderr)
         );
         let force_stdout = String::from_utf8_lossy(&force_out.stdout);
@@ -511,15 +490,15 @@ fn import_directory_tree_creates_mountable_composefs_and_verity_objects() {
     .unwrap();
     std::os::unix::fs::symlink("../bin/app1", src.join("etc/link")).unwrap();
 
-    // Run `CFS_CAS=<cas> nix-cfs import <dir>/my-tree` (default ref: `my-tree.cfs`).
-    let out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+    // Run `CFS_CAS=<cas> cfs import <dir>/my-tree` (default ref: `my-tree.cfs`).
+    let out = Command::new(env!("CARGO_BIN_EXE_cfs"))
         .env("CFS_CAS", &cas)
         .args(["import", src.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(
         out.status.success(),
-        "nix-cfs import failed: {}",
+        "cfs import failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 
@@ -796,8 +775,8 @@ esac
     assert!(checkout_store.join(&entry).join("bin/demo").exists());
     assert!(!args_log.exists(), "nix-store should not run with --no-import");
 
-    // 3. Explicit 2-arg `nix-cfs checkout <IMAGE> <DEST>`: unpacks full container rootfs, skips DB import.
-    let custom = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+    // 3. Explicit 2-arg `cfs checkout <IMAGE> <DEST>`: unpacks full container rootfs, skips DB import.
+    let custom = Command::new(env!("CARGO_BIN_EXE_cfs"))
         .env("CFS_CAS", &cas)
         .args([
             "checkout",
@@ -862,19 +841,18 @@ fn export_cli_creates_independent_rw_copies_and_preserves_cas() {
     write_file_mode(&src.join("bin/run"), &script_data, 0o555);
     std::os::unix::fs::symlink("../bin/run", src.join("etc/run-link")).unwrap();
 
-    let imp = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+    let imp = Command::new(env!("CARGO_BIN_EXE_cfs"))
         .env("CFS_CAS", &cas)
         .args(["import", src.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(
         imp.status.success(),
-        "nix-cfs import failed: {}",
+        "cfs import failed: {}",
         String::from_utf8_lossy(&imp.stderr)
     );
 
-    // `nix-cfs import` seals CAS objects best-effort when kernel fs-verity is supported.
-    // Replace one CAS object with an unsealed `0444` copy to verify `export --require-verity` rejects it.
+    // `cfs import` skips kernel fs-verity sealing; `export --require-verity` rejects unsealed objects.
     let unsealed_digest =
         composefs::fsverity::compute_verity::<nix_composefs::Sha256HashValue>(&blob_data);
     let unsealed_obj = cas
@@ -892,7 +870,7 @@ fn export_cli_creates_independent_rw_copies_and_preserves_cas() {
     }
 
     // Backing CAS object lacks kernel verity; `--require-verity` must fail.
-    let req_fail = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+    let req_fail = Command::new(env!("CARGO_BIN_EXE_cfs"))
         .env("CFS_CAS", &cas)
         .args([
             "export",
@@ -908,7 +886,7 @@ fn export_cli_creates_independent_rw_copies_and_preserves_cas() {
     );
 
     // Full export produces independent R/W copies (`st_nlink == 1`, `0644`/`0755`, no verity).
-    let out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+    let out = Command::new(env!("CARGO_BIN_EXE_cfs"))
         .env("CFS_CAS", &cas)
         .args([
             "export",
@@ -919,7 +897,7 @@ fn export_cli_creates_independent_rw_copies_and_preserves_cas() {
         .unwrap();
     assert!(
         out.status.success(),
-        "nix-cfs export failed: {}",
+        "cfs export failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -980,7 +958,7 @@ fn export_cli_creates_independent_rw_copies_and_preserves_cas() {
 
     // Subpath exports (directory and single leaf file).
     let sub_dir = root.join("sub-share");
-    let sub_dir_out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+    let sub_dir_out = Command::new(env!("CARGO_BIN_EXE_cfs"))
         .env("CFS_CAS", &cas)
         .args([
             "export",
@@ -996,7 +974,7 @@ fn export_cli_creates_independent_rw_copies_and_preserves_cas() {
     assert_eq!(std::fs::metadata(sub_dir.join("blob1.bin")).unwrap().mode() & 0o777, 0o644);
 
     let sub_file = root.join("single-run");
-    let sub_file_out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+    let sub_file_out = Command::new(env!("CARGO_BIN_EXE_cfs"))
         .env("CFS_CAS", &cas)
         .args([
             "export",
@@ -1030,7 +1008,7 @@ fn export_cli_creates_independent_rw_copies_and_preserves_cas() {
 
     if ck.verity_enabled > 0 {
         let verified_rw = root.join("verified-rw");
-        let vout = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+        let vout = Command::new(env!("CARGO_BIN_EXE_cfs"))
             .env("CFS_CAS", &cas)
             .args([
                 "export",
@@ -1066,7 +1044,7 @@ fn export_cli_creates_independent_rw_copies_and_preserves_cas() {
     {
         if let Ok(shm_td) = tempfile::tempdir_in(shm) {
             let cross_dest = shm_td.path().join("cross-export");
-            let cross = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+            let cross = Command::new(env!("CARGO_BIN_EXE_cfs"))
                 .env("CFS_CAS", &cas)
                 .args([
                     "export",
