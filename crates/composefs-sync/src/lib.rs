@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use anyhow::{bail, ensure, Context, Result};
 use cfs_9p::proto::{
     DIR_MODE_DEFAULT, DT_DIR, DT_REG, EACCES, EBADF, EINVAL, EIO, EISDIR, ENOENT, ENOTDIR,
-    FILE_MODE_DEFAULT, Qid,
+    FILE_MODE_DEFAULT, QTDIR, Qid,
 };
 use cfs_9p::{Attr9p, Handler9p};
 use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
@@ -1372,12 +1372,15 @@ async fn walk_list_refs_recursive(
     client.clunk(fid).await;
 
     for ent in entries {
+        if ent.name == "." || ent.name == ".." {
+            continue;
+        }
         let rel = if segments.is_empty() {
             ent.name.clone()
         } else {
             format!("{}/{}", segments.join("/"), ent.name)
         };
-        if ent.typ == DT_DIR {
+        if (ent.qid.typ & QTDIR) != 0 {
             let mut next = segments.to_vec();
             next.push(ent.name);
             Box::pin(walk_list_refs_recursive(
@@ -1452,7 +1455,10 @@ async fn fetch_ref_bundle_async(
 
     let mut sig_names = Vec::new();
     for ent in entries {
-        if ent.typ != DT_DIR {
+        if ent.name == "." || ent.name == ".." {
+            continue;
+        }
+        if (ent.qid.typ & QTDIR) == 0 {
             if let Some((base, suffix)) = split_sig_filename(&ent.name) {
                 if base == leaf {
                     let suffix = suffix.to_owned();
@@ -1557,11 +1563,10 @@ async fn pull_with_client(
                 let mut hex_buf = [0u8; 64];
                 hex::encode_to_slice(digest, &mut hex_buf).expect("64-byte hex");
                 let hex_str = std::str::from_utf8(&hex_buf).expect("ascii hex");
-                let fid = client
-                    .walk_open(&["objects", &hex_str[..2], &hex_str[2..]])
+                let (fid, max_io) = client
+                    .walk_open_iounit(&["objects", &hex_str[..2], &hex_str[2..]])
                     .await
                     .with_context(|| format!("9P open object {hex_str}"))?;
-                let max_io = client.max_io();
                 let first = match client.read_range(fid, 0, max_io).await {
                     Ok(c) => c,
                     Err(e) => {
@@ -1884,5 +1889,313 @@ mod tests {
         assert!(!RemoteTarget::parse(Some("tcp://127.0.0.1:7777"), None)
             .unwrap()
             .is_authenticated_transport());
+    }
+
+    struct QuirkServer {
+        files: BTreeMap<String, Vec<u8>>,
+        dirs: HashSet<String>,
+        fids: HashMap<u32, String>,
+        iounit: u32,
+    }
+
+    impl QuirkServer {
+        fn new(files: BTreeMap<String, Vec<u8>>, iounit: u32) -> Self {
+            let mut dirs = HashSet::new();
+            dirs.insert(String::new());
+            for path in files.keys() {
+                let mut cur = String::new();
+                let parts: Vec<&str> = path.split('/').collect();
+                for seg in &parts[..parts.len() - 1] {
+                    if !cur.is_empty() {
+                        cur.push('/');
+                    }
+                    cur.push_str(seg);
+                    dirs.insert(cur.clone());
+                }
+            }
+            Self {
+                files,
+                dirs,
+                fids: HashMap::new(),
+                iounit,
+            }
+        }
+
+        fn qid_for(&self, path: &str) -> Qid {
+            let h = hash_qid_path(1, path.as_bytes());
+            if self.dirs.contains(path) {
+                Qid::dir(h)
+            } else {
+                Qid::file(h)
+            }
+        }
+    }
+
+    impl Handler9p for QuirkServer {
+        fn reset(&mut self) {
+            self.fids.clear();
+        }
+
+        fn attach(&mut self, fid: u32, _uname: &str, _aname: &str) -> Result<Qid, u32> {
+            self.fids.insert(fid, String::new());
+            Ok(self.qid_for(""))
+        }
+
+        fn walk(&mut self, fid: u32, newfid: u32, names: &[&str]) -> Result<Vec<Qid>, u32> {
+            let mut cur = self.fids.get(&fid).ok_or(EBADF)?.clone();
+            let mut qids = Vec::with_capacity(names.len());
+            for n in names {
+                if !self.dirs.contains(&cur) {
+                    return Err(ENOTDIR);
+                }
+                let next = if cur.is_empty() {
+                    (*n).to_owned()
+                } else {
+                    format!("{cur}/{n}")
+                };
+                if !self.dirs.contains(&next) && !self.files.contains_key(&next) {
+                    return Err(ENOENT);
+                }
+                qids.push(self.qid_for(&next));
+                cur = next;
+            }
+            self.fids.insert(newfid, cur);
+            Ok(qids)
+        }
+
+        fn lopen(&mut self, fid: u32, flags: u32) -> Result<(Qid, u32), u32> {
+            if (flags & 3) != 0 {
+                return Err(EACCES);
+            }
+            let path = self.fids.get(&fid).ok_or(EBADF)?.clone();
+            Ok((self.qid_for(&path), self.iounit))
+        }
+
+        fn getattr(&mut self, fid: u32, _req_mask: u64) -> Result<Attr9p, u32> {
+            let path = self.fids.get(&fid).ok_or(EBADF)?;
+            if self.dirs.contains(path) {
+                Ok(Attr9p {
+                    qid: self.qid_for(path),
+                    mode: DIR_MODE_DEFAULT,
+                    size: 0,
+                })
+            } else {
+                let size = self.files.get(path).ok_or(ENOENT)?.len() as u64;
+                Ok(Attr9p {
+                    qid: self.qid_for(path),
+                    mode: FILE_MODE_DEFAULT,
+                    size,
+                })
+            }
+        }
+
+        fn readdir(
+            &mut self,
+            fid: u32,
+            offset: u64,
+            _max_bytes: usize,
+        ) -> Result<Vec<cfs_9p::proto::DirEntry>, u32> {
+            let dir = self.fids.get(&fid).ok_or(EBADF)?;
+            if !self.dirs.contains(dir) {
+                return Err(ENOTDIR);
+            }
+            let prefix = if dir.is_empty() {
+                String::new()
+            } else {
+                format!("{dir}/")
+            };
+            let mut children = BTreeMap::<String, Qid>::new();
+            for p in &self.dirs {
+                if let Some(rest) = p.strip_prefix(&prefix) {
+                    if !rest.is_empty() && !rest.contains('/') {
+                        children.insert(rest.to_owned(), self.qid_for(p));
+                    }
+                }
+            }
+            for p in self.files.keys() {
+                if let Some(rest) = p.strip_prefix(&prefix) {
+                    if !rest.is_empty() && !rest.contains('/') {
+                        children.insert(rest.to_owned(), self.qid_for(p));
+                    }
+                }
+            }
+            let mut list = vec![
+                (".".to_owned(), DT_DIR, self.qid_for(dir)),
+                ("..".to_owned(), DT_DIR, self.qid_for("")),
+            ];
+            for (name, qid) in children {
+                // Simulate unmodified servers reporting DT_UNKNOWN (0).
+                list.push((name, 0, qid));
+            }
+            let mut out = Vec::new();
+            for (idx, (name, typ, qid)) in list.into_iter().enumerate() {
+                let off = (idx + 1) as u64;
+                if off > offset {
+                    out.push(cfs_9p::proto::DirEntry {
+                        qid,
+                        offset: off,
+                        typ,
+                        name,
+                    });
+                }
+            }
+            Ok(out)
+        }
+
+        fn read(
+            &mut self,
+            fid: u32,
+            offset: u64,
+            max_read: usize,
+            tag: u16,
+            pool: &BufPool,
+        ) -> Result<PooledBuf, u32> {
+            let path = self.fids.get(&fid).ok_or(EBADF)?;
+            let data = self.files.get(path).ok_or(EISDIR)?;
+            // Enforce iounit strictly like an unmodified 9P server might.
+            let cap = max_read.min(self.iounit as usize);
+            let start = (offset as usize).min(data.len());
+            let end = start.saturating_add(cap).min(data.len());
+            Ok(cfs_9p::proto::enc_rread_pooled(pool, tag, &data[start..end]))
+        }
+
+        fn clunk(&mut self, fid: u32) -> Result<(), u32> {
+            self.fids.remove(&fid);
+            Ok(())
+        }
+
+        fn other(
+            &mut self,
+            _msg_type: u8,
+            _tag: u16,
+            _body: &[u8],
+            _pool: &BufPool,
+        ) -> Result<PooledBuf, u32> {
+            Err(cfs_9p::proto::EOPNOTSUPP)
+        }
+    }
+
+    fn build_single_file_erofs(name: &str, digest: &[u8; 32], file_size: u64) -> Vec<u8> {
+        let mut img = vec![0u8; 4096];
+        img[0..4].copy_from_slice(&0xd078_629au32.to_le_bytes());
+        img[4..8].copy_from_slice(&1u32.to_le_bytes());
+        img[12..16].copy_from_slice(&1u32.to_le_bytes());
+
+        img[1024..1028].copy_from_slice(&0xE0F5_E1E2u32.to_le_bytes());
+        img[1024 + 12] = 12;
+        let root_nid: u16 = 36;
+        img[1024 + 14..1024 + 16].copy_from_slice(&root_nid.to_le_bytes());
+        img[1024 + 80..1024 + 84].copy_from_slice(&0x4u32.to_le_bytes());
+
+        let entries: Vec<(u64, &[u8])> = vec![
+            (root_nid as u64, b"."),
+            (root_nid as u64, b".."),
+            (0, name.as_bytes()),
+        ];
+        let dir_size = entries.len() * 12 + 1 + 2 + name.len();
+        let child_off = (1152 + 32 + dir_size + 31) & !31;
+        let child_nid = (child_off / 32) as u64;
+
+        img[child_off..child_off + 2].copy_from_slice(&8u16.to_le_bytes());
+        img[child_off + 2..child_off + 4].copy_from_slice(&15u16.to_le_bytes());
+        img[child_off + 4..child_off + 6].copy_from_slice(&0o100444u16.to_le_bytes());
+        img[child_off + 8..child_off + 12].copy_from_slice(&(file_size as u32).to_le_bytes());
+        let x = child_off + 32 + 12;
+        let suffix = b"overlay.metacopy";
+        img[x] = suffix.len() as u8;
+        img[x + 1] = 4;
+        img[x + 2..x + 4].copy_from_slice(&36u16.to_le_bytes());
+        img[x + 4..x + 4 + 16].copy_from_slice(suffix);
+        let v = x + 4 + 16;
+        img[v + 1] = 36;
+        img[v + 3] = 1;
+        img[v + 4..v + 36].copy_from_slice(digest);
+
+        let r = 1152;
+        img[r..r + 2].copy_from_slice(&4u16.to_le_bytes());
+        img[r + 4..r + 6].copy_from_slice(&0o040555u16.to_le_bytes());
+        img[r + 8..r + 12].copy_from_slice(&(dir_size as u32).to_le_bytes());
+        let db = r + 32;
+        let mut name_pos = entries.len() * 12;
+        for (i, (nid, ename)) in entries.iter().enumerate() {
+            let e = db + i * 12;
+            let nid = if i == 2 { child_nid } else { *nid };
+            img[e..e + 8].copy_from_slice(&nid.to_le_bytes());
+            img[e + 8..e + 10].copy_from_slice(&(name_pos as u16).to_le_bytes());
+            img[db + name_pos..db + name_pos + ename.len()].copy_from_slice(ename);
+            name_pos += ename.len();
+        }
+        img
+    }
+
+    #[test]
+    fn unmodified_server_dots_dt_unknown_and_small_iounit() {
+        let td = tempfile::tempdir().unwrap();
+        let dst_cas = td.path().join("dst-cas");
+        let payload: Vec<u8> = (0..(12 * 1024 + 37)).map(|i| (i % 251) as u8).collect();
+        let obj_digest = fs_verity::compute_verity_sha256(&payload);
+        let erofs_bytes = build_single_file_erofs("blob.bin", &obj_digest, payload.len() as u64);
+        let digest = fs_verity::compute_verity_sha256(&erofs_bytes);
+        let obj_digests = erofs::collect_objects(&erofs_bytes).unwrap();
+        assert!(obj_digests.len() == 1 && obj_digests.contains(&obj_digest));
+
+        let mut files = BTreeMap::new();
+        files.insert("images/refs/nested/app.cfs".into(), erofs_bytes.clone());
+        files.insert(
+            "images/refs/nested/app.cfs.0123456789abcdef.sig".into(),
+            b"sig-bytes".to_vec(),
+        );
+        let hx = hex::encode(obj_digest);
+        files.insert(format!("objects/{}/{}", &hx[..2], &hx[2..]), payload.clone());
+
+        CasStore::open_or_create(&dst_cas).unwrap();
+        let srv_fs = QuirkServer::new(files, 1024);
+
+        with_runtime(async move {
+            let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+            let srv = tokio::spawn(cfs_9p::serve_stream(s_io, srv_fs));
+            let client = Arc::new(Client9p::connect_stream(c_io).await.unwrap());
+
+            let refs = list_refs_async(&client, None).await.unwrap();
+            assert_eq!(refs.len(), 1);
+            assert_eq!(refs[0].ref_name, "nested/app.cfs");
+            assert_eq!(refs[0].erofs_size, erofs_bytes.len() as u64);
+            assert_eq!(refs[0].sidecars, vec![".0123456789abcdef.sig".to_owned()]);
+
+            let bundle = fetch_ref_bundle_async(&client, "nested/app.cfs", true)
+                .await
+                .unwrap();
+            assert_eq!(bundle.digest, digest);
+            assert_eq!(bundle.sidecars.len(), 1);
+            assert_eq!(bundle.sidecars[0].data, b"sig-bytes");
+
+            let report = pull_with_client(
+                Arc::clone(&client),
+                &PullOptions {
+                    cas: dst_cas.clone(),
+                    image: "nested/app.cfs".into(),
+                    dest_image: None,
+                    native_dir: None,
+                    require_verity: false,
+                    verify_existing: false,
+                    unverified: true,
+                    skip_hash: false,
+                    verify: VerifyConfig::default(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(report.ref_name, "nested/app.cfs");
+            assert_eq!(report.objects_transferred, 1);
+
+            let got = fs::read(dst_cas.join(object_rel_path(&obj_digest))).unwrap();
+            assert_eq!(got, payload);
+
+            drop(client);
+            srv.await.unwrap().unwrap();
+            Ok(())
+        })
+        .unwrap();
     }
 }

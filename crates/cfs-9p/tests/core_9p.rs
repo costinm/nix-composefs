@@ -241,3 +241,152 @@ async fn unix_and_tcp_roundtrip() {
     drop(ct);
     srv_t.abort();
 }
+
+struct IounitFs {
+    data: Vec<u8>,
+    iounit: u32,
+    fids: HashMap<u32, bool>,
+}
+
+impl Handler9p for IounitFs {
+    fn reset(&mut self) {
+        self.fids.clear();
+    }
+
+    fn attach(&mut self, fid: u32, _uname: &str, _aname: &str) -> Result<Qid, u32> {
+        self.fids.insert(fid, true);
+        Ok(Qid::dir(1))
+    }
+
+    fn walk(&mut self, fid: u32, newfid: u32, names: &[&str]) -> Result<Vec<Qid>, u32> {
+        let mut is_dir = *self.fids.get(&fid).ok_or(EBADF)?;
+        let mut qids = Vec::with_capacity(names.len());
+        for n in names {
+            if !is_dir {
+                return Err(ENOTDIR);
+            }
+            if *n == "file.bin" {
+                is_dir = false;
+                qids.push(Qid::file(2));
+            } else {
+                return Err(ENOENT);
+            }
+        }
+        self.fids.insert(newfid, is_dir);
+        Ok(qids)
+    }
+
+    fn lopen(&mut self, fid: u32, flags: u32) -> Result<(Qid, u32), u32> {
+        if (flags & 3) != 0 {
+            return Err(EACCES);
+        }
+        let is_dir = *self.fids.get(&fid).ok_or(EBADF)?;
+        let qid = if is_dir { Qid::dir(1) } else { Qid::file(2) };
+        Ok((qid, self.iounit))
+    }
+
+    fn getattr(&mut self, fid: u32, _req_mask: u64) -> Result<Attr9p, u32> {
+        let is_dir = *self.fids.get(&fid).ok_or(EBADF)?;
+        if is_dir {
+            Ok(Attr9p {
+                qid: Qid::dir(1),
+                mode: DIR_MODE_DEFAULT,
+                size: 0,
+            })
+        } else {
+            Ok(Attr9p {
+                qid: Qid::file(2),
+                mode: FILE_MODE_DEFAULT,
+                size: self.data.len() as u64,
+            })
+        }
+    }
+
+    fn readdir(
+        &mut self,
+        fid: u32,
+        offset: u64,
+        _max_bytes: usize,
+    ) -> Result<Vec<cfs_9p::proto::DirEntry>, u32> {
+        if !*self.fids.get(&fid).ok_or(EBADF)? {
+            return Err(ENOTDIR);
+        }
+        let all = [
+            (Qid::dir(1), 1u64, DT_DIR, "."),
+            (Qid::dir(1), 2u64, DT_DIR, ".."),
+            (Qid::file(2), 3u64, 0u8, "file.bin"),
+        ];
+        Ok(all
+            .into_iter()
+            .filter(|(_, off, _, _)| *off > offset)
+            .map(|(qid, off, typ, name)| cfs_9p::proto::DirEntry {
+                qid,
+                offset: off,
+                typ,
+                name: name.into(),
+            })
+            .collect())
+    }
+
+    fn read(
+        &mut self,
+        fid: u32,
+        offset: u64,
+        max_read: usize,
+        tag: u16,
+        pool: &BufPool,
+    ) -> Result<PooledBuf, u32> {
+        if *self.fids.get(&fid).ok_or(EBADF)? {
+            return Err(EISDIR);
+        }
+        if max_read > self.iounit as usize {
+            return Err(EINVAL);
+        }
+        let start = (offset as usize).min(self.data.len());
+        let end = start.saturating_add(max_read).min(self.data.len());
+        Ok(cfs_9p::proto::enc_rread_pooled(
+            pool,
+            tag,
+            &self.data[start..end],
+        ))
+    }
+
+    fn clunk(&mut self, fid: u32) -> Result<(), u32> {
+        self.fids.remove(&fid);
+        Ok(())
+    }
+
+    fn other(
+        &mut self,
+        _msg_type: u8,
+        _tag: u16,
+        _body: &[u8],
+        _pool: &BufPool,
+    ) -> Result<PooledBuf, u32> {
+        Err(EOPNOTSUPP)
+    }
+}
+
+#[tokio::test]
+async fn walk_open_iounit_clamps_reads_and_skips_nothing() {
+    let data: Vec<u8> = (0..5000).map(|i| (i % 251) as u8).collect();
+    let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+    let srv = tokio::spawn(serve_stream(
+        s_io,
+        IounitFs {
+            data: data.clone(),
+            iounit: 1024,
+            fids: HashMap::new(),
+        },
+    ));
+    let client = Client9p::connect_stream(c_io).await.unwrap();
+    let (fid, eff_io) = client.walk_open_iounit(&["file.bin"]).await.unwrap();
+    assert_eq!(eff_io, 1024);
+    client.clunk(fid).await;
+
+    let got = client.read_all(&["file.bin"]).await.unwrap();
+    assert_eq!(got, data);
+
+    drop(client);
+    srv.await.unwrap().unwrap();
+}

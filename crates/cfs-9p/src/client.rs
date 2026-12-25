@@ -252,6 +252,12 @@ impl Client9p {
 
     /// Walk `path` from the attached root fid (0) and open it read-only.
     pub async fn walk_open(&self, path: &[&str]) -> Result<u32> {
+        self.walk_open_iounit(path).await.map(|(fid, _)| fid)
+    }
+
+    /// Walk `path` from the attached root fid (0), open it read-only, and return
+    /// `(fid, effective_max_io)` clamped to any non-zero `Rlopen.iounit`.
+    pub async fn walk_open_iounit(&self, path: &[&str]) -> Result<(u32, u32)> {
         let fid = self.alloc_fid();
         let (mtype, body) = self
             .call(TWALK, |pool, tag| proto::enc_twalk_p(pool, tag, 0, fid, path))
@@ -260,13 +266,32 @@ impl Client9p {
         let nwqid = Dec::new(body.as_slice()).u16()? as usize;
         drop(body);
         if nwqid != path.len() {
+            self.clunk(fid).await;
             bail!("incomplete 9P walk ({nwqid} != {})", path.len());
         }
-        let (otype, _) = self
+        let (otype, obody) = match self
             .call(TLOPEN, |pool, tag| Ok(proto::enc_tlopen_p(pool, tag, fid, 0)))
-            .await?;
-        ensure!(otype == RLOPEN, "expected Rlopen, got {otype}");
-        Ok(fid)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                self.clunk(fid).await;
+                return Err(e);
+            }
+        };
+        if otype != RLOPEN {
+            self.clunk(fid).await;
+            bail!("expected Rlopen, got {otype}");
+        }
+        let mut dec = Dec::new(obody.as_slice());
+        let _qid = dec.qid()?;
+        let iounit = dec.u32()?;
+        let effective_io = if iounit == 0 {
+            self.max_io
+        } else {
+            iounit.min(self.max_io)
+        };
+        Ok((fid, effective_io))
     }
 
     /// Query basic attributes (`mode`, `size`) for an open or walked `fid`.
@@ -338,18 +363,22 @@ impl Client9p {
 
     /// Walk, open, read all bytes, and clunk `path`.
     pub async fn read_all(&self, path: &[&str]) -> Result<Vec<u8>> {
-        let fid = self.walk_open(path).await?;
-        let res = self.read_fid_all(fid).await;
+        let (fid, max_io) = self.walk_open_iounit(path).await?;
+        let res = self.read_fid_all_with_io(fid, max_io).await;
         self.clunk(fid).await;
         res
     }
 
     /// Read all bytes starting at offset 0 from an opened `fid`.
     pub async fn read_fid_all(&self, fid: u32) -> Result<Vec<u8>> {
+        self.read_fid_all_with_io(fid, self.max_io).await
+    }
+
+    async fn read_fid_all_with_io(&self, fid: u32, max_io: u32) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         let mut offset = 0u64;
         loop {
-            let chunk = self.read_range(fid, offset, self.max_io).await?;
+            let chunk = self.read_range(fid, offset, max_io).await?;
             if chunk.is_empty() {
                 break;
             }
