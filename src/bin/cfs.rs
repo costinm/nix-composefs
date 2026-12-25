@@ -79,6 +79,16 @@ enum Commands {
     Serve(ServeArgs),
     /// List local or remote images
     Ls(LsArgs),
+    /// Stream a raw 9P file to stdout or trust all published keys with `get pubkeys/ DIR`
+    Get {
+        /// Remote file, e.g. pubkeys/KEY_ID
+        path: String,
+        /// Install public keys here (only for pubkeys/)
+        dest: Option<PathBuf>,
+        /// Override the configured remote
+        #[arg(long)]
+        remote: Option<String>,
+    },
     /// Show image metadata, signatures, and missing objects
     Info(InfoArgs),
     /// Show changes between two images
@@ -612,6 +622,19 @@ fn run() -> Result<()> {
                 Commands::Export(args) => run_export(cas, user_mode, args),
                 Commands::Gc(args) => run_gc(cas, args.dry_run),
                 Commands::Ls(args) => run_ls(cas, user_mode, args),
+                Commands::Get { path, dest, remote } => {
+                    let cfg = CfsConfig::load_for_mode(&cas, user_mode)?;
+                    let remote = remote.or_else(|| env_string(&["CFS_REMOTE"])).or(cfg.remote)
+                        .context("set remote in worker.conf or pass --remote")?;
+                    let target = RemoteTarget::parse(Some(&remote), None)?.with_ssh_cmd(merged_ssh_cmd(None));
+                    if matches!(path.as_str(), "pubkeys/" | "/pubkeys/") {
+                        let dir = dest.context("usage: cfs get pubkeys/ DIR")?;
+                        install_pubkeys(&dir, composefs_sync::get_pubkeys(&target)?)
+                    } else {
+                        ensure!(dest.is_none(), "destination is only supported for pubkeys/");
+                        composefs_sync::get_file(&target, &path, std::io::stdout().lock())
+                    }
+                }
                 Commands::Info(args) => run_info(cas, args),
                 Commands::Diff(args) => run_diff(cas, args),
                 Commands::Serve(args) => run_serve(cas, user_mode, args),
@@ -1031,6 +1054,26 @@ fn is_remote_uri(s: &str) -> bool {
         || s.starts_with("tcp://")
         || s.starts_with("unix://")
         || s.starts_with("mux://")
+}
+
+fn install_pubkeys(dir: &Path, keys: std::collections::BTreeMap<String, Vec<u8>>) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    for (id, key) in &keys {
+        let path = dir.join(id);
+        if path.try_exists()? {
+            ensure!(path.symlink_metadata()?.is_file()
+                && fs::read(&path)?.trim_ascii() == key.trim_ascii(),
+                "refusing to replace {}", path.display());
+        }
+    }
+    for (id, key) in keys {
+        let path = dir.join(id);
+        if !path.try_exists()? {
+            write_atomic_mode(&path, &key, 0o644)?;
+            eprintln!("Installed {}", path.display());
+        }
+    }
+    Ok(())
 }
 
 fn run_ls(cas: PathBuf, user_mode: bool, args: LsArgs) -> Result<()> {

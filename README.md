@@ -75,11 +75,11 @@ See [docs/flow.md](docs/flow.md) for one-time host setup and distributing the si
 
 ## Development
 
-```sh
-. ./env.sh
-ncp-build
-ncp-test
-ncp-install      # nix build path:.#nix-composefs -o "$HOME/opt/cfs"
-```
+Activate a Rust environment with the musl target and linker first.
+`scripts/build.sh` builds release binaries only. Use `scripts/build.sh test`
+for tests or `scripts/build.sh all` for check, build and test.
+`scripts/build.sh cfs` builds and packs the three tools as `cfs`.
+
+`scripts/build.sh install` installs the Nix bundle at `~/opt/cfs`.
 
 Static musl binaries are built from zero-`unsafe` pure-Rust crates (`crates/*`). `crates/composefs` extracts and forks a subset of [composefs-rs](https://github.com/composefs/composefs-rs) (`MIT OR Apache-2.0`) with different trade-offs (pure Rust, static musl, Linux `>= 6.15` new-mount API, minimal dependencies); it is not intended to be compatible with upstream `composefs-rs` beyond standard composefs EROFS images. See [LICENSE](LICENSE).

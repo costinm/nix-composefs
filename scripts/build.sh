@@ -1,46 +1,36 @@
 #!/usr/bin/env bash
-#
-# build.sh — iterative build entry point (mirrors initos scripts/build.sh).
-#
-# Usage: scripts/build.sh [check|build|test|install|deps|all]
-#
-# Expects either Nix (preferred; everything from the flake, including the
-# musl cc) or a host with the required tools already installed.
-
 set -euo pipefail
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-MUSL_TARGET="x86_64-unknown-linux-musl"
-
-# Export the environment (reusing $DEV_ROOT/ssh-mesh-dev and $DEV_ROOT/cfs when present).
-. "${ROOT}/env.sh"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+target="$(uname -m)-unknown-linux-musl"
+release="target/cargo/$target/release"
+flags=(--workspace --target "$target" --target-dir target/cargo)
 
 deps() {
-    # Generator plus composefs/runtime tools.
-    nix profile add --profile "${NCP_PROFILE}" "${ROOT}/#nix-composefs" 2>/dev/null \
-        || nix profile install --profile "${NCP_PROFILE}" "${ROOT}/#nix-composefs"
-    echo "Profile: ${NCP_PROFILE}"
+    nix profile add --profile target/nix/profiles/profile .#nix-composefs 2>/dev/null \
+        || nix profile install --profile target/nix/profiles/profile .#nix-composefs
 }
 
 check() {
-    cargo check --workspace --manifest-path "${ROOT}/Cargo.toml" --all-targets \
-        --target ${MUSL_TARGET}
+    cargo check "${flags[@]}" --all-targets
 }
 
 build() {
-    cargo build --release --workspace --manifest-path "${ROOT}/Cargo.toml" \
-        --target ${MUSL_TARGET}
-    echo "Binaries: ${NCP_TARGET}/cargo/${MUSL_TARGET}/release/{cfs,nix-cfs,cfs-oci}"
+    cargo build "${flags[@]}" --release
+    echo "Binaries: $release/{cfs,nix-cfs,cfs-oci}"
+}
+
+cfs() {
+    build
+    "$release/cfs" pack cfs --bin "$release/cfs" --bin "$release/nix-cfs" --bin "$release/cfs-oci"
 }
 
 test() {
-    cargo test --workspace --manifest-path "${ROOT}/Cargo.toml" --target ${MUSL_TARGET}
+    cargo test "${flags[@]}" "$@"
 }
 
 install() {
-    ncp-install
-    echo "Installed: ${CFS_OPT}"
+    mkdir -p "$HOME/opt"
+    nix build "path:$PWD#nix-composefs" -o "$HOME/opt/cfs"
 }
 
 all() {
@@ -49,10 +39,8 @@ all() {
     test
 }
 
-if [[ $# -gt 0 ]]; then
-    cmd="$1"
-    shift
-    "$cmd" "$@"
-else
-    all
-fi
+[[ $# -gt 0 ]] || set -- build
+case "$1" in
+    build|cfs|check|test|install|deps|all) "$@" ;;
+    *) echo 'Usage: scripts/build.sh [build|cfs|check|test|install|deps|all]' >&2; exit 2 ;;
+esac

@@ -241,6 +241,8 @@ fn build_remote_serve_cmd(remote_cmd: Option<&str>, receive: bool, remote_unsign
 #[derive(Debug, Clone)]
 enum VNode {
     Root,
+    Pubkeys,
+    Pubkey(String),
     Images,
     RefsDir { rel: String },
     RefFile { rel: String },
@@ -254,6 +256,8 @@ impl VNode {
     fn qid(&self) -> Qid {
         match self {
             Self::Root => Qid::dir(QID_ROOT),
+            Self::Pubkeys => Qid::dir(5),
+            Self::Pubkey(id) => Qid::file(hash_qid_path(6, id.as_bytes())),
             Self::Images => Qid::dir(QID_IMAGES),
             Self::RefsDir { rel } if rel.is_empty() => Qid::dir(QID_REFS_DIR),
             Self::RefsDir { rel } => Qid::dir(hash_qid_path(5, rel.as_bytes())),
@@ -276,6 +280,7 @@ impl VNode {
         matches!(
             self,
             Self::Root
+                | Self::Pubkeys
                 | Self::Images
                 | Self::RefsDir { .. }
                 | Self::ObjectsDir
@@ -315,11 +320,13 @@ struct OpenedFid {
 /// Per-connection read-only `9P2000.L` handler over a composefs CAS directory.
 ///
 /// Layout:
+/// - `/pubkeys/<key-id>` — public signing keys
 /// - `/images/refs/...` — image refs (including nested subdirectories like `slots/101.cfs`)
 ///   and detached signatures (`<ref>.<16-hex-key-id>.sig`)
 /// - `/objects/<xx>/<62-hex>` — content-addressed objects (read via `FileExt::read_at`)
 pub struct CasFs {
     cas: PathBuf,
+    pubkeys: BTreeMap<String, Arc<[u8]>>,
     store: Option<CasStore>,
     fids: HashMap<u32, OpenedFid>,
 }
@@ -327,8 +334,10 @@ pub struct CasFs {
 impl CasFs {
     pub fn new(cas: PathBuf) -> Result<Self> {
         let store = CasStore::open_existing(&cas).ok();
+        let pubkeys = published_keys(&cas);
         Ok(Self {
             cas,
+            pubkeys,
             store,
             fids: HashMap::new(),
         })
@@ -347,6 +356,7 @@ impl CasFs {
         }
         match cur {
             VNode::Root => match name {
+                "pubkeys" => Ok(VNode::Pubkeys),
                 "images" => Ok(VNode::Images),
                 "objects" => Ok(VNode::ObjectsDir),
                 _ => Err(ENOENT),
@@ -401,7 +411,10 @@ impl CasFs {
                     Err(ENOENT)
                 }
             }
-            VNode::RefFile { .. } | VNode::SigFile { .. } | VNode::Object { .. } => Err(ENOTDIR),
+            VNode::Pubkeys => self.pubkeys.get_key_value(name)
+                .map(|(id, _)| VNode::Pubkey(id.clone())).ok_or(ENOENT),
+            VNode::Pubkey(_) | VNode::RefFile { .. } | VNode::SigFile { .. }
+            | VNode::Object { .. } => Err(ENOTDIR),
         }
     }
 
@@ -412,6 +425,10 @@ impl CasFs {
             | VNode::RefsDir { .. }
             | VNode::ObjectsDir
             | VNode::ObjectShard(_) => Ok(None),
+            VNode::Pubkeys => Ok(None),
+            VNode::Pubkey(id) => Ok(Some(OpenedBacking::Mem(
+                self.pubkeys.get(id).cloned().ok_or(ENOENT)?,
+            ))),
             VNode::RefFile { rel } => {
                 let store = self.ensure_store()?;
                 let bundle = store.read_ref_bundle(rel).map_err(|_| EIO)?.ok_or(ENOENT)?;
@@ -518,12 +535,7 @@ impl Handler9p for CasFs {
             cur = self.step_node(&cur, name)?;
             qids.push(cur.qid());
         }
-        let backing = match &cur {
-            VNode::RefFile { .. } | VNode::SigFile { .. } | VNode::Object { .. } => {
-                self.open_node(&cur)?
-            }
-            _ => None,
-        };
+        let backing = self.open_node(&cur)?;
         self.fids.insert(newfid, OpenedFid { node: cur, backing });
         Ok(qids)
     }
@@ -598,7 +610,20 @@ impl Handler9p for CasFs {
                     typ: DT_DIR,
                     name: "objects".into(),
                 },
+                cfs_9p::proto::DirEntry {
+                    qid: VNode::Pubkeys.qid(),
+                    offset: 3,
+                    typ: DT_DIR,
+                    name: "pubkeys".into(),
+                },
             ],
+            VNode::Pubkeys => self.pubkeys.keys().enumerate()
+                .map(|(i, id)| cfs_9p::proto::DirEntry {
+                    qid: VNode::Pubkey(id.clone()).qid(),
+                    offset: i as u64 + 1,
+                    typ: DT_REG,
+                    name: id.clone(),
+                }).collect(),
             VNode::Images => vec![cfs_9p::proto::DirEntry {
                 qid: Qid::dir(QID_REFS_DIR),
                 offset: 1,
@@ -802,6 +827,7 @@ impl ScopedPushFs {
             | VNode::RefsDir { .. }
             | VNode::ObjectsDir
             | VNode::ObjectShard(_) => Ok(None),
+            VNode::Pubkeys | VNode::Pubkey(_) => Err(ENOENT),
             VNode::RefFile { .. } => Ok(Some(OpenedBacking::Mem(Arc::clone(&self.erofs)))),
             VNode::SigFile { suffix, .. } => self
                 .sidecars
@@ -907,7 +933,9 @@ impl ScopedPushFs {
                     Err(ENOENT)
                 }
             }
-            VNode::RefFile { .. } | VNode::SigFile { .. } | VNode::Object { .. } => Err(ENOTDIR),
+            VNode::Pubkeys => Err(ENOENT),
+            VNode::Pubkey(_) | VNode::RefFile { .. } | VNode::SigFile { .. }
+            | VNode::Object { .. } => Err(ENOTDIR),
         }
     }
 }
@@ -1345,6 +1373,98 @@ fn finish_child(client: Arc<Client9p>, child: Option<(Child, String)>, ok: bool)
         }
     }
     Ok(())
+}
+
+fn published_keys(cas: &Path) -> BTreeMap<String, Arc<[u8]>> {
+    let mut keys = BTreeMap::new();
+    if let Some((id, key)) = read_public_key(&cas.join("builder.pub")) {
+        keys.insert(id, key);
+    }
+    if let Ok(entries) = fs::read_dir(cas.join("pubkeys")) {
+        for entry in entries.flatten() {
+            if let Some((id, key)) = read_public_key(&entry.path()) {
+                if entry.file_name() == id.as_str() {
+                    keys.insert(id, key);
+                }
+            }
+        }
+    }
+    keys
+}
+
+fn read_public_key(path: &Path) -> Option<(String, Arc<[u8]>)> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = File::options().read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut key = String::new();
+    file.take(65).read_to_string(&mut key).ok()?;
+    if key.len() > 64 {
+        return None;
+    }
+    let id = sign::ed25519_key_id_from_b64(key.trim()).ok()?;
+    Some((id, Arc::from(key.into_bytes())))
+}
+
+/// Fetch the complete public key set in one connection. The caller trusts
+/// the remote; checking IDs only establishes consistency with the filenames.
+pub fn get_pubkeys(target: &RemoteTarget) -> Result<BTreeMap<String, Vec<u8>>> {
+    with_runtime(async move {
+        let (client, child) = connect_target(target, false).await?;
+        let res = async {
+            let dir = client.walk_open(&["pubkeys"]).await?;
+            let entries = client.readdir_all(dir).await?;
+            client.clunk(dir).await;
+            ensure!(!entries.is_empty(), "remote publishes no signing keys");
+            let mut keys = BTreeMap::new();
+            for entry in entries {
+                let id = entry.name;
+                ensure!(id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "invalid public key filename");
+                let mut key = Vec::new();
+                stream_file(&client, &["pubkeys", &id], &mut key, 64).await?;
+                let actual = sign::ed25519_key_id_from_b64(std::str::from_utf8(&key)?)?;
+                ensure!(actual == id, "public key ID mismatch for {id}");
+                ensure!(keys.insert(id, key).is_none(), "duplicate public key ID");
+            }
+            Ok(keys)
+        }.await;
+        finish_child(client, child, res.is_ok())?;
+        res
+    })
+}
+
+async fn stream_file(client: &Client9p, parts: &[&str], mut out: impl std::io::Write, limit: u64) -> Result<()> {
+    let (fid, count) = client.walk_open_iounit(parts).await?;
+    let mut offset = 0;
+    loop {
+        let chunk = client.read_range(fid, offset, count).await?;
+        if chunk.is_empty() {
+            break;
+        }
+        offset += chunk.len() as u64;
+        ensure!(offset <= limit, "remote file exceeds {limit} bytes");
+        out.write_all(chunk.as_slice())?;
+    }
+    client.clunk(fid).await;
+    out.flush()?;
+    Ok(())
+}
+
+/// Stream one raw 9P file. The caller must authenticate its contents.
+pub fn get_file(target: &RemoteTarget, path: &str, out: impl std::io::Write) -> Result<()> {
+    let parts: Vec<_> = path.strip_prefix('/').unwrap_or(path).split('/').collect();
+    ensure!(parts.iter().all(|p| !matches!(*p, "" | "." | "..")), "invalid 9P path");
+    with_runtime(async move {
+        let (client, child) = connect_target(target, false).await?;
+        let res = stream_file(&client, &parts, out, u64::MAX).await;
+        finish_child(client, child, res.is_ok())?;
+        res
+    })
 }
 
 fn with_runtime<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
@@ -1857,6 +1977,38 @@ pub fn object_rel_path(digest: &[u8; 32]) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_serve_regular_public_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("builder.pub");
+        let server = || CasFs::new(dir.path().to_owned()).unwrap();
+        assert!(server().pubkeys.is_empty());
+        fs::write(&path, "malformed").unwrap();
+        assert!(server().pubkeys.is_empty());
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n";
+        fs::write(&path, key).unwrap();
+        let id = sign::ed25519_key_id_from_b64(key).unwrap();
+        let extra = dir.path().join("pubkeys");
+        fs::create_dir(&extra).unwrap();
+        let other = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let other_id = sign::ed25519_key_id_from_b64(other).unwrap();
+        fs::write(extra.join(&other_id), other).unwrap();
+        fs::write(extra.join(&id), other).unwrap();
+        let mut handler = server();
+        assert_eq!(&*handler.pubkeys[&id], key.as_bytes());
+        handler.attach(1, "", "").unwrap();
+        handler.walk(1, 4, &["pubkeys"]).unwrap();
+        assert_eq!(handler.readdir(4, 0, 4096).unwrap().len(), 2);
+        handler.walk(1, 2, &["pubkeys", &id]).unwrap();
+        handler.walk(4, 5, &[&other_id]).unwrap();
+        assert_eq!(handler.walk(1, 3, &["builder.pub"]).unwrap_err(), ENOENT);
+        assert_eq!(handler.lopen(2, 1).unwrap_err(), EACCES);
+        assert_eq!(handler.walk(1, 3, &["keys", "builder.key"]).unwrap_err(), ENOENT);
+        fs::rename(&path, dir.path().join("other")).unwrap();
+        std::os::unix::fs::symlink("other", &path).unwrap();
+        assert!(!server().pubkeys.contains_key(&id));
+    }
 
     #[test]
     fn build_remote_serve_cmd_is_minimal() {
