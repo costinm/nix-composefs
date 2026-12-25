@@ -478,3 +478,128 @@ fn builder_signer_worker_oci_pull_and_checkout() {
         );
     }
 }
+
+#[test]
+fn rest_getters_serve_refs_and_immutable_objects() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    fn http_req(addr: SocketAddr, method: &str, target: &str) -> (u16, Vec<(String, String)>, Vec<u8>) {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        let req = format!("{method} {target} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8(raw[..sep].to_vec()).unwrap();
+        let body = raw[sep + 4..].to_vec();
+        let mut lines = head.lines();
+        let status_line = lines.next().unwrap();
+        let status: u16 = status_line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let headers = lines
+            .filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned())))
+            .collect();
+        (status, headers, body)
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let cas = root.join("cas");
+    let src = root.join("src");
+    fs::create_dir_all(src.join("bin")).unwrap();
+    let payload = b"#!/bin/sh\necho rest-test\n".repeat(16);
+    fs::write(src.join("bin/tool"), &payload).unwrap();
+    fs::set_permissions(src.join("bin/tool"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    build_source_dir(
+        &src,
+        &BuildOptions {
+            store: "/nix/store".into(),
+            cas: cas.clone(),
+            image: "restapp.cfs".into(),
+            threads: 1,
+            mode: BuildMode::Copy,
+            native_redirects: false,
+            verify_existing: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (priv_key, _) = ensure_builder_keypair(&cas).unwrap();
+    let pub_key_text = fs::read_to_string(cas.join("builder.pub")).unwrap();
+    let key_id = cfs_sig::verify::ed25519_key_id_from_b64(&pub_key_text).unwrap();
+    sign_ref_in_cas(
+        &cas,
+        "restapp.cfs",
+        &SignOptions {
+            ed25519_key: Some(priv_key),
+            replace_sigs: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let store = cfs_cas::store::CasStore::open_existing(&cas).unwrap();
+    let bundle = store.read_ref_bundle("restapp.cfs").unwrap().unwrap();
+    let erofs_hex = hex::encode(bundle.digest);
+    let obj_digest = cfs_cas::erofs::collect_objects(&bundle.erofs)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let obj_hex = hex::encode(obj_digest);
+    let obj_path = format!("/objects/{}/{}", &obj_hex[..2], &obj_hex[2..]);
+
+    let srv = XinetdOciServer::spawn(&cas);
+    let addr = srv.addr();
+
+    // GET /refs and ?prefix=
+    let (status, hdrs, body) = http_req(addr, "GET", "/refs");
+    assert_eq!(status, 200);
+    assert!(!hdrs.iter().any(|(k, _)| k == "docker-distribution-api-version"));
+    let refs_json = String::from_utf8(body).unwrap();
+    assert!(refs_json.contains("\"ref_name\":\"restapp.cfs\""), "{refs_json}");
+    assert!(refs_json.contains(&erofs_hex), "{refs_json}");
+    assert!(refs_json.contains(&format!(".{key_id}.sig")), "{refs_json}");
+
+    let (status, _, body) = http_req(addr, "GET", "/refs?prefix=rest");
+    assert_eq!(status, 200);
+    assert!(String::from_utf8(body).unwrap().contains("restapp.cfs"));
+
+    let (status, _, _) = http_req(addr, "GET", "/refs?prefix=");
+    assert_eq!(status, 400);
+
+    // GET /refs/<ref>
+    let (status, hdrs, body) = http_req(addr, "GET", "/refs/restapp.cfs");
+    assert_eq!(status, 200);
+    assert_eq!(body, bundle.erofs);
+    assert!(hdrs.iter().any(|(k, v)| k == "x-cfs-digest" && v == &erofs_hex));
+    assert!(hdrs.iter().any(|(k, v)| k == "x-cfs-sig" && v.starts_with(&format!(".{key_id}.sig:"))));
+
+    // HEAD /objects/<xx>/<62-hex>
+    let (status, hdrs, body) = http_req(addr, "HEAD", &obj_path);
+    assert_eq!(status, 200);
+    assert!(body.is_empty());
+    assert!(hdrs
+        .iter()
+        .any(|(k, v)| k == "cache-control" && v == "public, max-age=31536000, immutable"));
+    assert!(hdrs
+        .iter()
+        .any(|(k, v)| k == "content-length" && v == &payload.len().to_string()));
+
+    // GET /objects/<xx>/<62-hex>
+    let (status, hdrs, body) = http_req(addr, "GET", &obj_path);
+    assert_eq!(status, 200);
+    assert_eq!(body, payload);
+    assert!(hdrs
+        .iter()
+        .any(|(k, v)| k == "cache-control" && v == "public, max-age=31536000, immutable"));
+
+    // 404 / 400 / 405
+    assert_eq!(http_req(addr, "GET", "/refs/missing.cfs").0, 404);
+    assert_eq!(http_req(addr, "GET", &format!("/objects/{}/{}", "00", "0".repeat(62))).0, 404);
+    assert_eq!(http_req(addr, "GET", "/objects/zz/nothex").0, 400);
+    assert_eq!(http_req(addr, "GET", "/refs/../escape").0, 400);
+    assert_eq!(http_req(addr, "POST", "/refs/restapp.cfs").0, 405);
+
+    srv.shutdown_and_assert_ok();
+}

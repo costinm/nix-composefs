@@ -11,32 +11,39 @@ mod tests;
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read};
 use std::net::SocketAddr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use axum::extract::{Request, State};
-use axum::http::{header, Method, StatusCode};
+use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use cfs_cas::store::CasStore;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use cfs_cas::store::{validate_ref_name, CasStore};
+use cfs_cas::sync::list_served_refs;
 use fs_verity::{is_valid_sha256_hex, parse_sha256_digest};
 use rustix::fs::{flock, FlockOperation};
 use rustix::io::Errno;
+use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use time::{macros::format_description, Date};
-use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
 const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const BLOB: &str = "application/octet-stream";
 const DIGEST_HEADER: &str = "docker-content-digest";
+const X_CFS_DIGEST: &str = "x-cfs-digest";
+const X_CFS_SIG: &str = "x-cfs-sig";
+const IMMUTABLE_CACHE: &str = "public, max-age=31536000, immutable";
 
 struct Registry {
     cas: PathBuf,
@@ -270,27 +277,52 @@ pub(crate) fn acquire_publish_locks(
 
 async fn pull(State(registry): State<Arc<Registry>>, request: Request) -> Response {
     let head = request.method() == Method::HEAD;
-    let mut response = if !head && request.method() != Method::GET {
-        let mut denied = error(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "UNSUPPORTED",
-            "read-only registry",
-        );
+    let path = request.uri().path();
+    let is_rest = path == "/refs" || path.starts_with("/refs/") || path.starts_with("/objects/");
+    if !head && request.method() != Method::GET {
+        let mut denied = if is_rest {
+            rest_error(StatusCode::METHOD_NOT_ALLOWED, "read-only server")
+        } else {
+            let mut resp = error(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "UNSUPPORTED",
+                "read-only registry",
+            );
+            resp.headers_mut().insert(
+                "docker-distribution-api-version",
+                "registry/2.0".parse().unwrap(),
+            );
+            resp
+        };
         denied
             .headers_mut()
             .insert(header::ALLOW, "GET, HEAD".parse().unwrap());
-        denied
-    } else {
-        match resolve(registry, request).await {
+        return denied;
+    }
+
+    if is_rest {
+        let mut response = match resolve_rest(registry, request, head).await {
             Ok(response) => response,
             Err(err) => {
-                eprintln!("OCI request failed: {err:#}");
-                error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "UNKNOWN",
-                    "could not serve image",
-                )
+                eprintln!("REST request failed: {err:#}");
+                rest_error(StatusCode::INTERNAL_SERVER_ERROR, "could not serve request")
             }
+        };
+        if head {
+            *response.body_mut() = axum::body::Body::empty();
+        }
+        return response;
+    }
+
+    let mut response = match resolve(registry, request).await {
+        Ok(response) => response,
+        Err(err) => {
+            eprintln!("OCI request failed: {err:#}");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "UNKNOWN",
+                "could not serve image",
+            )
         }
     };
     response.headers_mut().insert(
@@ -301,6 +333,258 @@ async fn pull(State(registry): State<Arc<Registry>>, request: Request) -> Respon
         *response.body_mut() = axum::body::Body::empty();
     }
     response
+}
+
+#[derive(Serialize)]
+struct RestRefEntry {
+    ref_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    leaf_ref: Option<String>,
+    erofs_digest: String,
+    erofs_size: u64,
+    sigs: Vec<String>,
+}
+
+async fn resolve_rest(registry: Arc<Registry>, request: Request, head: bool) -> Result<Response> {
+    let path = request.uri().path().to_owned();
+    let query = request.uri().query().map(str::to_owned);
+
+    if path == "/refs" {
+        let prefix = match parse_query_param(query.as_deref(), "prefix") {
+            Ok(p) => p,
+            Err(e) => return Ok(rest_error(StatusCode::BAD_REQUEST, format!("{e:#}"))),
+        };
+        if let Some(ref p) = prefix {
+            if p.is_empty() {
+                return Ok(rest_error(StatusCode::BAD_REQUEST, "empty prefix"));
+            }
+            if let Err(e) = validate_ref_name(p) {
+                return Ok(rest_error(StatusCode::BAD_REQUEST, format!("{e:#}")));
+            }
+        }
+        let cas = registry.cas.clone();
+        let res = tokio::task::spawn_blocking(move || list_served_refs(&cas, prefix.as_deref()))
+            .await
+            .context("joining list_served_refs task")?;
+        return match res {
+            Ok(refs) => {
+                let body: Vec<RestRefEntry> = refs
+                    .into_iter()
+                    .map(|e| RestRefEntry {
+                        ref_name: e.ref_name,
+                        leaf_ref: e.leaf_ref,
+                        erofs_digest: hex::encode(e.erofs_digest),
+                        erofs_size: e.erofs_size,
+                        sigs: e.sidecars,
+                    })
+                    .collect();
+                let mut resp = Json(body).into_response();
+                resp.headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                Ok(resp)
+            }
+            Err(e) => Ok(rest_error(StatusCode::NOT_FOUND, format!("{e:#}"))),
+        };
+    }
+
+    if let Some(raw_ref) = path.strip_prefix("/refs/") {
+        let ref_name = match percent_decode(raw_ref)
+            .and_then(|name| validate_ref_name(&name).map(|_| name))
+        {
+            Ok(n) => n,
+            Err(e) => return Ok(rest_error(StatusCode::BAD_REQUEST, format!("{e:#}"))),
+        };
+        let cas = registry.cas.clone();
+        let res = tokio::task::spawn_blocking(move || -> Result<Option<_>> {
+            let store = CasStore::open_existing(&cas)?;
+            store.read_ref_bundle(&ref_name)
+        })
+        .await
+        .context("joining read_ref_bundle task")?;
+        return match res {
+            Ok(Some(bundle)) => {
+                let digest_hex = hex::encode(bundle.digest);
+                let mut resp = axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, BLOB)
+                    .header(header::CONTENT_LENGTH, bundle.erofs.len())
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .header(header::ETAG, format!("\"{digest_hex}\""))
+                    .header(X_CFS_DIGEST, &digest_hex);
+                for sc in &bundle.sidecars {
+                    let val = format!("{}:{}", sc.suffix, BASE64.encode(&sc.data));
+                    resp = resp.header(X_CFS_SIG, val);
+                }
+                let body = if head {
+                    axum::body::Body::empty()
+                } else {
+                    axum::body::Body::from(bundle.erofs)
+                };
+                Ok(resp.body(body)?)
+            }
+            Ok(None) => Ok(rest_error(StatusCode::NOT_FOUND, "composefs ref not found")),
+            Err(e) => Ok(rest_error(StatusCode::NOT_FOUND, format!("{e:#}"))),
+        };
+    }
+
+    if let Some(rest) = path.strip_prefix("/objects/") {
+        let (digest, shard, tail) = match parse_object_digest_path(rest) {
+            Ok(v) => v,
+            Err(e) => return Ok(rest_error(StatusCode::BAD_REQUEST, format!("{e:#}"))),
+        };
+        let digest_hex = format!("{shard}{tail}");
+        let cas = registry.cas.clone();
+        let cas_path = cas.join("objects").join(&shard).join(&tail);
+        let res = tokio::task::spawn_blocking(move || -> Result<Option<(File, u64)>> {
+            let store = match CasStore::open_existing(&cas) {
+                Ok(s) => s,
+                Err(_) => return Ok(None),
+            };
+            store.open_object_for_send(&digest)
+        })
+        .await
+        .context("joining open_object_for_send task")?;
+        return match res {
+            Ok(Some((file, size))) => {
+                if head {
+                    return Ok(axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, BLOB)
+                        .header(header::CONTENT_LENGTH, size)
+                        .header(header::ETAG, format!("\"{digest_hex}\""))
+                        .header(header::CACHE_CONTROL, IMMUTABLE_CACHE)
+                        .body(axum::body::Body::empty())?);
+                }
+                if cas_path.is_file() {
+                    let mut resp = ServeFile::new_with_mime(cas_path, &BLOB.parse()?)
+                        .oneshot(request)
+                        .await?
+                        .into_response();
+                    if resp.status().is_success() || resp.status() == StatusCode::NOT_MODIFIED {
+                        resp.headers_mut().insert(
+                            header::CACHE_CONTROL,
+                            HeaderValue::from_static(IMMUTABLE_CACHE),
+                        );
+                        resp.headers_mut()
+                            .insert(header::ETAG, HeaderValue::from_str(&format!("\"{digest_hex}\""))?);
+                    }
+                    return Ok(resp);
+                }
+                // Fallback for indexed (`--no-copy`) objects not materialized at objects/xx/<62-hex>.
+                let (tx, rx) = mpsc::channel::<io::Result<Vec<u8>>>(4);
+                tokio::task::spawn_blocking(move || {
+                    let mut file = file;
+                    let mut buf = vec![0u8; 64 * 1024];
+                    loop {
+                        match file.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if tx.blocking_send(Ok(buf[..n].to_vec())).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(e) => {
+                                let _ = tx.blocking_send(Err(e));
+                                break;
+                            }
+                        }
+                    }
+                });
+                let body =
+                    axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
+                Ok(axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, BLOB)
+                    .header(header::CONTENT_LENGTH, size)
+                    .header(header::ETAG, format!("\"{digest_hex}\""))
+                    .header(header::CACHE_CONTROL, IMMUTABLE_CACHE)
+                    .body(body)?)
+            }
+            Ok(None) => Ok(rest_error(StatusCode::NOT_FOUND, "object not found")),
+            Err(e) => Ok(rest_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))),
+        };
+    }
+
+    Ok(rest_error(StatusCode::NOT_FOUND, "not found"))
+}
+
+fn rest_error(status: StatusCode, message: impl Into<String>) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        message.into(),
+    )
+        .into_response()
+}
+
+fn parse_object_digest_path(rest: &str) -> Result<([u8; 32], String, String)> {
+    let (shard, tail) = rest
+        .split_once('/')
+        .with_context(|| format!("invalid object digest path {rest:?}"))?;
+    ensure!(
+        shard.len() == 2 && tail.len() == 62 && !tail.contains('/'),
+        "invalid object digest path {rest:?}"
+    );
+    let full = format!("{shard}{tail}");
+    ensure!(
+        is_valid_sha256_hex(&full),
+        "expected 64 lowercase hex chars, got {full:?}"
+    );
+    let raw = hex::decode(&full).context("decoding digest hex")?;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&raw);
+    Ok((out, shard.to_owned(), tail.to_owned()))
+}
+
+fn percent_decode(s: &str) -> Result<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            ensure!(i + 2 < bytes.len(), "truncated percent-encoding in {s:?}");
+            let hi = from_hex_nibble(bytes[i + 1])?;
+            let lo = from_hex_nibble(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).with_context(|| format!("percent-decoded value is not UTF-8: {s:?}"))
+}
+
+fn from_hex_nibble(b: u8) -> Result<u8> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => bail!("invalid hex digit {:?}", b as char),
+    }
+}
+
+fn parse_query_param(query: Option<&str>, key: &str) -> Result<Option<String>> {
+    let Some(q) = query else {
+        return Ok(None);
+    };
+    if q.is_empty() {
+        return Ok(None);
+    }
+    let mut found = None;
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair
+            .split_once('=')
+            .with_context(|| format!("malformed query parameter {pair:?}"))?;
+        if k == key {
+            found = Some(percent_decode(v)?);
+        }
+    }
+    Ok(found)
 }
 
 async fn resolve(registry: Arc<Registry>, mut request: Request) -> Result<Response> {

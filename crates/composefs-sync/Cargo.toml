@@ -2,7 +2,7 @@
 name = "composefs-sync"
 version = "0.1.0"
 edition = "2021"
-description = "Serverless, pure-Rust sync library for composefs EROFS images and CAS objects"
+description = "Serverless, pure-Rust 9P2000.L sync library for composefs EROFS images and CAS objects"
 license = "MIT"
 
 [features]
@@ -11,11 +11,13 @@ index = ["cfs-cas/index"]
 
 [dependencies]
 anyhow = { version = "1", default-features = false }
+cfs-9p = { path = "../cfs-9p" }
 cfs-cas = { path = "../cfs-cas", features = ["mount"] }
 cfs-sig = { path = "../cfs-sig" }
 fs-verity = { path = "../fs-verity", features = ["merkle", "ioctl"] }
 hex = "0.4"
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }
+tokio = { version = "1", features = ["io-util", "net", "rt", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
 base64 = { version = "0.22", features = ["std"] }

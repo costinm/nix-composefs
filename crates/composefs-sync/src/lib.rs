@@ -1,47 +1,77 @@
-//! Serverless, pure-Rust composefs image and CAS object synchronization.
+//! Serverless, pure-Rust `9P2000.L` composefs image and CAS object sync.
 //!
-//! Designed to run over SSH stdio or xinetd/`mesh-init` `Accept = true`
-//! stdin/stdout streams (or direct `unix://` / `tcp://` client connects) without
-//! retaining long-lived daemons.
+//! Runs pull-only over SSH stdio, `mesh-init` `Accept = true` stdin/stdout streams,
+//! Unix domain sockets, or raw TCP using [`cfs_9p`] pooled framing and [`cfs_cas::sync`]
+//! verification, locking, and atomic ref commits.
 
 #![forbid(unsafe_code)]
 
-pub mod proto;
-
 pub use cfs_cas::{
-    config, erofs, index, mount, native, sign, store, verify, PullOptions, SyncReport,
+    config, erofs, index, mount, native, sign, store, sync, verify, PullOptions, SyncReport,
 };
+pub use cfs_9p::{BufPool, Client9p, PooledBuf};
 
-use std::collections::{BTreeSet, HashSet};
-use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
-use std::net::TcpStream;
-use std::os::unix::net::UnixStream;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs::{self, File};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::{bail, ensure, Context, Result};
-
-use self::erofs::collect_objects;
-use self::proto::{
-    RemoteRefEntry, ERR_DENIED, ERR_INVALID, ERR_NOT_FOUND, ERR_VERIFY_FAILED, MAX_BATCH_DIGESTS,
-    MAX_CONTROL_FRAME, MAX_MISSING_DIGESTS, MSG_OBJ_MISSING, MSG_OBJ_START, MSG_STREAM_END,
-    REQ_BYE, REQ_GET_OBJECTS, REQ_GET_REF, REQ_LIST_REFS, REQ_PUT_OBJECTS, REQ_STAGE_REF,
-    RESP_ERROR, RESP_MISSING_OBJECTS, RESP_OK, RESP_REF_DATA, RESP_REF_LIST,
+use cfs_9p::proto::{
+    DIR_MODE_DEFAULT, DT_DIR, DT_REG, EACCES, EBADF, EINVAL, EIO, EISDIR, ENOENT, ENOTDIR,
+    FILE_MODE_DEFAULT, Qid,
 };
-use self::store::{validate_ref_name, CasStore, ObjectWriteMode, RefBundle};
+use cfs_9p::{Attr9p, Handler9p};
+use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::unix::pipe;
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+
+use self::store::{
+    parse_keyed_sig_suffix, validate_ref_name, CasStore, ObjectWriteMode, RefBundle, RefPayload,
+    Sidecar,
+};
+use self::sync::PullSession;
 use self::verify::VerifyConfig;
 
-/// Server configuration for `composefs-sync serve`.
+const MAX_IN_FLIGHT: usize = 16;
+const MULTI_PIPELINE: usize = 4;
+
+// Deterministic virtual QID path spaces (bits 60-63 namespace tags).
+const QID_ROOT: u64 = 1;
+const QID_IMAGES: u64 = 2;
+const QID_REFS_DIR: u64 = 3;
+const QID_OBJECTS_DIR: u64 = 4;
+
+fn hash_qid_path(prefix: u64, key: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (prefix << 60) | (h & ((1u64 << 60) - 1))
+}
+
+/// Minimal remote ref summary returned by `9P2000.L` `Treaddir` + `Tgetattr`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteRefEntry {
+    pub ref_name: String,
+    pub erofs_size: u64,
+    pub sidecars: Vec<String>,
+}
+
+/// Server configuration for `cfs serve` (pull-only `9P2000.L`).
 #[derive(Debug, Clone)]
 pub struct ServeOptions {
     pub cas: PathBuf,
-    pub read_only: bool,
     pub require_verity: bool,
     pub verify_existing: bool,
     pub unverified: bool,
-    /// Skip userspace `fsverity-sha256-12` hashing on incoming push objects and EROFS images
-    /// (authenticated regular-user mode without `--verify`).
     pub skip_hash: bool,
     pub verify: VerifyConfig,
 }
@@ -61,28 +91,13 @@ impl ServeOptions {
     }
 }
 
-/// Client configuration for `composefs-sync push`.
+/// Client configuration for reverse-pull `cfs push`.
 #[derive(Debug, Clone)]
 pub struct PushOptions {
     pub cas: PathBuf,
     pub image: String,
     pub dest_image: Option<String>,
     pub unverified: bool,
-}
-
-/// Stream one `CFSSYNC1` object payload into `store`, applying `mode`
-/// (optional digest verification and kernel `fs-verity`), and publish into `objects/xx/<62-hex>`.
-pub fn write_verified_object(
-    store: &CasStore,
-    expected: &[u8; 32],
-    size: u64,
-    encoding: u8,
-    reader: &mut impl Read,
-    mode: ObjectWriteMode,
-) -> Result<bool> {
-    store.write_verified_object_with(expected, mode, |writer| {
-        proto::recv_object_payload(reader, encoding, size, writer)
-    })
 }
 
 /// Transport target for `pull`, `push`, and `ls`.
@@ -205,17 +220,13 @@ fn parse_ssh_authority(spec: &str) -> Result<(String, Option<u16>)> {
     Ok((destination, port))
 }
 
-fn build_remote_serve_cmd(
-    remote_cmd: Option<&str>,
-    remote_allow_push: bool,
-    remote_unsigned: bool,
-) -> String {
+fn build_remote_serve_cmd(remote_cmd: Option<&str>, receive: bool, remote_unsigned: bool) -> String {
     if let Some(cmd) = remote_cmd {
         return cmd.to_owned();
     }
     let mut prog = String::from("cfs serve");
-    if remote_allow_push {
-        prog.push_str(" --allow-push");
+    if receive {
+        prog.push_str(" --receive");
     }
     if remote_unsigned {
         prog.push_str(" --unverified");
@@ -223,13 +234,960 @@ fn build_remote_serve_cmd(
     prog
 }
 
-fn connect_and_run<T>(
+// ---------------------------------------------------------------------------
+// Read-only CAS 9P2000.L Handler
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum VNode {
+    Root,
+    Images,
+    RefsDir { rel: String },
+    RefFile { rel: String },
+    SigFile { rel: String, suffix: String },
+    ObjectsDir,
+    ObjectShard([u8; 2]),
+    Object { digest: [u8; 32] },
+}
+
+impl VNode {
+    fn qid(&self) -> Qid {
+        match self {
+            Self::Root => Qid::dir(QID_ROOT),
+            Self::Images => Qid::dir(QID_IMAGES),
+            Self::RefsDir { rel } if rel.is_empty() => Qid::dir(QID_REFS_DIR),
+            Self::RefsDir { rel } => Qid::dir(hash_qid_path(5, rel.as_bytes())),
+            Self::RefFile { rel } => Qid::file(hash_qid_path(1, rel.as_bytes())),
+            Self::SigFile { rel, suffix } => {
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for b in rel.as_bytes().iter().chain(suffix.as_bytes().iter()) {
+                    h ^= u64::from(*b);
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                Qid::file((2u64 << 60) | (h & ((1u64 << 60) - 1)))
+            }
+            Self::ObjectsDir => Qid::dir(QID_OBJECTS_DIR),
+            Self::ObjectShard(s) => Qid::dir(hash_qid_path(3, s)),
+            Self::Object { digest } => Qid::file(hash_qid_path(4, digest)),
+        }
+    }
+
+    fn is_dir(&self) -> bool {
+        matches!(
+            self,
+            Self::Root
+                | Self::Images
+                | Self::RefsDir { .. }
+                | Self::ObjectsDir
+                | Self::ObjectShard(_)
+        )
+    }
+}
+
+fn split_sig_filename(name: &str) -> Option<(&str, &str)> {
+    // Expected: <ref>.<16-hex-key-id>.sig (suffix length = 1 + 16 + 4 = 21).
+    if name.len() <= 21 || !name.ends_with(".sig") {
+        return None;
+    }
+    let split = name.len() - 21;
+    let (base, suffix) = name.split_at(split);
+    parse_keyed_sig_suffix(suffix).map(|_| (base, suffix))
+}
+
+fn join_rel(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+enum OpenedBacking {
+    File { file: File, size: u64 },
+    Mem(Arc<[u8]>),
+}
+
+struct OpenedFid {
+    node: VNode,
+    backing: Option<OpenedBacking>,
+}
+
+/// Per-connection read-only `9P2000.L` handler over a composefs CAS directory.
+///
+/// Layout:
+/// - `/images/refs/...` — image refs (including nested subdirectories like `slots/101.cfs`)
+///   and detached signatures (`<ref>.<16-hex-key-id>.sig`)
+/// - `/objects/<xx>/<62-hex>` — content-addressed objects (read via `FileExt::read_at`)
+pub struct CasFs {
+    cas: PathBuf,
+    store: Option<CasStore>,
+    fids: HashMap<u32, OpenedFid>,
+}
+
+impl CasFs {
+    pub fn new(cas: PathBuf) -> Result<Self> {
+        let store = CasStore::open_existing(&cas).ok();
+        Ok(Self {
+            cas,
+            store,
+            fids: HashMap::new(),
+        })
+    }
+
+    fn ensure_store(&mut self) -> Result<&CasStore, u32> {
+        if self.store.is_none() {
+            self.store = CasStore::open_existing(&self.cas).ok();
+        }
+        self.store.as_ref().ok_or(ENOENT)
+    }
+
+    fn step_node(&self, cur: &VNode, name: &str) -> Result<VNode, u32> {
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            return Err(EINVAL);
+        }
+        match cur {
+            VNode::Root => match name {
+                "images" => Ok(VNode::Images),
+                "objects" => Ok(VNode::ObjectsDir),
+                _ => Err(ENOENT),
+            },
+            VNode::Images => match name {
+                "refs" => Ok(VNode::RefsDir { rel: String::new() }),
+                _ => Err(ENOENT),
+            },
+            VNode::RefsDir { rel } => {
+                let cand = join_rel(rel, name);
+                if let Some((base, suffix)) = split_sig_filename(&cand) {
+                    validate_ref_name(base).map_err(|_| EINVAL)?;
+                    return Ok(VNode::SigFile {
+                        rel: base.to_owned(),
+                        suffix: suffix.to_owned(),
+                    });
+                }
+                let fs_path = self.cas.join("images").join("refs").join(&cand);
+                if let Ok(meta) = fs::metadata(&fs_path) {
+                    if meta.is_dir() {
+                        return Ok(VNode::RefsDir { rel: cand });
+                    }
+                    validate_ref_name(&cand).map_err(|_| EINVAL)?;
+                    return Ok(VNode::RefFile { rel: cand });
+                }
+                Err(ENOENT)
+            }
+            VNode::ObjectsDir => {
+                let b = name.as_bytes();
+                if b.len() == 2
+                    && b.iter()
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+                {
+                    Ok(VNode::ObjectShard([b[0], b[1]]))
+                } else {
+                    Err(ENOENT)
+                }
+            }
+            VNode::ObjectShard(shard) => {
+                let b = name.as_bytes();
+                if b.len() == 62
+                    && b.iter()
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+                {
+                    let mut full = [0u8; 64];
+                    full[..2].copy_from_slice(shard);
+                    full[2..].copy_from_slice(b);
+                    let mut digest = [0u8; 32];
+                    hex::decode_to_slice(full, &mut digest).map_err(|_| EINVAL)?;
+                    Ok(VNode::Object { digest })
+                } else {
+                    Err(ENOENT)
+                }
+            }
+            VNode::RefFile { .. } | VNode::SigFile { .. } | VNode::Object { .. } => Err(ENOTDIR),
+        }
+    }
+
+    fn open_node(&mut self, node: &VNode) -> Result<Option<OpenedBacking>, u32> {
+        match node {
+            VNode::Root
+            | VNode::Images
+            | VNode::RefsDir { .. }
+            | VNode::ObjectsDir
+            | VNode::ObjectShard(_) => Ok(None),
+            VNode::RefFile { rel } => {
+                let store = self.ensure_store()?;
+                let bundle = store.read_ref_bundle(rel).map_err(|_| EIO)?.ok_or(ENOENT)?;
+                Ok(Some(OpenedBacking::Mem(Arc::from(bundle.erofs))))
+            }
+            VNode::SigFile { rel, suffix } => {
+                let store = self.ensure_store()?;
+                let bundle = store.read_ref_bundle(rel).map_err(|_| EIO)?.ok_or(ENOENT)?;
+                let sc = bundle
+                    .sidecars
+                    .into_iter()
+                    .find(|s| &s.suffix == suffix)
+                    .ok_or(ENOENT)?;
+                Ok(Some(OpenedBacking::Mem(Arc::from(sc.data))))
+            }
+            VNode::Object { digest } => {
+                let store = self.ensure_store()?;
+                let (file, size) = store
+                    .open_object_for_send(digest)
+                    .map_err(|_| EIO)?
+                    .ok_or(ENOENT)?;
+                Ok(Some(OpenedBacking::File { file, size }))
+            }
+        }
+    }
+
+    fn list_refs_dir(&self, rel: &str) -> Result<Vec<cfs_9p::proto::DirEntry>, u32> {
+        let dir_path = if rel.is_empty() {
+            self.cas.join("images").join("refs")
+        } else {
+            self.cas.join("images").join("refs").join(rel)
+        };
+        let rd = match fs::read_dir(&dir_path) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(_) => return Err(EIO),
+        };
+        let mut entries: BTreeMap<String, (u8, Qid)> = BTreeMap::new();
+        for item in rd {
+            let item = item.map_err(|_| EIO)?;
+            let name = match item.file_name().into_string() {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let meta = match fs::metadata(item.path()) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let child_rel = join_rel(rel, &name);
+            if meta.is_dir() {
+                entries.insert(name, (DT_DIR, VNode::RefsDir { rel: child_rel }.qid()));
+            } else if meta.is_file() {
+                if let Some((base, suffix)) = split_sig_filename(&child_rel) {
+                    if validate_ref_name(base).is_ok() {
+                        entries.insert(
+                            name,
+                            (
+                                DT_REG,
+                                VNode::SigFile {
+                                    rel: base.to_owned(),
+                                    suffix: suffix.to_owned(),
+                                }
+                                .qid(),
+                            ),
+                        );
+                    }
+                } else if validate_ref_name(&child_rel).is_ok() {
+                    entries.insert(name, (DT_REG, VNode::RefFile { rel: child_rel }.qid()));
+                }
+            }
+        }
+        Ok(entries
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, (typ, qid)))| cfs_9p::proto::DirEntry {
+                qid,
+                offset: (i + 1) as u64,
+                typ,
+                name,
+            })
+            .collect())
+    }
+}
+
+impl Handler9p for CasFs {
+    fn reset(&mut self) {
+        self.fids.clear();
+    }
+
+    fn attach(&mut self, fid: u32, _uname: &str, _aname: &str) -> Result<Qid, u32> {
+        let node = VNode::Root;
+        let qid = node.qid();
+        self.fids.insert(fid, OpenedFid { node, backing: None });
+        Ok(qid)
+    }
+
+    fn walk(&mut self, fid: u32, newfid: u32, names: &[&str]) -> Result<Vec<Qid>, u32> {
+        let mut cur = self.fids.get(&fid).ok_or(EBADF)?.node.clone();
+        let mut qids = Vec::with_capacity(names.len());
+        for name in names {
+            cur = self.step_node(&cur, name)?;
+            qids.push(cur.qid());
+        }
+        let backing = match &cur {
+            VNode::RefFile { .. } | VNode::SigFile { .. } | VNode::Object { .. } => {
+                self.open_node(&cur)?
+            }
+            _ => None,
+        };
+        self.fids.insert(newfid, OpenedFid { node: cur, backing });
+        Ok(qids)
+    }
+
+    fn lopen(&mut self, fid: u32, flags: u32) -> Result<(Qid, u32), u32> {
+        if (flags & 3) != 0 {
+            return Err(EACCES);
+        }
+        let (node, need_open) = {
+            let entry = self.fids.get(&fid).ok_or(EBADF)?;
+            (entry.node.clone(), entry.backing.is_none() && !entry.node.is_dir())
+        };
+        if need_open {
+            let backing = self.open_node(&node)?;
+            if let Some(entry) = self.fids.get_mut(&fid) {
+                entry.backing = backing;
+            }
+        }
+        Ok((node.qid(), 0))
+    }
+
+    fn getattr(&mut self, fid: u32, _req_mask: u64) -> Result<Attr9p, u32> {
+        let (node, known_size) = {
+            let entry = self.fids.get(&fid).ok_or(EBADF)?;
+            let sz = entry.backing.as_ref().map(|b| match b {
+                OpenedBacking::File { size, .. } => *size,
+                OpenedBacking::Mem(m) => m.len() as u64,
+            });
+            (entry.node.clone(), sz)
+        };
+        if node.is_dir() {
+            return Ok(Attr9p {
+                qid: node.qid(),
+                mode: DIR_MODE_DEFAULT,
+                size: 0,
+            });
+        }
+        let size = if let Some(sz) = known_size {
+            sz
+        } else {
+            match self.open_node(&node)? {
+                Some(OpenedBacking::File { size, .. }) => size,
+                Some(OpenedBacking::Mem(m)) => m.len() as u64,
+                None => 0,
+            }
+        };
+        Ok(Attr9p {
+            qid: node.qid(),
+            mode: FILE_MODE_DEFAULT,
+            size,
+        })
+    }
+
+    fn readdir(
+        &mut self,
+        fid: u32,
+        offset: u64,
+        _max_bytes: usize,
+    ) -> Result<Vec<cfs_9p::proto::DirEntry>, u32> {
+        let node = self.fids.get(&fid).ok_or(EBADF)?.node.clone();
+        let all = match node {
+            VNode::Root => vec![
+                cfs_9p::proto::DirEntry {
+                    qid: Qid::dir(QID_IMAGES),
+                    offset: 1,
+                    typ: DT_DIR,
+                    name: "images".into(),
+                },
+                cfs_9p::proto::DirEntry {
+                    qid: Qid::dir(QID_OBJECTS_DIR),
+                    offset: 2,
+                    typ: DT_DIR,
+                    name: "objects".into(),
+                },
+            ],
+            VNode::Images => vec![cfs_9p::proto::DirEntry {
+                qid: Qid::dir(QID_REFS_DIR),
+                offset: 1,
+                typ: DT_DIR,
+                name: "refs".into(),
+            }],
+            VNode::RefsDir { ref rel } => self.list_refs_dir(rel)?,
+            VNode::ObjectsDir | VNode::ObjectShard(_) => {
+                return Err(cfs_9p::proto::EOPNOTSUPP);
+            }
+            _ => return Err(ENOTDIR),
+        };
+        let slice = if (offset as usize) < all.len() {
+            all[offset as usize..].to_vec()
+        } else {
+            Vec::new()
+        };
+        Ok(slice)
+    }
+
+    fn read(
+        &mut self,
+        fid: u32,
+        offset: u64,
+        max_read: usize,
+        tag: u16,
+        pool: &BufPool,
+    ) -> Result<PooledBuf, u32> {
+        let (node, need_open) = {
+            let entry = self.fids.get(&fid).ok_or(EBADF)?;
+            if entry.node.is_dir() {
+                return Err(EISDIR);
+            }
+            (entry.node.clone(), entry.backing.is_none())
+        };
+        if need_open {
+            let backing = self.open_node(&node)?;
+            if let Some(entry) = self.fids.get_mut(&fid) {
+                entry.backing = backing;
+            }
+        }
+        let entry = self.fids.get(&fid).ok_or(EBADF)?;
+        match entry.backing.as_ref().ok_or(ENOENT)? {
+            OpenedBacking::Mem(mem) => {
+                let start = (offset as usize).min(mem.len());
+                let end = start.saturating_add(max_read).min(mem.len());
+                Ok(cfs_9p::proto::enc_rread_pooled(pool, tag, &mem[start..end]))
+            }
+            OpenedBacking::File { file, size } => {
+                if offset >= *size || max_read == 0 {
+                    return Ok(cfs_9p::proto::enc_rread_pooled(pool, tag, &[]));
+                }
+                let want = max_read.min((*size - offset) as usize);
+                cfs_9p::proto::enc_rread_with(pool, tag, want, |dst| file.read_at(dst, offset))
+                    .map_err(|_| EIO)
+            }
+        }
+    }
+
+    fn clunk(&mut self, fid: u32) -> Result<(), u32> {
+        self.fids.remove(&fid);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Async server entrypoints
+// ---------------------------------------------------------------------------
+
+/// Serve pull-only `9P2000.L` over standard input and standard output (`ssh` / `mesh-init`).
+pub fn serve_stdio(opts: ServeOptions) -> Result<()> {
+    sync::validate_write_policy(
+        opts.unverified,
+        opts.require_verity,
+        opts.skip_hash,
+        opts.verify.is_enabled(),
+    )?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let handler = CasFs::new(opts.cas)?;
+    rt.block_on(cfs_9p::serve_stdio(handler))
+}
+
+/// Serve one pull-only `9P2000.L` session over an async `stream`.
+pub async fn serve_stream<S>(stream: S, cas: PathBuf) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let handler = CasFs::new(cas)?;
+    cfs_9p::serve_stream(stream, handler).await
+}
+
+struct StdioIo {
+    stdin: tokio::io::Stdin,
+    stdout: tokio::io::Stdout,
+}
+
+impl AsyncRead for StdioIo {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stdin).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for StdioIo {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stdout).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stdout).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stdout).poll_shutdown(cx)
+    }
+}
+
+/// Receive a single image over reverse-pull `9P2000.L` on `stream` (sender serves `ScopedPushFs`).
+pub async fn serve_receive_stream<S>(stream: S, opts: &ServeOptions) -> Result<SyncReport>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    sync::validate_write_policy(
+        opts.unverified,
+        opts.require_verity,
+        opts.skip_hash,
+        opts.verify.is_enabled(),
+    )?;
+    let client = Arc::new(Client9p::connect_stream(stream).await?);
+    let refs = list_refs_async(&client, None).await?;
+    ensure!(
+        refs.len() == 1,
+        "reverse-pull receiver expects exactly 1 exposed ref, found {}",
+        refs.len()
+    );
+    let ref_name = refs[0].ref_name.clone();
+    let pull_opts = PullOptions {
+        cas: opts.cas.clone(),
+        image: ref_name,
+        dest_image: None,
+        native_dir: None,
+        require_verity: opts.require_verity,
+        verify_existing: opts.verify_existing,
+        unverified: opts.unverified,
+        skip_hash: opts.skip_hash,
+        verify: opts.verify.clone(),
+    };
+    pull_with_client(client, &pull_opts, None).await
+}
+
+/// Receive a single image over reverse-pull `9P2000.L` on stdin/stdout (`cfs serve --receive`).
+pub fn serve_receive_stdio(opts: ServeOptions) -> Result<SyncReport> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let res = rt.block_on(serve_receive_stream(
+        StdioIo {
+            stdin: tokio::io::stdin(),
+            stdout: tokio::io::stdout(),
+        },
+        &opts,
+    ));
+    // `tokio::io::stdin()` keeps a blocking `read(0, ...)` task alive until EOF;
+    // do not deadlock on runtime drop when exiting early (e.g. rejected signature).
+    rt.shutdown_background();
+    res
+}
+
+// Least-privilege 9P2000.L handler exposing only one image ref, its sidecars, and reachable objects.
+struct ScopedPushFs {
+    dest_parts: Vec<String>,
+    erofs: Arc<[u8]>,
+    sidecars: Vec<(String, Arc<[u8]>)>,
+    allowed_objects: HashSet<[u8; 32]>,
+    store: CasStore,
+    fids: HashMap<u32, OpenedFid>,
+    served_set: Arc<StdMutex<HashSet<[u8; 32]>>>,
+    bytes_served: Arc<AtomicU64>,
+}
+
+impl ScopedPushFs {
+    fn open_scoped(&self, node: &VNode) -> Result<Option<OpenedBacking>, u32> {
+        match node {
+            VNode::Root
+            | VNode::Images
+            | VNode::RefsDir { .. }
+            | VNode::ObjectsDir
+            | VNode::ObjectShard(_) => Ok(None),
+            VNode::RefFile { .. } => Ok(Some(OpenedBacking::Mem(Arc::clone(&self.erofs)))),
+            VNode::SigFile { suffix, .. } => self
+                .sidecars
+                .iter()
+                .find(|(s, _)| s == suffix)
+                .map(|(_, data)| Some(OpenedBacking::Mem(Arc::clone(data))))
+                .ok_or(ENOENT),
+            VNode::Object { digest } => {
+                if !self.allowed_objects.contains(digest) {
+                    return Err(ENOENT);
+                }
+                let (file, size) = self
+                    .store
+                    .open_object_for_send(digest)
+                    .map_err(|_| EIO)?
+                    .ok_or(ENOENT)?;
+                Ok(Some(OpenedBacking::File { file, size }))
+            }
+        }
+    }
+
+    fn dest_rel(&self) -> String {
+        self.dest_parts.join("/")
+    }
+
+    fn step_scoped(&self, cur: &VNode, name: &str) -> Result<VNode, u32> {
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            return Err(EINVAL);
+        }
+        match cur {
+            VNode::Root => match name {
+                "images" => Ok(VNode::Images),
+                "objects" => Ok(VNode::ObjectsDir),
+                _ => Err(ENOENT),
+            },
+            VNode::Images => match name {
+                "refs" => Ok(VNode::RefsDir { rel: String::new() }),
+                _ => Err(ENOENT),
+            },
+            VNode::RefsDir { rel } => {
+                let depth = if rel.is_empty() {
+                    0
+                } else {
+                    rel.split('/').count()
+                };
+                if depth + 1 < self.dest_parts.len() {
+                    if name == self.dest_parts[depth] {
+                        Ok(VNode::RefsDir {
+                            rel: join_rel(rel, name),
+                        })
+                    } else {
+                        Err(ENOENT)
+                    }
+                } else if depth + 1 == self.dest_parts.len() {
+                    let leaf = &self.dest_parts[depth];
+                    if name == leaf {
+                        Ok(VNode::RefFile {
+                            rel: self.dest_rel(),
+                        })
+                    } else if let Some((base, suffix)) = split_sig_filename(name) {
+                        if base == leaf && self.sidecars.iter().any(|(s, _)| s == suffix) {
+                            Ok(VNode::SigFile {
+                                rel: self.dest_rel(),
+                                suffix: suffix.to_owned(),
+                            })
+                        } else {
+                            Err(ENOENT)
+                        }
+                    } else {
+                        Err(ENOENT)
+                    }
+                } else {
+                    Err(ENOENT)
+                }
+            }
+            VNode::ObjectsDir => {
+                let b = name.as_bytes();
+                if b.len() == 2
+                    && b.iter()
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+                {
+                    Ok(VNode::ObjectShard([b[0], b[1]]))
+                } else {
+                    Err(ENOENT)
+                }
+            }
+            VNode::ObjectShard(shard) => {
+                let b = name.as_bytes();
+                if b.len() == 62
+                    && b.iter()
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+                {
+                    let mut full = [0u8; 64];
+                    full[..2].copy_from_slice(shard);
+                    full[2..].copy_from_slice(b);
+                    let mut digest = [0u8; 32];
+                    hex::decode_to_slice(full, &mut digest).map_err(|_| EINVAL)?;
+                    if !self.allowed_objects.contains(&digest) {
+                        return Err(ENOENT);
+                    }
+                    Ok(VNode::Object { digest })
+                } else {
+                    Err(ENOENT)
+                }
+            }
+            VNode::RefFile { .. } | VNode::SigFile { .. } | VNode::Object { .. } => Err(ENOTDIR),
+        }
+    }
+}
+
+impl Handler9p for ScopedPushFs {
+    fn reset(&mut self) {
+        self.fids.clear();
+    }
+
+    fn attach(&mut self, fid: u32, _uname: &str, _aname: &str) -> Result<Qid, u32> {
+        let node = VNode::Root;
+        let qid = node.qid();
+        self.fids.insert(fid, OpenedFid { node, backing: None });
+        Ok(qid)
+    }
+
+    fn walk(&mut self, fid: u32, newfid: u32, names: &[&str]) -> Result<Vec<Qid>, u32> {
+        let mut cur = self.fids.get(&fid).ok_or(EBADF)?.node.clone();
+        let mut qids = Vec::with_capacity(names.len());
+        for name in names {
+            cur = self.step_scoped(&cur, name)?;
+            qids.push(cur.qid());
+        }
+        let backing = match &cur {
+            VNode::RefFile { .. } | VNode::SigFile { .. } | VNode::Object { .. } => {
+                self.open_scoped(&cur)?
+            }
+            _ => None,
+        };
+        self.fids.insert(newfid, OpenedFid { node: cur, backing });
+        Ok(qids)
+    }
+
+    fn lopen(&mut self, fid: u32, flags: u32) -> Result<(Qid, u32), u32> {
+        if (flags & 3) != 0 {
+            return Err(EACCES);
+        }
+        let (node, need_open) = {
+            let entry = self.fids.get(&fid).ok_or(EBADF)?;
+            (entry.node.clone(), entry.backing.is_none() && !entry.node.is_dir())
+        };
+        if need_open {
+            let backing = self.open_scoped(&node)?;
+            if let Some(entry) = self.fids.get_mut(&fid) {
+                entry.backing = backing;
+            }
+        }
+        Ok((node.qid(), 0))
+    }
+
+    fn getattr(&mut self, fid: u32, _req_mask: u64) -> Result<Attr9p, u32> {
+        let entry = self.fids.get(&fid).ok_or(EBADF)?;
+        if entry.node.is_dir() {
+            return Ok(Attr9p {
+                qid: entry.node.qid(),
+                mode: DIR_MODE_DEFAULT,
+                size: 0,
+            });
+        }
+        let size = match entry.backing.as_ref() {
+            Some(OpenedBacking::File { size, .. }) => *size,
+            Some(OpenedBacking::Mem(m)) => m.len() as u64,
+            None => match self.open_scoped(&entry.node)? {
+                Some(OpenedBacking::File { size, .. }) => size,
+                Some(OpenedBacking::Mem(m)) => m.len() as u64,
+                None => 0,
+            },
+        };
+        Ok(Attr9p {
+            qid: entry.node.qid(),
+            mode: FILE_MODE_DEFAULT,
+            size,
+        })
+    }
+
+    fn readdir(
+        &mut self,
+        fid: u32,
+        offset: u64,
+        _max_bytes: usize,
+    ) -> Result<Vec<cfs_9p::proto::DirEntry>, u32> {
+        let node = self.fids.get(&fid).ok_or(EBADF)?.node.clone();
+        let all = match node {
+            VNode::Root => vec![
+                cfs_9p::proto::DirEntry {
+                    qid: Qid::dir(QID_IMAGES),
+                    offset: 1,
+                    typ: DT_DIR,
+                    name: "images".into(),
+                },
+                cfs_9p::proto::DirEntry {
+                    qid: Qid::dir(QID_OBJECTS_DIR),
+                    offset: 2,
+                    typ: DT_DIR,
+                    name: "objects".into(),
+                },
+            ],
+            VNode::Images => vec![cfs_9p::proto::DirEntry {
+                qid: Qid::dir(QID_REFS_DIR),
+                offset: 1,
+                typ: DT_DIR,
+                name: "refs".into(),
+            }],
+            VNode::RefsDir { ref rel } => {
+                let depth = if rel.is_empty() {
+                    0
+                } else {
+                    rel.split('/').count()
+                };
+                if depth + 1 < self.dest_parts.len() {
+                    let seg = &self.dest_parts[depth];
+                    vec![cfs_9p::proto::DirEntry {
+                        qid: VNode::RefsDir {
+                            rel: join_rel(rel, seg),
+                        }
+                        .qid(),
+                        offset: 1,
+                        typ: DT_DIR,
+                        name: seg.clone(),
+                    }]
+                } else if depth + 1 == self.dest_parts.len() {
+                    let leaf = &self.dest_parts[depth];
+                    let dest_rel = self.dest_rel();
+                    let mut out = vec![cfs_9p::proto::DirEntry {
+                        qid: VNode::RefFile {
+                            rel: dest_rel.clone(),
+                        }
+                        .qid(),
+                        offset: 1,
+                        typ: DT_REG,
+                        name: leaf.clone(),
+                    }];
+                    for (i, (suffix, _)) in self.sidecars.iter().enumerate() {
+                        out.push(cfs_9p::proto::DirEntry {
+                            qid: VNode::SigFile {
+                                rel: dest_rel.clone(),
+                                suffix: suffix.clone(),
+                            }
+                            .qid(),
+                            offset: (i + 2) as u64,
+                            typ: DT_REG,
+                            name: format!("{leaf}{suffix}"),
+                        });
+                    }
+                    out
+                } else {
+                    Vec::new()
+                }
+            }
+            VNode::ObjectsDir | VNode::ObjectShard(_) => {
+                return Err(cfs_9p::proto::EOPNOTSUPP);
+            }
+            _ => return Err(ENOTDIR),
+        };
+        Ok(if (offset as usize) < all.len() {
+            all[offset as usize..].to_vec()
+        } else {
+            Vec::new()
+        })
+    }
+
+    fn read(
+        &mut self,
+        fid: u32,
+        offset: u64,
+        max_read: usize,
+        tag: u16,
+        pool: &BufPool,
+    ) -> Result<PooledBuf, u32> {
+        let entry = self.fids.get(&fid).ok_or(EBADF)?;
+        if entry.node.is_dir() {
+            return Err(EISDIR);
+        }
+        let digest_opt = match &entry.node {
+            VNode::Object { digest } => Some(*digest),
+            _ => None,
+        };
+        match entry.backing.as_ref().ok_or(ENOENT)? {
+            OpenedBacking::Mem(mem) => {
+                let start = (offset as usize).min(mem.len());
+                let end = start.saturating_add(max_read).min(mem.len());
+                Ok(cfs_9p::proto::enc_rread_pooled(pool, tag, &mem[start..end]))
+            }
+            OpenedBacking::File { file, size } => {
+                if offset >= *size || max_read == 0 {
+                    return Ok(cfs_9p::proto::enc_rread_pooled(pool, tag, &[]));
+                }
+                let want = max_read.min((*size - offset) as usize);
+                let mut served = 0u64;
+                let frame = cfs_9p::proto::enc_rread_with(pool, tag, want, |dst| {
+                    let n = file.read_at(dst, offset)?;
+                    served = n as u64;
+                    Ok(n)
+                })
+                .map_err(|_| EIO)?;
+                if let Some(d) = digest_opt {
+                    if served > 0 {
+                        self.served_set
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(d);
+                        self.bytes_served.fetch_add(served, Ordering::Relaxed);
+                    }
+                }
+                Ok(frame)
+            }
+        }
+    }
+
+    fn clunk(&mut self, fid: u32) -> Result<(), u32> {
+        self.fids.remove(&fid);
+        Ok(())
+    }
+}
+
+/// Accept loop on an already-bound Unix domain socket listener.
+pub async fn serve_unix_listener(listener: tokio::net::UnixListener, cas: PathBuf) -> Result<()> {
+    cfs_9p::serve_unix_listener(listener, move || CasFs::new(cas.clone())).await
+}
+
+/// Accept loop on an already-bound TCP listener.
+pub async fn serve_tcp_listener(listener: tokio::net::TcpListener, cas: PathBuf) -> Result<()> {
+    cfs_9p::serve_tcp_listener(listener, move || CasFs::new(cas.clone())).await
+}
+
+// ---------------------------------------------------------------------------
+// Client transport adapter (SSH / mux / unix / tcp)
+// ---------------------------------------------------------------------------
+
+struct ChildIo {
+    stdin: pipe::Sender,
+    stdout: pipe::Receiver,
+}
+
+impl AsyncRead for ChildIo {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stdout).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ChildIo {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stdin).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stdin).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stdin).poll_shutdown(cx)
+    }
+}
+
+fn set_nonblock(fd: &OwnedFd) -> Result<()> {
+    let flags = fcntl_getfl(fd).context("fcntl F_GETFL")?;
+    fcntl_setfl(fd, flags | OFlags::NONBLOCK).context("fcntl F_SETFL O_NONBLOCK")?;
+    Ok(())
+}
+
+async fn spawn_target_child(
     target: &RemoteTarget,
-    remote_allow_push: bool,
+    receive: bool,
     remote_unsigned: bool,
-    f: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<T>,
-) -> Result<T> {
-    match target {
+) -> Result<Option<(ChildIo, Child, String)>> {
+    let (mut cmd, label) = match target {
         RemoteTarget::Ssh {
             destination,
             port,
@@ -237,25 +1195,17 @@ fn connect_and_run<T>(
             ssh_cmd,
         } => {
             let remote_prog =
-                build_remote_serve_cmd(remote_cmd.as_deref(), remote_allow_push, remote_unsigned);
+                build_remote_serve_cmd(remote_cmd.as_deref(), receive, remote_unsigned);
             let raw_cmd = ssh_cmd.as_deref().unwrap_or("ssh");
-            let words = crate::config::split_words(raw_cmd);
+            let words = config::split_words(raw_cmd);
             ensure!(!words.is_empty(), "empty --ssh command");
             let mut cmd = Command::new(&words[0]);
             cmd.args(&words[1..]);
             if let Some(p) = port {
                 cmd.arg("-p").arg(p.to_string());
             }
-            cmd.arg("--")
-                .arg(destination)
-                .arg(&remote_prog)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit());
-            let child = cmd
-                .spawn()
-                .with_context(|| format!("spawning {} to {destination}", words[0]))?;
-            run_child_stdio(child, f, &words[0])
+            cmd.arg("--").arg(destination).arg(&remote_prog);
+            (cmd, words[0].clone())
         }
         RemoteTarget::Mux {
             path,
@@ -263,135 +1213,471 @@ fn connect_and_run<T>(
             mesh_cmd,
         } => {
             let remote_prog =
-                build_remote_serve_cmd(remote_cmd.as_deref(), remote_allow_push, remote_unsigned);
+                build_remote_serve_cmd(remote_cmd.as_deref(), receive, remote_unsigned);
             let raw_cmd = mesh_cmd.as_deref().unwrap_or("mesh");
-            let words = crate::config::split_words(raw_cmd);
+            let words = config::split_words(raw_cmd);
             ensure!(!words.is_empty(), "empty mesh command");
             let mux_uri = format!("mux://{}", path.display());
             let mut cmd = Command::new(&words[0]);
-            cmd.args(&words[1..])
-                .arg(&mux_uri)
-                .arg(&remote_prog)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit());
-            let child = cmd
-                .spawn()
-                .with_context(|| format!("spawning {} for {mux_uri}", words[0]))?;
-            run_child_stdio(child, f, &words[0])
+            cmd.args(&words[1..]).arg(&mux_uri).arg(&remote_prog);
+            (cmd, words[0].clone())
         }
-        RemoteTarget::Unix(path) => {
-            let stream = UnixStream::connect(path)
-                .with_context(|| format!("connecting to unix socket {:?}", path))?;
-            let writer_stream = stream
-                .try_clone()
-                .context("cloning unix stream for writing")?;
-            let mut r = BufReader::new(stream);
-            let mut w = BufWriter::new(writer_stream);
-            f(&mut r, &mut w)
-        }
-        RemoteTarget::Tcp(addr) => {
-            let stream = TcpStream::connect(addr)
-                .with_context(|| format!("connecting to tcp address {addr:?}"))?;
-            let _ = stream.set_nodelay(true);
-            let writer_stream = stream
-                .try_clone()
-                .context("cloning tcp stream for writing")?;
-            let mut r = BufReader::new(stream);
-            let mut w = BufWriter::new(writer_stream);
-            f(&mut r, &mut w)
-        }
+        RemoteTarget::Unix(_) | RemoteTarget::Tcp(_) => return Ok(None),
+    };
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawning {label}"))?;
+    let stdin_fd: OwnedFd = child.stdin.take().context("child stdin")?.into();
+    let stdout_fd: OwnedFd = child.stdout.take().context("child stdout")?.into();
+    set_nonblock(&stdin_fd)?;
+    set_nonblock(&stdout_fd)?;
+    let stdin = pipe::Sender::from_owned_fd(stdin_fd).context("wrapping child stdin")?;
+    let stdout = pipe::Receiver::from_owned_fd(stdout_fd).context("wrapping child stdout")?;
+    Ok(Some((ChildIo { stdin, stdout }, child, label)))
+}
+
+async fn connect_target(
+    target: &RemoteTarget,
+    remote_unsigned: bool,
+) -> Result<(Arc<Client9p>, Option<(Child, String)>)> {
+    if let Some((io, child, label)) = spawn_target_child(target, false, remote_unsigned).await? {
+        let client = Client9p::connect_stream(io).await?;
+        return Ok((Arc::new(client), Some((child, label))));
+    }
+    match target {
+        RemoteTarget::Unix(path) => Ok((cfs_9p::connect_unix(path).await?, None)),
+        RemoteTarget::Tcp(addr) => Ok((cfs_9p::connect_tcp(addr).await?, None)),
+        RemoteTarget::Ssh { .. } | RemoteTarget::Mux { .. } => unreachable!(),
     }
 }
 
-fn run_child_stdio<T>(
-    mut child: std::process::Child,
-    f: impl FnOnce(&mut dyn Read, &mut dyn Write) -> Result<T>,
-    label: &str,
-) -> Result<T> {
-    let stdin = child.stdin.take().expect("piped stdin");
-    let stdout = child.stdout.take().expect("piped stdout");
-    let res = {
-        let mut r = BufReader::new(stdout);
-        let mut w = BufWriter::new(stdin);
-        f(&mut r, &mut w)
+/// Push a single image ref by inverting roles: this process serves a scoped read-only
+/// `9P2000.L` view of the ref + its reachable objects while the remote `cfs serve --receive`
+/// drives the pull, verification, and atomic commit.
+pub fn push(target: &RemoteTarget, opts: &PushOptions) -> Result<SyncReport> {
+    let _ = AtomicUsize::new(0);
+    validate_ref_name(&opts.image)?;
+    let dest_ref = opts.dest_image.as_deref().unwrap_or(&opts.image);
+    validate_ref_name(dest_ref)?;
+
+    let store = CasStore::open_existing(&opts.cas)?;
+    let bundle = store
+        .read_ref_bundle(&opts.image)?
+        .with_context(|| format!("composefs ref {:?} not found in {:?}", opts.image, opts.cas))?;
+    let required = erofs::collect_objects(&bundle.erofs)?;
+    let erofs_digest = hex::encode(bundle.digest);
+    let sidecars_transferred = bundle.sidecars.len();
+
+    let served_set = Arc::new(StdMutex::new(HashSet::new()));
+    let bytes_served = Arc::new(AtomicU64::new(0));
+    let fs = ScopedPushFs {
+        dest_parts: dest_ref.split('/').map(str::to_owned).collect(),
+        erofs: Arc::from(bundle.erofs),
+        sidecars: bundle
+            .sidecars
+            .into_iter()
+            .map(|sc| (sc.suffix, Arc::from(sc.data)))
+            .collect(),
+        allowed_objects: required.iter().copied().collect(),
+        store,
+        fids: HashMap::new(),
+        served_set: Arc::clone(&served_set),
+        bytes_served: Arc::clone(&bytes_served),
     };
-    let status = child
-        .wait()
-        .with_context(|| format!("waiting for {label} exit"))?;
-    match res {
-        Ok(val) => {
+
+    with_runtime(async move {
+        let res = if let Some((io, mut child, label)) =
+            spawn_target_child(target, true, opts.unverified).await?
+        {
+            let serve_res = cfs_9p::serve_stream(io, fs).await;
+            let status = child
+                .wait()
+                .with_context(|| format!("waiting for {label} exit"))?;
+            serve_res?;
             ensure!(status.success(), "{label} failed with {status}");
-            Ok(val)
+            Ok(())
+        } else {
+            match target {
+                RemoteTarget::Unix(path) => {
+                    let stream = tokio::net::UnixStream::connect(path)
+                        .await
+                        .with_context(|| format!("connecting 9P Unix socket {path:?}"))?;
+                    cfs_9p::serve_stream(stream, fs).await
+                }
+                RemoteTarget::Tcp(addr) => {
+                    let stream = tokio::net::TcpStream::connect(addr)
+                        .await
+                        .with_context(|| format!("connecting 9P TCP to {addr}"))?;
+                    let _ = stream.set_nodelay(true);
+                    cfs_9p::serve_stream(stream, fs).await
+                }
+                RemoteTarget::Ssh { .. } | RemoteTarget::Mux { .. } => unreachable!(),
+            }
+        };
+        res?;
+        let objects_transferred = served_set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        let bytes_transferred = bytes_served.load(Ordering::Relaxed);
+        Ok(SyncReport {
+            ref_name: dest_ref.to_owned(),
+            erofs_digest,
+            objects_required: required.len(),
+            objects_transferred,
+            bytes_transferred,
+            sidecars_transferred,
+        })
+    })
+}
+
+fn finish_child(client: Arc<Client9p>, child: Option<(Child, String)>, ok: bool) -> Result<()> {
+    drop(client);
+    if let Some((mut ch, label)) = child {
+        let status = ch
+            .wait()
+            .with_context(|| format!("waiting for {label} exit"))?;
+        if ok {
+            ensure!(status.success(), "{label} failed with {status}");
         }
-        Err(err) => {
-            if !status.success() {
-                Err(err).with_context(|| format!("{label} exited with {status}"))
-            } else {
-                Err(err)
+    }
+    Ok(())
+}
+
+fn with_runtime<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(f)
+}
+
+async fn walk_list_refs_recursive(
+    client: &Client9p,
+    segments: &[String],
+    prefix: Option<&str>,
+    out_files: &mut Vec<(String, u64)>,
+    sigs_by_ref: &mut HashMap<String, Vec<String>>,
+) -> Result<()> {
+    let mut path = Vec::with_capacity(2 + segments.len());
+    path.push("images");
+    path.push("refs");
+    for s in segments {
+        path.push(s.as_str());
+    }
+    let fid = client.walk_open(&path).await?;
+    let entries = client.readdir_all(fid).await?;
+    client.clunk(fid).await;
+
+    for ent in entries {
+        let rel = if segments.is_empty() {
+            ent.name.clone()
+        } else {
+            format!("{}/{}", segments.join("/"), ent.name)
+        };
+        if ent.typ == DT_DIR {
+            let mut next = segments.to_vec();
+            next.push(ent.name);
+            Box::pin(walk_list_refs_recursive(
+                client,
+                &next,
+                prefix,
+                out_files,
+                sigs_by_ref,
+            ))
+            .await?;
+        } else if let Some((base, suffix)) = split_sig_filename(&rel) {
+            sigs_by_ref
+                .entry(base.to_owned())
+                .or_default()
+                .push(suffix.to_owned());
+        } else if prefix.is_none_or(|p| rel.starts_with(p)) {
+            let mut file_path = Vec::with_capacity(3 + segments.len());
+            file_path.push("images");
+            file_path.push("refs");
+            for s in segments {
+                file_path.push(s.as_str());
+            }
+            file_path.push(ent.name.as_str());
+            let (_, size) = client.stat_path(&file_path).await?;
+            out_files.push((rel, size));
+        }
+    }
+    Ok(())
+}
+
+async fn list_refs_async(
+    client: &Client9p,
+    prefix: Option<&str>,
+) -> Result<Vec<RemoteRefEntry>> {
+    let mut files = Vec::new();
+    let mut sigs_by_ref = HashMap::new();
+    walk_list_refs_recursive(client, &[], prefix, &mut files, &mut sigs_by_ref).await?;
+    let mut out: Vec<RemoteRefEntry> = files
+        .into_iter()
+        .map(|(ref_name, erofs_size)| {
+            let mut sidecars = sigs_by_ref.remove(&ref_name).unwrap_or_default();
+            sidecars.sort();
+            RemoteRefEntry {
+                ref_name,
+                erofs_size,
+                sidecars,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.ref_name.cmp(&b.ref_name));
+    Ok(out)
+}
+
+async fn fetch_ref_bundle_async(
+    client: &Client9p,
+    ref_name: &str,
+    verify_digest: bool,
+) -> Result<RefBundle> {
+    validate_ref_name(ref_name)?;
+    let parts: Vec<&str> = ref_name.split('/').collect();
+    let parent_parts = &parts[..parts.len() - 1];
+    let leaf = parts[parts.len() - 1];
+
+    // List only the parent directory containing `ref_name` to find detached `.sig` sidecars.
+    let mut dir_path = Vec::with_capacity(2 + parent_parts.len());
+    dir_path.push("images");
+    dir_path.push("refs");
+    dir_path.extend_from_slice(parent_parts);
+    let dfid = client.walk_open(&dir_path).await?;
+    let entries = client.readdir_all(dfid).await?;
+    client.clunk(dfid).await;
+
+    let mut sig_names = Vec::new();
+    for ent in entries {
+        if ent.typ != DT_DIR {
+            if let Some((base, suffix)) = split_sig_filename(&ent.name) {
+                if base == leaf {
+                    let suffix = suffix.to_owned();
+                    sig_names.push((ent.name, suffix));
+                }
             }
         }
     }
-}
+    sig_names.sort_by(|a, b| a.1.cmp(&b.1));
 
-fn recv_ref_bundle(
-    mut r: impl Read,
-    mut w: impl Write,
-    image: &str,
-    verify_digest: bool,
-) -> Result<RefBundle> {
-    let req = proto::encode_get_ref(image)?;
-    proto::write_frame(&mut w, REQ_GET_REF, &req)?;
-    w.flush()?;
+    let mut ref_path = dir_path.clone();
+    ref_path.push(leaf);
+    let erofs = client.read_all(&ref_path).await?;
 
-    match proto::read_frame(&mut r, MAX_CONTROL_FRAME)? {
-        Some((RESP_REF_DATA, payload)) => {
-            RefBundle::from_payload_with_verify(proto::decode_ref_data(&payload)?, verify_digest)
-        }
-        Some((RESP_ERROR, payload)) => {
-            let (code, msg) = proto::decode_error(&payload)?;
-            bail!("remote error ({code}): {msg}");
-        }
-        Some((other, _)) => bail!("unexpected response frame 0x{other:02x} to REQ_GET_REF"),
-        None => bail!("unexpected EOF waiting for RESP_REF_DATA"),
+    let mut sidecars = Vec::with_capacity(sig_names.len());
+    for (fname, suffix) in sig_names {
+        let mut sc_path = dir_path.clone();
+        sc_path.push(fname.as_str());
+        let data = client.read_all(&sc_path).await?;
+        sidecars.push(Sidecar { suffix, data });
     }
+    let erofs_digest = fs_verity::compute_verity_sha256(&erofs);
+    RefBundle::from_payload_with_verify(
+        RefPayload {
+            erofs_digest,
+            erofs,
+            sidecars,
+        },
+        verify_digest,
+    )
 }
 
-/// List available composefs refs on a remote `cfs-sync serve` peer.
+enum PulledObject {
+    Single {
+        digest: [u8; 32],
+        data: PooledBuf,
+    },
+    Multi {
+        digest: [u8; 32],
+        first: PooledBuf,
+        chunk_rx: mpsc::Receiver<Result<PooledBuf>>,
+    },
+}
+
+async fn pull_with_client(
+    client: Arc<Client9p>,
+    opts: &PullOptions,
+    expected_digest: Option<[u8; 32]>,
+) -> Result<SyncReport> {
+    let write_mode = opts.write_mode();
+    let verify_erofs = write_mode.verify_digest() || expected_digest.is_some();
+    let dest_ref = opts.dest_image.as_deref().unwrap_or(&opts.image);
+    let bundle = fetch_ref_bundle_async(&client, &opts.image, verify_erofs).await?;
+    let mut session = PullSession::begin_with_dest(opts, dest_ref, bundle, expected_digest)?;
+    let missing: Arc<[[u8; 32]]> = Arc::from(session.missing().to_vec());
+
+    let (obj_tx, mut obj_rx) = mpsc::channel::<PulledObject>(MAX_IN_FLIGHT);
+    let writer_handle = tokio::task::spawn_blocking(move || -> Result<SyncReport> {
+        while let Some(item) = obj_rx.blocking_recv() {
+            match item {
+                PulledObject::Single { digest, data } => {
+                    session.write_object_with(&digest, |w| {
+                        w.write_all(data.as_slice())?;
+                        Ok(())
+                    })?;
+                }
+                PulledObject::Multi {
+                    digest,
+                    first,
+                    mut chunk_rx,
+                } => {
+                    session.write_object_with(&digest, |w| {
+                        w.write_all(first.as_slice())?;
+                        drop(first);
+                        while let Some(res) = chunk_rx.blocking_recv() {
+                            let chunk = res?;
+                            w.write_all(chunk.as_slice())?;
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+        }
+        session.commit()
+    });
+
+    let cursor = Arc::new(AtomicUsize::new(0));
+    let worker_count = MAX_IN_FLIGHT.min(missing.len());
+    let mut workers = JoinSet::new();
+    for _ in 0..worker_count {
+        let client = Arc::clone(&client);
+        let missing = Arc::clone(&missing);
+        let cursor = Arc::clone(&cursor);
+        let obj_tx = obj_tx.clone();
+        workers.spawn(async move {
+            loop {
+                let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                if idx >= missing.len() {
+                    break;
+                }
+                let digest = missing[idx];
+                let mut hex_buf = [0u8; 64];
+                hex::encode_to_slice(digest, &mut hex_buf).expect("64-byte hex");
+                let hex_str = std::str::from_utf8(&hex_buf).expect("ascii hex");
+                let fid = client
+                    .walk_open(&["objects", &hex_str[..2], &hex_str[2..]])
+                    .await
+                    .with_context(|| format!("9P open object {hex_str}"))?;
+                let max_io = client.max_io();
+                let first = match client.read_range(fid, 0, max_io).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        client.clunk(fid).await;
+                        return Err(e).with_context(|| format!("9P read object {hex_str}"));
+                    }
+                };
+                if first.len() < max_io as usize {
+                    client.clunk(fid).await;
+                    if obj_tx
+                        .send(PulledObject::Single {
+                            digest,
+                            data: first,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                } else {
+                    let (chunk_tx, chunk_rx) = mpsc::channel::<Result<PooledBuf>>(MULTI_PIPELINE);
+                    if obj_tx
+                        .send(PulledObject::Multi {
+                            digest,
+                            first,
+                            chunk_rx,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        client.clunk(fid).await;
+                        break;
+                    }
+                    let mut next_off = u64::from(max_io);
+                    let mut inflight = VecDeque::with_capacity(MULTI_PIPELINE);
+                    for _ in 0..MULTI_PIPELINE {
+                        inflight.push_back(client.start_read_range(fid, next_off, max_io).await?);
+                        next_off += u64::from(max_io);
+                    }
+                    while let Some(rx) = inflight.pop_front() {
+                        let res = rx
+                            .await
+                            .context("9P response channel closed")
+                            .and_then(|inner| inner.and_then(Client9p::decode_rread));
+                        match res {
+                            Ok(chunk) if chunk.is_empty() => break,
+                            Ok(chunk) => {
+                                let is_short = chunk.len() < max_io as usize;
+                                if chunk_tx.send(Ok(chunk)).await.is_err() {
+                                    break;
+                                }
+                                if is_short {
+                                    break;
+                                }
+                                inflight.push_back(
+                                    client.start_read_range(fid, next_off, max_io).await?,
+                                );
+                                next_off += u64::from(max_io);
+                            }
+                            Err(e) => {
+                                let _ = chunk_tx.send(Err(e)).await;
+                                break;
+                            }
+                        }
+                    }
+                    drop(inflight);
+                    client.clunk(fid).await;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+    }
+    drop(obj_tx);
+
+    let mut worker_err = None;
+    while let Some(res) = workers.join_next().await {
+        match res.context("joining 9P worker")? {
+            Ok(()) => {}
+            Err(e) if worker_err.is_none() => worker_err = Some(e),
+            Err(_) => {}
+        }
+    }
+    if let Some(err) = worker_err {
+        workers.abort_all();
+        let _ = writer_handle.await;
+        return Err(err);
+    }
+    writer_handle.await.context("joining 9P writer thread")?
+}
+
+// ---------------------------------------------------------------------------
+// Public synchronous client API
+// ---------------------------------------------------------------------------
+
+/// List available composefs refs on a remote `9P2000.L` `cfs serve` peer (minimal listing).
 pub fn list_refs(target: &RemoteTarget, prefix: Option<&str>) -> Result<Vec<RemoteRefEntry>> {
     if let Some(p) = prefix {
         ensure!(!p.is_empty(), "ref prefix cannot be empty");
         validate_ref_name(p)?;
     }
-    let req_payload = proto::encode_list_refs_req(prefix)?;
-    connect_and_run(target, false, false, |mut r, mut w| {
-        let _neg = proto::client_handshake(&mut r, &mut w)?;
-        proto::write_frame(&mut w, REQ_LIST_REFS, &req_payload)?;
-        w.flush()?;
-        let list = match proto::read_frame(&mut r, MAX_CONTROL_FRAME)? {
-            Some((RESP_REF_LIST, payload)) => proto::decode_ref_list(&payload)?,
-            Some((RESP_ERROR, payload)) => {
-                let (code, msg) = proto::decode_error(&payload)?;
-                bail!("remote error ({code}): {msg}");
-            }
-            Some((other, _)) => bail!("unexpected response frame 0x{other:02x} to REQ_LIST_REFS"),
-            None => bail!("unexpected EOF waiting for RESP_REF_LIST"),
-        };
-        let _ = proto::write_frame(&mut w, REQ_BYE, &[]);
-        let _ = w.flush();
-        Ok(list)
+    with_runtime(async move {
+        let (client, child) = connect_target(target, false).await?;
+        let res = list_refs_async(&client, prefix).await;
+        finish_child(client, child, res.is_ok())?;
+        res
     })
 }
 
 /// Fetch ONLY the EROFS image + sidecars from `target` without pulling objects or mutating CAS.
 pub fn fetch_ref_bundle(target: &RemoteTarget, image: &str) -> Result<RefBundle> {
     validate_ref_name(image)?;
-    connect_and_run(target, false, false, |mut r, mut w| {
-        let _neg = proto::client_handshake(&mut r, &mut w)?;
-        let bundle = recv_ref_bundle(&mut r, &mut w, image, true)?;
-        let _ = proto::write_frame(&mut w, REQ_BYE, &[]);
-        let _ = w.flush();
-        Ok(bundle)
+    with_runtime(async move {
+        let (client, child) = connect_target(target, false).await?;
+        let res = fetch_ref_bundle_async(&client, image, true).await;
+        finish_child(client, child, res.is_ok())?;
+        res
     })
 }
 
@@ -430,612 +1716,22 @@ fn pull_with_expected(
     opts: &PullOptions,
     expected_digest: Option<[u8; 32]>,
 ) -> Result<SyncReport> {
-    ensure!(
-        !(opts.unverified && opts.require_verity),
-        "--unverified and --require-verity cannot be used together"
-    );
-    ensure!(
-        !(opts.skip_hash && (opts.require_verity || opts.verify.is_enabled())),
-        "skip_hash cannot be combined with require_verity or signature verification"
-    );
-    let write_mode = opts.write_mode();
-    let verify_erofs = write_mode.verify_digest() || expected_digest.is_some();
+    sync::validate_write_policy(
+        opts.unverified,
+        opts.require_verity,
+        opts.skip_hash,
+        opts.verify.is_enabled(),
+    )?;
     validate_ref_name(&opts.image)?;
     let dest_ref = opts.dest_image.as_deref().unwrap_or(&opts.image);
     validate_ref_name(dest_ref)?;
 
-    connect_and_run(target, false, false, |mut r, mut w| {
-        let _neg = proto::client_handshake(&mut r, &mut w)?;
-        let bundle = recv_ref_bundle(&mut r, &mut w, &opts.image, verify_erofs)?;
-
-        if let Some(expected) = expected_digest {
-            ensure!(
-                bundle.digest == expected,
-                "EROFS digest mismatch across builders: expected {}, got {}",
-                hex::encode(expected),
-                hex::encode(bundle.digest)
-            );
-        }
-
-        if opts.verify.is_enabled() {
-            verify::verify_bundle(&opts.verify, &bundle)?;
-        }
-
-        let store = CasStore::open_or_create(&opts.cas)?;
-        let _cas_lock = store.lock_shared()?;
-
-        let (objects_required, objects_transferred, bytes_transferred) =
-            if let Some(raw_native_dir) = &opts.native_dir {
-                let native_root = native::validate_basedir_path(raw_native_dir)?;
-                let native_root_fd = rustix::fs::open(
-                    &native_root,
-                    rustix::fs::OFlags::RDONLY
-                        | rustix::fs::OFlags::DIRECTORY
-                        | rustix::fs::OFlags::CLOEXEC,
-                    rustix::fs::Mode::empty(),
-                )
-                .with_context(|| format!("opening native directory {:?}", native_root))?;
-                let plan = native::NativePlan::from_erofs(&bundle.erofs)?;
-                let missing = native::prepare_native_objects(
-                    &store,
-                    &native_root,
-                    &native_root_fd,
-                    &plan,
-                    opts.require_verity,
-                    opts.verify_existing,
-                    opts.unverified,
-                )?;
-                let (transferred, bytes) = fetch_missing_object_batches(
-                    &mut r,
-                    &mut w,
-                    &missing,
-                    |digest, size, encoding, reader| {
-                        let target = plan
-                            .targets_by_digest
-                            .get(digest)
-                            .context("server sent digest absent from native plan")?;
-                        native::write_verified_native_object_with(
-                            &native_root_fd,
-                            target,
-                            digest,
-                            write_mode,
-                            |writer| proto::recv_object_payload(reader, encoding, size, writer),
-                        )
-                    },
-                )?;
-                native::finalize_native_pull(
-                    &store,
-                    &native_root,
-                    &native_root_fd,
-                    &plan,
-                    opts.unverified,
-                )?;
-                store.commit_ref_native(dest_ref, &bundle, write_mode)?;
-                (plan.required.len(), transferred, bytes)
-            } else {
-                let required = collect_objects(&bundle.erofs)?;
-                let missing = store.find_missing_objects(
-                    &required,
-                    opts.require_verity,
-                    opts.verify_existing,
-                    opts.unverified,
-                )?;
-                let (transferred, bytes) = fetch_missing_object_batches(
-                    &mut r,
-                    &mut w,
-                    &missing,
-                    |digest, size, encoding, reader| {
-                        write_verified_object(
-                            &store,
-                            digest,
-                            size,
-                            encoding,
-                            reader,
-                            write_mode,
-                        )
-                        .map(|_| ())
-                    },
-                )?;
-                store.commit_ref_and_sidecars(dest_ref, &bundle, write_mode)?;
-                (required.len(), transferred, bytes)
-            };
-
-        let _ = proto::write_frame(&mut w, REQ_BYE, &[]);
-        let _ = w.flush();
-
-        Ok(SyncReport {
-            ref_name: dest_ref.to_owned(),
-            erofs_digest: hex::encode(bundle.digest),
-            objects_required,
-            objects_transferred,
-            bytes_transferred,
-            sidecars_transferred: bundle.sidecars.len(),
-        })
+    with_runtime(async move {
+        let (client, child) = connect_target(target, false).await?;
+        let res = pull_with_client(Arc::clone(&client), opts, expected_digest).await;
+        finish_child(client, child, res.is_ok())?;
+        res
     })
-}
-
-fn fetch_missing_object_batches<R: Read, W: Write>(
-    r: &mut R,
-    w: &mut W,
-    missing: &[[u8; 32]],
-    mut write_object: impl FnMut(&[u8; 32], u64, u8, &mut R) -> Result<()>,
-) -> Result<(usize, u64)> {
-    let mut objects_transferred = 0usize;
-    let mut bytes_transferred = 0u64;
-
-    for batch in missing.chunks(MAX_BATCH_DIGESTS) {
-        let req = proto::encode_digest_list(batch, MAX_BATCH_DIGESTS)?;
-        proto::write_frame(w, REQ_GET_OBJECTS, &req)?;
-        w.flush()?;
-
-        let wanted: HashSet<[u8; 32]> = batch.iter().copied().collect();
-        let mut received: HashSet<[u8; 32]> = HashSet::with_capacity(batch.len());
-
-        loop {
-            match proto::read_frame(r, MAX_CONTROL_FRAME)? {
-                Some((MSG_STREAM_END, p)) => {
-                    ensure!(p.is_empty(), "non-empty MSG_STREAM_END frame");
-                    break;
-                }
-                Some((MSG_OBJ_START, p)) => {
-                    let (digest, size, encoding) = proto::decode_obj_start(&p)?;
-                    ensure!(
-                        wanted.contains(&digest),
-                        "server sent unrequested object {}",
-                        hex::encode(digest)
-                    );
-                    ensure!(
-                        received.insert(digest),
-                        "server sent duplicate object {}",
-                        hex::encode(digest)
-                    );
-                    write_object(&digest, size, encoding, r)?;
-                    objects_transferred += 1;
-                    bytes_transferred += size;
-                }
-                Some((MSG_OBJ_MISSING, p)) => {
-                    let digest = proto::decode_obj_missing(&p)?;
-                    bail!(
-                        "source CAS is missing required object {}",
-                        hex::encode(digest)
-                    );
-                }
-                Some((RESP_ERROR, p)) => {
-                    let (code, msg) = proto::decode_error(&p)?;
-                    bail!("remote error ({code}): {msg}");
-                }
-                Some((other, _)) => {
-                    bail!("unexpected frame 0x{other:02x} in object stream");
-                }
-                None => bail!("unexpected EOF waiting for MSG_STREAM_END"),
-            }
-        }
-
-        ensure!(
-            received.len() == wanted.len(),
-            "server ended stream with {} objects missing from batch",
-            wanted.len() - received.len()
-        );
-    }
-
-    Ok((objects_transferred, bytes_transferred))
-}
-
-/// Push a local composefs image ref, its sidecars, and missing CAS objects to `target`.
-pub fn push(target: &RemoteTarget, opts: &PushOptions) -> Result<SyncReport> {
-    validate_ref_name(&opts.image)?;
-    let dest_ref = opts.dest_image.as_deref().unwrap_or(&opts.image);
-    validate_ref_name(dest_ref)?;
-
-    let store = CasStore::open_existing(&opts.cas)?;
-    let bundle = store
-        .read_ref_bundle(&opts.image)?
-        .with_context(|| format!("composefs ref {:?} not found in {:?}", opts.image, opts.cas))?;
-    let required = collect_objects(&bundle.erofs)?;
-    let erofs_digest = hex::encode(bundle.digest);
-    let sidecars_transferred = bundle.sidecars.len();
-    let stage_payload = proto::encode_stage_ref(dest_ref, &bundle.into_payload())?;
-
-    connect_and_run(target, true, opts.unverified, |mut r, mut w| {
-        let neg = proto::client_handshake(&mut r, &mut w)?;
-        ensure!(!neg.read_only, "remote composefs-sync server is read-only");
-
-        proto::write_frame(&mut w, REQ_STAGE_REF, &stage_payload)?;
-        w.flush()?;
-
-        let missing = match proto::read_frame(&mut r, MAX_CONTROL_FRAME)? {
-            Some((RESP_MISSING_OBJECTS, p)) => {
-                proto::decode_digest_list(&p, MAX_MISSING_DIGESTS)?
-            }
-            Some((RESP_ERROR, p)) => {
-                let (code, msg) = proto::decode_error(&p)?;
-                bail!("remote error ({code}): {msg}");
-            }
-            Some((other, _)) => bail!("unexpected response frame 0x{other:02x} to REQ_STAGE_REF"),
-            None => bail!("unexpected EOF waiting for RESP_MISSING_OBJECTS"),
-        };
-
-        proto::write_frame(&mut w, REQ_PUT_OBJECTS, &[])?;
-        let mut wire_bytes = 0u64;
-        for digest in &missing {
-            let (mut file, size) = store.open_object_for_send(digest)?.with_context(|| {
-                format!(
-                    "local CAS is missing object {} needed for push",
-                    hex::encode(digest)
-                )
-            })?;
-            wire_bytes += proto::send_object_stream(&mut w, digest, &mut file, size)?;
-        }
-        proto::write_frame(&mut w, MSG_STREAM_END, &[])?;
-        w.flush()?;
-
-        match proto::read_frame(&mut r, MAX_CONTROL_FRAME)? {
-            Some((RESP_OK, p)) => {
-                let (objs, _bytes) = proto::decode_ok(&p)?;
-                ensure!(
-                    objs == missing.len() as u64,
-                    "server acknowledged {objs} objects, expected {}",
-                    missing.len()
-                );
-            }
-            Some((RESP_ERROR, p)) => {
-                let (code, msg) = proto::decode_error(&p)?;
-                bail!("remote error ({code}): {msg}");
-            }
-            Some((other, _)) => bail!("unexpected response frame 0x{other:02x} to REQ_PUT_OBJECTS"),
-            None => bail!("unexpected EOF waiting for RESP_OK"),
-        }
-
-        let _ = proto::write_frame(&mut w, REQ_BYE, &[]);
-        let _ = w.flush();
-
-        Ok(SyncReport {
-            ref_name: dest_ref.to_owned(),
-            erofs_digest,
-            objects_required: required.len(),
-            objects_transferred: missing.len(),
-            bytes_transferred: wire_bytes,
-            sidecars_transferred,
-        })
-    })
-}
-
-/// Serve `CFSSYNC1` over standard input and standard output (`ssh` stdio mode).
-pub fn serve_stdio(opts: ServeOptions) -> Result<()> {
-    let stdin = std::io::stdin().lock();
-    let stdout = std::io::stdout().lock();
-    serve_stream(BufReader::new(stdin), BufWriter::new(stdout), &opts)
-}
-
-struct StagedPush {
-    ref_name: String,
-    bundle: RefBundle,
-    required: BTreeSet<[u8; 32]>,
-    missing_set: HashSet<[u8; 32]>,
-    _repo_lock: File,
-}
-
-/// Handle one `CFSSYNC1` protocol session over `r` and `w`.
-pub fn serve_stream(
-    mut r: impl Read,
-    mut w: impl Write,
-    opts: &ServeOptions,
-) -> Result<()> {
-    ensure!(
-        !(opts.unverified && opts.require_verity),
-        "--unverified and --require-verity cannot be used together"
-    );
-    ensure!(
-        !(opts.skip_hash && (opts.require_verity || opts.verify.is_enabled())),
-        "skip_hash cannot be combined with require_verity or signature verification"
-    );
-    let write_mode = opts.write_mode();
-    let _neg = proto::server_handshake(&mut r, &mut w, opts.read_only)?;
-    let mut staged: Option<StagedPush> = None;
-
-    while let Some((kind, payload)) = proto::read_frame(&mut r, MAX_CONTROL_FRAME)? {
-        match kind {
-            REQ_BYE => {
-                ensure!(payload.is_empty(), "non-empty REQ_BYE frame");
-                break;
-            }
-            REQ_GET_REF => {
-                let ref_name = match proto::decode_get_ref(&payload)
-                    .and_then(|name| validate_ref_name(&name).map(|_| name))
-                {
-                    Ok(name) => name,
-                    Err(e) => {
-                        proto::write_error(&mut w, ERR_INVALID, &format!("{e:#}"))?;
-                        continue;
-                    }
-                };
-                let store = match CasStore::open_existing(&opts.cas) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        proto::write_error(&mut w, ERR_NOT_FOUND, &format!("{e:#}"))?;
-                        continue;
-                    }
-                };
-                match store.read_ref_bundle(&ref_name) {
-                    Ok(Some(bundle)) => {
-                        let resp = proto::encode_ref_data(&bundle.into_payload())?;
-                        proto::write_frame(&mut w, RESP_REF_DATA, &resp)?;
-                        w.flush()?;
-                    }
-                    Ok(None) => {
-                        proto::write_error(
-                            &mut w,
-                            ERR_NOT_FOUND,
-                            &format!("composefs ref {ref_name:?} not found"),
-                        )?;
-                    }
-                    Err(e) => {
-                        proto::write_error(&mut w, ERR_INVALID, &format!("{e:#}"))?;
-                    }
-                }
-            }
-            REQ_LIST_REFS => {
-                let prefix = match proto::decode_list_refs_req(&payload) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        proto::write_error(&mut w, ERR_INVALID, &format!("{e:#}"))?;
-                        continue;
-                    }
-                };
-                if let Some(ref p) = prefix {
-                    if let Err(e) = validate_ref_name(p) {
-                        proto::write_error(&mut w, ERR_INVALID, &format!("{e:#}"))?;
-                        continue;
-                    }
-                }
-                let entries: Vec<RemoteRefEntry> = match CasStore::open_existing(&opts.cas) {
-                    Ok(store) => {
-                        let _lock = store.lock_shared()?;
-                        let refs = store.list_refs(prefix.as_deref())?;
-                        refs.into_iter()
-                            .filter_map(|e| {
-                                let (erofs_digest, erofs_size) =
-                                    match (e.erofs_digest, e.erofs_size) {
-                                        (Some(d), Some(s)) => (d, s),
-                                        _ => return None,
-                                    };
-                                let leaf_ref = (e.leaf_ref != e.ref_name).then_some(e.leaf_ref);
-                                Some(RemoteRefEntry {
-                                    ref_name: e.ref_name,
-                                    leaf_ref,
-                                    erofs_digest,
-                                    erofs_size,
-                                    sidecars: e.sidecars,
-                                })
-                            })
-                            .collect()
-                    }
-                    Err(e) => {
-                        proto::write_error(&mut w, ERR_NOT_FOUND, &format!("{e:#}"))?;
-                        continue;
-                    }
-                };
-                let resp = proto::encode_ref_list(&entries)?;
-                proto::write_frame(&mut w, RESP_REF_LIST, &resp)?;
-                w.flush()?;
-            }
-            REQ_GET_OBJECTS => {
-                let digests = match proto::decode_digest_list(&payload, MAX_BATCH_DIGESTS) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        proto::write_error(&mut w, ERR_INVALID, &format!("{e:#}"))?;
-                        continue;
-                    }
-                };
-                let store = CasStore::open_existing(&opts.cas).ok();
-                for digest in digests {
-                    let opened = match &store {
-                        Some(s) => s.open_object_for_send(&digest)?,
-                        None => None,
-                    };
-                    match opened {
-                        Some((mut file, size)) => {
-                            proto::send_object_stream(&mut w, &digest, &mut file, size)?;
-                        }
-                        None => {
-                            proto::write_frame(&mut w, MSG_OBJ_MISSING, &digest)?;
-                        }
-                    }
-                }
-                proto::write_frame(&mut w, MSG_STREAM_END, &[])?;
-                w.flush()?;
-            }
-            REQ_STAGE_REF => {
-                if opts.read_only {
-                    proto::write_error(&mut w, ERR_DENIED, "server is read-only")?;
-                    continue;
-                }
-                let (ref_name, ref_payload) = match proto::decode_stage_ref(&payload) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        proto::write_error(&mut w, ERR_INVALID, &format!("{e:#}"))?;
-                        continue;
-                    }
-                };
-                if let Err(e) = validate_ref_name(&ref_name) {
-                    proto::write_error(&mut w, ERR_INVALID, &format!("{e:#}"))?;
-                    continue;
-                }
-                let bundle = match RefBundle::from_payload_with_verify(
-                    ref_payload,
-                    write_mode.verify_digest(),
-                ) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        proto::write_error(&mut w, ERR_VERIFY_FAILED, &format!("{e:#}"))?;
-                        continue;
-                    }
-                };
-                if opts.verify.is_enabled() {
-                    if let Err(e) = verify::verify_bundle(&opts.verify, &bundle) {
-                        proto::write_error(&mut w, ERR_VERIFY_FAILED, &format!("{e:#}"))?;
-                        continue;
-                    }
-                }
-                let required = match collect_objects(&bundle.erofs) {
-                    Ok(reqs) => reqs,
-                    Err(e) => {
-                        proto::write_error(&mut w, ERR_INVALID, &format!("{e:#}"))?;
-                        continue;
-                    }
-                };
-                let store = CasStore::open_or_create(&opts.cas)?;
-                let repo_lock = store.lock_shared()?;
-                let missing = match store.find_missing_objects(
-                    &required,
-                    opts.require_verity,
-                    opts.verify_existing,
-                    opts.unverified,
-                ) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        proto::write_error(&mut w, ERR_VERIFY_FAILED, &format!("{e:#}"))?;
-                        continue;
-                    }
-                };
-                let resp = proto::encode_digest_list(&missing, MAX_MISSING_DIGESTS)?;
-                let missing_set = missing.into_iter().collect();
-                staged = Some(StagedPush {
-                    ref_name,
-                    bundle,
-                    required,
-                    missing_set,
-                    _repo_lock: repo_lock,
-                });
-                proto::write_frame(&mut w, RESP_MISSING_OBJECTS, &resp)?;
-                w.flush()?;
-            }
-            REQ_PUT_OBJECTS => {
-                if opts.read_only {
-                    proto::write_error(&mut w, ERR_DENIED, "server is read-only")?;
-                    bail!("client sent REQ_PUT_OBJECTS to read-only server");
-                }
-                if !payload.is_empty() {
-                    proto::write_error(&mut w, ERR_INVALID, "non-empty REQ_PUT_OBJECTS payload")?;
-                    bail!("non-empty REQ_PUT_OBJECTS payload");
-                }
-                let Some(stage) = staged.take() else {
-                    proto::write_error(
-                        &mut w,
-                        ERR_INVALID,
-                        "REQ_PUT_OBJECTS without REQ_STAGE_REF",
-                    )?;
-                    bail!("REQ_PUT_OBJECTS without REQ_STAGE_REF");
-                };
-                let store = CasStore::open_or_create(&opts.cas)?;
-                let mut received: HashSet<[u8; 32]> =
-                    HashSet::with_capacity(stage.missing_set.len());
-                let mut objs_count = 0u64;
-                let mut bytes_count = 0u64;
-
-                loop {
-                    match proto::read_frame(&mut r, MAX_CONTROL_FRAME)? {
-                        Some((MSG_STREAM_END, p)) => {
-                            if !p.is_empty() {
-                                proto::write_error(
-                                    &mut w,
-                                    ERR_INVALID,
-                                    "non-empty MSG_STREAM_END",
-                                )?;
-                                bail!("non-empty MSG_STREAM_END");
-                            }
-                            break;
-                        }
-                        Some((MSG_OBJ_START, p)) => {
-                            let (digest, size, encoding) = match proto::decode_obj_start(&p) {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    proto::write_error(&mut w, ERR_INVALID, &format!("{e:#}"))?;
-                                    return Err(e);
-                                }
-                            };
-                            if !stage.missing_set.contains(&digest) || !received.insert(digest) {
-                                let msg = format!(
-                                    "unexpected or duplicate object {} in PUT_OBJECTS",
-                                    hex::encode(digest)
-                                );
-                                proto::write_error(&mut w, ERR_INVALID, &msg)?;
-                                bail!(msg);
-                            }
-                            if let Err(e) = write_verified_object(
-                                &store,
-                                &digest,
-                                size,
-                                encoding,
-                                &mut r,
-                                write_mode,
-                            ) {
-                                proto::write_error(
-                                    &mut w,
-                                    ERR_VERIFY_FAILED,
-                                    &format!("{e:#}"),
-                                )?;
-                                return Err(e);
-                            }
-                            objs_count += 1;
-                            bytes_count += size;
-                        }
-                        Some((other, _)) => {
-                            let msg =
-                                format!("unexpected frame 0x{other:02x} in PUT_OBJECTS stream");
-                            proto::write_error(&mut w, ERR_INVALID, &msg)?;
-                            bail!(msg);
-                        }
-                        None => bail!("unexpected EOF during PUT_OBJECTS"),
-                    }
-                }
-
-                let still_missing = match store.find_missing_objects(
-                    &stage.required,
-                    opts.require_verity,
-                    false,
-                    opts.unverified,
-                ) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        proto::write_error(&mut w, ERR_VERIFY_FAILED, &format!("{e:#}"))?;
-                        return Err(e);
-                    }
-                };
-                if !still_missing.is_empty() {
-                    proto::write_error(
-                        &mut w,
-                        ERR_INVALID,
-                        &format!(
-                            "{} required objects still missing after PUT_OBJECTS",
-                            still_missing.len()
-                        ),
-                    )?;
-                    continue;
-                }
-                if let Err(e) = store.commit_ref_and_sidecars(
-                    &stage.ref_name,
-                    &stage.bundle,
-                    write_mode,
-                ) {
-                    proto::write_error(&mut w, ERR_VERIFY_FAILED, &format!("{e:#}"))?;
-                    return Err(e);
-                }
-                drop(stage);
-                proto::write_frame(&mut w, RESP_OK, &proto::encode_ok(objs_count, bytes_count))?;
-                w.flush()?;
-            }
-            other => {
-                proto::write_error(
-                    &mut w,
-                    ERR_INVALID,
-                    &format!("unsupported request opcode 0x{other:02x}"),
-                )?;
-            }
-        }
-    }
-    let _ = w.flush();
-    Ok(())
 }
 
 /// Parse a CLI target spec (`HOST/REF`, `HOST:REF`, `ssh://HOST/REF`, `tcp://HOST:PORT/REF`,
@@ -1073,7 +1769,9 @@ pub fn split_target_spec(
         if let Some((host, ref_part)) = spec.split_once(':') {
             let looks_like_host_port = ref_part
                 .split_once('/')
-                .is_some_and(|(port, _)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+                .is_some_and(|(port, _)| {
+                    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+                });
             if !host.is_empty()
                 && !host.contains('/')
                 && !ref_part.is_empty()
@@ -1157,18 +1855,16 @@ mod tests {
 
     #[test]
     fn build_remote_serve_cmd_is_minimal() {
-        let cmd = build_remote_serve_cmd(None, false, false);
-        assert_eq!(cmd, "cfs serve");
-        assert!(!cmd.contains("--stdio"));
-        assert!(!cmd.contains("--cas"));
-
-        let push = build_remote_serve_cmd(None, true, true);
-        assert_eq!(push, "cfs serve --allow-push --unverified");
-
+        assert_eq!(build_remote_serve_cmd(None, false, false), "cfs serve");
+        assert!(!build_remote_serve_cmd(None, false, false).contains("--stdio"));
+        assert!(!build_remote_serve_cmd(None, false, false).contains("--cas"));
+        assert_eq!(build_remote_serve_cmd(None, false, true), "cfs serve --unverified");
+        assert_eq!(build_remote_serve_cmd(None, true, false), "cfs serve --receive");
         assert_eq!(
-            build_remote_serve_cmd(Some("custom-serve"), true, true),
-            "custom-serve"
+            build_remote_serve_cmd(None, true, true),
+            "cfs serve --receive --unverified"
         );
+        assert_eq!(build_remote_serve_cmd(Some("custom-serve"), true, true), "custom-serve");
     }
 
     #[test]

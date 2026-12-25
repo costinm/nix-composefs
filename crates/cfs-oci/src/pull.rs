@@ -19,12 +19,11 @@ use tar::Archive;
 use tempfile::NamedTempFile;
 
 use cfs_cas::config::{env_string, normalize_ref_name};
-use cfs_cas::erofs::collect_objects;
-use cfs_cas::native;
 use cfs_cas::store::{
-    is_valid_sidecar_suffix, validate_ref_name, CasStore, RefBundle, Sidecar, MAX_CONTROL_FRAME,
+    is_valid_sidecar_suffix, validate_ref_name, RefBundle, Sidecar, MAX_CONTROL_FRAME,
     MAX_SIDECARS, MAX_SIDECAR_SIZE,
 };
+use cfs_cas::sync::PullSession;
 use cfs_cas::verify::verify_bundle;
 use cfs_cas::{PullOptions, SyncReport};
 use fs_verity::{
@@ -233,7 +232,6 @@ pub fn pull_oci_with_expected(
         !(opts.skip_hash && (opts.require_verity || opts.verify.is_enabled())),
         "skip_hash cannot be combined with require_verity or signature verification"
     );
-    let write_mode = opts.write_mode();
     let (raw_ref, tag) = split_image_tag(&opts.image);
     validate_ref_name(raw_ref)?;
     validate_oci_tag(tag)?;
@@ -291,149 +289,36 @@ pub fn pull_oci_with_expected(
     })?;
     let dest_ref = dest_ref.as_str();
 
-    if let Some(expected) = expected_digest {
-        ensure!(
-            bundle.digest == expected,
-            "EROFS digest mismatch across builders: expected {}, got {}",
-            hex::encode(expected),
-            hex::encode(bundle.digest)
-        );
+    let mut session = PullSession::begin_with_dest(opts, dest_ref, bundle, expected_digest)?;
+    let mut missing: HashSet<[u8; 32]> = session.missing().iter().copied().collect();
+
+    if !missing.is_empty() {
+        for layer in &all_layers {
+            if missing.is_empty() {
+                break;
+            }
+            let blob = fetch_verified_layer_blob(
+                &src,
+                &repo_used,
+                layer,
+                &mut blob_cache,
+                &mut token_cache,
+            )?;
+            let _ = extract_missing_objects(blob, &layer.media_type, &mut missing, |digest, r| {
+                session.write_object_from_reader(digest, r).map(|_| ())
+            })?;
+        }
     }
 
-    if opts.verify.is_enabled() {
-        verify_bundle(&opts.verify, &bundle)?;
-    }
+    ensure!(
+        missing.is_empty(),
+        "OCI image {}:{} is missing {} required CAS objects",
+        repo_used,
+        tag,
+        missing.len()
+    );
 
-    let store = CasStore::open_or_create(&opts.cas)?;
-    let _cas_lock = store.lock_shared()?;
-
-    let mut objects_transferred = 0usize;
-    let mut bytes_transferred = 0u64;
-
-    let objects_required = if let Some(raw_native_dir) = &opts.native_dir {
-        let native_root = native::validate_basedir_path(raw_native_dir)?;
-        let native_root_fd = rustix::fs::open(
-            &native_root,
-            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )
-        .with_context(|| format!("opening native directory {:?}", native_root))?;
-        let plan = native::NativePlan::from_erofs(&bundle.erofs)?;
-        let missing_vec = native::prepare_native_objects(
-            &store,
-            &native_root,
-            &native_root_fd,
-            &plan,
-            opts.require_verity,
-            opts.verify_existing,
-            opts.unverified,
-        )?;
-        let mut missing: HashSet<[u8; 32]> = missing_vec.into_iter().collect();
-
-        if !missing.is_empty() {
-            for layer in &all_layers {
-                if missing.is_empty() {
-                    break;
-                }
-                let blob = fetch_verified_layer_blob(
-                    &src,
-                    &repo_used,
-                    layer,
-                    &mut blob_cache,
-                    &mut token_cache,
-                )?;
-                let (count, bytes) =
-                    extract_missing_objects(blob, &layer.media_type, &mut missing, |digest, r| {
-                        let target = plan
-                            .targets_by_digest
-                            .get(digest)
-                            .context("missing native target for digest")?;
-                        native::write_verified_native_object_with(
-                            &native_root_fd,
-                            target,
-                            digest,
-                            write_mode,
-                            |w| {
-                                io::copy(r, w)?;
-                                Ok(())
-                            },
-                        )
-                    })?;
-                objects_transferred += count;
-                bytes_transferred += bytes;
-            }
-        }
-
-        ensure!(
-            missing.is_empty(),
-            "OCI image {}:{} is missing {} required CAS objects",
-            repo_used,
-            tag,
-            missing.len()
-        );
-
-        native::finalize_native_pull(
-            &store,
-            &native_root,
-            &native_root_fd,
-            &plan,
-            opts.unverified,
-        )?;
-        store.commit_ref_native(dest_ref, &bundle, write_mode)?;
-        plan.required.len()
-    } else {
-        let required = collect_objects(&bundle.erofs)?;
-        let missing_vec = store.find_missing_objects(
-            &required,
-            opts.require_verity,
-            opts.verify_existing,
-            opts.unverified,
-        )?;
-        let mut missing: HashSet<[u8; 32]> = missing_vec.into_iter().collect();
-
-        if !missing.is_empty() {
-            for layer in &all_layers {
-                if missing.is_empty() {
-                    break;
-                }
-                let blob = fetch_verified_layer_blob(
-                    &src,
-                    &repo_used,
-                    layer,
-                    &mut blob_cache,
-                    &mut token_cache,
-                )?;
-                let (count, bytes) =
-                    extract_missing_objects(blob, &layer.media_type, &mut missing, |digest, r| {
-                        store
-                            .write_verified_object_from_reader(digest, r, write_mode)
-                            .map(|_| ())
-                    })?;
-                objects_transferred += count;
-                bytes_transferred += bytes;
-            }
-        }
-
-        ensure!(
-            missing.is_empty(),
-            "OCI image {}:{} is missing {} required CAS objects",
-            repo_used,
-            tag,
-            missing.len()
-        );
-
-        store.commit_ref_and_sidecars(dest_ref, &bundle, write_mode)?;
-        required.len()
-    };
-
-    Ok(SyncReport {
-        ref_name: dest_ref.to_owned(),
-        erofs_digest: hex::encode(bundle.digest),
-        objects_required,
-        objects_transferred,
-        bytes_transferred,
-        sidecars_transferred: bundle.sidecars.len(),
-    })
+    session.commit()
 }
 
 /// Fetch ONLY the EROFS image + sidecars from an OCI remote (for multi-builder verification).

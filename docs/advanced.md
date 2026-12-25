@@ -1,6 +1,6 @@
 # Advanced Usage & Reference
 
-Companion to [flow.md](flow.md).
+Companion to [flow.md](flow.md) and [protocol.md](protocol.md).
 
 ## Trust Roots & Verification
 
@@ -27,11 +27,11 @@ Companion to [flow.md](flow.md).
 | `commit <TARGET>` | Zero-copy in-place hardlink + `fs-verity` into CAS (same FS) |
 | `checkout [--pull] <IMAGE> [<DEST>]` | Plain directory extraction: 1-arg defaults to `/opt/<app>` (root/writable `/opt`) or `$HOME/opt/<app>`; 2-arg uses `<DEST>` |
 | `export <IMAGE> <DEST>` | Copy/CoW independent writable files out of CAS |
-| `ls [REMOTE] [PREFIX]`, `info <REF>`, `diff <A> <B>` | Inspect local or remote refs, image metadata, and filesystem deltas |
+| `ls [REMOTE] [PREFIX]`, `info <REF>`, `diff <A> <B>` | Inspect local or remote refs (minimal name/size/sigs for remote), image metadata, and filesystem deltas |
 | `gc [--dry-run]` | Collect unreferenced objects while keeping refs, locks, and `st_nlink > 1` hardlinks |
-| `serve` | Serve refs and objects on stdin/stdout (SSH or socket-activated; read-only by default) |
+| `serve [--receive]` | Serve refs and objects read-only on stdin/stdout (`9P2000.L`, SSH or socket-activated; `--receive` accepts one reverse-pull push; see [protocol.md](protocol.md)) |
 | `pull [--next] <REMOTE/REF>` | Pull ref + missing objects, verify `.<key-id>.sig`, seal `fs-verity` |
-| `push <REMOTE/REF>` | Push ref + missing objects to a peer started with `--allow-push` |
+| `push <REMOTE/REF>` | Push ref + missing objects via reverse-pull `9P2000.L` (`cfs serve --receive` on target) |
 | `keygen [DIR]` | Generate Ed25519 signing keypair (`image_key.raw` + `image_key.pub`), export `<cas>/trust/<key-id>`, and print `key_id` |
 | `sign <REF>` | Sign image with Ed25519 and/or RSA X.509 keys (`<ref>.<key-id>.sig`); auto-generates keypair + `<cas>/trust/<key-id>` on first sign |
 | `verify <REF>` | Verify image detached signature against `/run/trust/cfs` or `<cas>/trust` |
@@ -111,7 +111,7 @@ cfs diff <REF_A> <REF_B> [--json]
 
 ## OCI Serving & Pulling (`cfs-oci`)
 
-`cfs-oci serve` speaks HTTP/1.1 GET/HEAD on stdin/stdout by default (`Accept=yes` socket activation) at `/v2/composefs/<ref>` and `/v2/cfs/<ref>`. Pass `--listen 127.0.0.1:15031` only for ad-hoc local testing.
+`cfs-oci serve` speaks HTTP/1.1 GET/HEAD on stdin/stdout by default (`Accept=yes` socket activation) at `/v2/composefs/<ref>` and `/v2/cfs/<ref>`, plus secondary read-only REST getters at `/refs`, `/refs/<ref>`, and `/objects/<xx>/<62-hex>` (see [protocol.md](protocol.md)). Pass `--listen 127.0.0.1:15031` only for ad-hoc local testing.
 
 ```sh
 # /nix/var/cfs/worker.conf:
@@ -137,11 +137,6 @@ Packaged units ship in [lib/systemd/system/](../lib/systemd/system/) (`cfs-mount
   ```text
   command="CFS_CAS=/nix/var/cfs /usr/bin/cfs serve",restrict ssh-ed25519 AAAA...
   ```
-- **Push over SSH (`--allow-push`):** `cfs serve` is read-only by default. Opt in explicitly on trusted targets:
-  ```sh
-  cfs push host/app \
-    --remote-cmd 'cfs serve --allow-push --require-verity'
-  ```
 - **Socket-activated OCI (`systemd`):** during root host setup, pre-create `/nix/var/cfs/cache/oci` owned by `cfs:cfs` and run `systemctl enable --now cfs-oci.socket` (`cfs-oci@.service` sets `Environment=CFS_CAS=/nix/var/cfs`).
 - **Restricted mount service:** `cfs-mount@.service`, `cfs-mount-all.service`, and `cfs-mount.toml` are the intended mount interface (not interactive `sudo`). They lock CAS to `/nix/var/cfs`, ignore `CFS_*` env vars, disallow `--unverified`, require a matching key in `/run/trust/cfs/<key-id>` (exclusive when present) or `/nix/var/cfs/trust/<key-id>` plus `verity=require`, and cache per-image fs-verity sealing completion under `<cas>/cache/verity/<erofs_digest>`. When `/run/initos/verified` exists, mount also fails closed unless the EROFS image fd itself has kernel `fs-verity` enabled matching the verified digest.
 
@@ -165,7 +160,7 @@ Path: `$CFS_CONFIG` if set, else `$XDG_CONFIG_HOME/cfs/worker.conf` (`~/.config/
 | Key | Description |
 | --- | --- |
 | `remote` | Default pull remote (`signer`, `ssh://cfs@HOST:22`, `mux:///...`, `tcp://...`, `unix://...`, `oci://...`, `http(s)://...`, `ocidir://...`). |
-| `unverified` | `true`/`false`: override signature verification on `pull`/`push`/`serve`/`mount` (defaults to `true` for regular-user `cfs` over `ssh://`/`mux://`/`unix://` and `serve --allow-push`, which also skip download/checkout hashing unless `--verify` is passed; defaults to `false` for root/owner `/nix/var/cfs`, `tcp://`, `cfs-oci pull`, and `mount`; ignored by `verify` and `--restricted`). |
+| `unverified` | `true`/`false`: override signature verification on `pull`/`serve`/`mount` (defaults to `true` for regular-user `cfs` over `ssh://`/`mux://`/`unix://`, which also skip download/checkout hashing unless `--verify` is passed; defaults to `false` for root/owner `/nix/var/cfs`, `tcp://`, `cfs-oci pull`, and `mount`; ignored by `verify` and `--restricted`). |
 
 ### Builder / Signer (`signer.conf`)
 
@@ -174,7 +169,7 @@ Path: `$XDG_CONFIG_HOME/cfs/signer.conf` (`~/.config/cfs/signer.conf`). Never re
 | Key | Description |
 | --- | --- |
 | `sign_keys` | Default directory for `cfs sign` (default: `~/.config/cfs/keys`). |
-| `remote` | Default `push` (and `ls` fallback) remote. |
+| `remote` | Default `pull` / `ls` fallback remote. |
 
 ## Environment Variables
 
@@ -182,6 +177,6 @@ Path: `$XDG_CONFIG_HOME/cfs/signer.conf` (`~/.config/cfs/signer.conf`). Never re
 | --- | --- |
 | `CFS_CAS` | CAS root override. On workers, when unset, uses `/nix/var/cfs` if `root` or matching owner UID of `/nix/var/cfs` (or nearest existing ancestor); otherwise regular-user mode uses `$XDG_DATA_HOME/cfs` or `~/.local/share/cfs`. Builds (`nix-cfs build`, `cfs import`/`pack`) always run identically as regular users with userspace hashing. |
 | `CFS_CONFIG` | Override worker config file path (default `<cas>/worker.conf`, or `~/.config/cfs/worker.conf` in regular-user mode). Never affects `signer.conf`. |
-| `CFS_REMOTE` | Default `pull`/`push`/`ls` remote. |
-| `CFS_UNVERIFIED` | `1`/`true` or `0`/`false`: override signature checks, kernel `fs-verity`, and `fsync` (in regular-user mode, authenticated `cfs` transports and `serve --allow-push` also skip hashing unless `--verify`, `CFS_UNVERIFIED=0`, or `unverified = false`; ignored by `verify` and `--restricted`). |
+| `CFS_REMOTE` | Default `pull`/`ls` remote. |
+| `CFS_UNVERIFIED` | `1`/`true` or `0`/`false`: override signature checks, kernel `fs-verity`, and `fsync` (in regular-user mode, authenticated `cfs` transports also skip hashing unless `--verify`, `CFS_UNVERIFIED=0`, or `unverified = false`; ignored by `verify` and `--restricted`). |
 | `CFS_OCI_TOKEN` | Bearer token for authenticated OCI HTTPS pulls. |

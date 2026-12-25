@@ -1,0 +1,13 @@
+[package]
+name = "cfs-9p"
+version = "0.1.0"
+edition = "2024"
+description = "Pooled async 9P2000.L core codec, server loop, and pipelined client"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"

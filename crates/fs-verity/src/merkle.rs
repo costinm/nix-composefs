@@ -13,6 +13,7 @@ use crate::digest::{Digest, FixedOutputReset};
 use super::{FsVerityDigest, Sha256HashValue};
 
 const STREAM_BUF_CAPACITY: usize = 64 * 1024;
+const ZERO_BLOCK: [u8; 4096] = [0u8; 4096];
 
 #[derive(Debug)]
 struct FsVerityLayer<H: FsVerityDigest, const LG_BLKSZ: u8 = 12> {
@@ -34,7 +35,12 @@ impl<H: FsVerityDigest, const LG_BLKSZ: u8> FsVerityLayer<H, LG_BLKSZ> {
     }
 
     fn complete(&mut self) -> H {
-        self.context.update(vec![0u8; self.remaining]);
+        let mut rem = self.remaining;
+        while rem > 0 {
+            let chunk = rem.min(ZERO_BLOCK.len());
+            self.context.update(&ZERO_BLOCK[..chunk]);
+            rem -= chunk;
+        }
         self.remaining = 1 << LG_BLKSZ;
         self.context.finalize_reset().into()
     }
@@ -73,14 +79,54 @@ impl<H: FsVerityDigest, const LG_BLKSZ: u8> FsVerityHasher<H, LG_BLKSZ> {
             layers: vec![],
             value: None,
             n_bytes: 0,
-            partial: Vec::with_capacity(Self::BLOCK_SIZE),
+            partial: Vec::new(),
             wrote_final_block: false,
         }
     }
 
     fn add_block_from_partial(&mut self) {
-        let block = std::mem::replace(&mut self.partial, Vec::with_capacity(Self::BLOCK_SIZE));
-        self.add_block(&block);
+        Self::add_block_inner(
+            &mut self.layers,
+            &mut self.value,
+            &mut self.n_bytes,
+            &mut self.wrote_final_block,
+            &self.partial,
+        );
+        self.partial.clear();
+    }
+
+    fn add_block_inner(
+        layers: &mut Vec<FsVerityLayer<H, LG_BLKSZ>>,
+        value_slot: &mut Option<H>,
+        n_bytes: &mut u64,
+        wrote_final_block: &mut bool,
+        data: &[u8],
+    ) {
+        assert!(!*wrote_final_block, "cannot add data after a partial block");
+        if data.len() < Self::BLOCK_SIZE {
+            *wrote_final_block = true;
+        }
+
+        if let Some(value) = value_slot.take() {
+            let mut new_layer = FsVerityLayer::new();
+            new_layer.add_data(value.as_bytes());
+            layers.push(new_layer);
+        }
+
+        let mut context = FsVerityLayer::<H, LG_BLKSZ>::new();
+        context.add_data(data);
+        let mut value = context.complete();
+        *n_bytes += data.len() as u64;
+
+        for layer in layers.iter_mut() {
+            layer.add_data(value.as_bytes());
+            if layer.remaining != 0 {
+                return;
+            }
+            value = layer.complete();
+        }
+
+        *value_slot = Some(value);
     }
 
     /// Add a complete block of data to the hasher.
@@ -89,34 +135,13 @@ impl<H: FsVerityDigest, const LG_BLKSZ: u8> FsVerityHasher<H, LG_BLKSZ> {
     /// final block which may be smaller. Prefer the [`std::io::Write`]
     /// impl which handles buffering automatically.
     pub fn add_block(&mut self, data: &[u8]) {
-        assert!(
-            !self.wrote_final_block,
-            "cannot add data after a partial block"
+        Self::add_block_inner(
+            &mut self.layers,
+            &mut self.value,
+            &mut self.n_bytes,
+            &mut self.wrote_final_block,
+            data,
         );
-        if data.len() < Self::BLOCK_SIZE {
-            self.wrote_final_block = true;
-        }
-
-        if let Some(value) = self.value.take() {
-            let mut new_layer = FsVerityLayer::new();
-            new_layer.add_data(value.as_bytes());
-            self.layers.push(new_layer);
-        }
-
-        let mut context = FsVerityLayer::<H, LG_BLKSZ>::new();
-        context.add_data(data);
-        let mut value = context.complete();
-        self.n_bytes += data.len() as u64;
-
-        for layer in self.layers.iter_mut() {
-            layer.add_data(value.as_bytes());
-            if layer.remaining != 0 {
-                return;
-            }
-            value = layer.complete();
-        }
-
-        self.value = Some(value);
     }
 
     fn root_hash(&mut self) -> H {
@@ -158,7 +183,7 @@ impl<H: FsVerityDigest, const LG_BLKSZ: u8> FsVerityHasher<H, LG_BLKSZ> {
         context.update([0; 4]); // reserved
         context.update(self.n_bytes.to_le_bytes());
         context.update(self.root_hash().as_bytes());
-        context.update(vec![0u8; 64 - size_of::<H>()]);
+        context.update(&ZERO_BLOCK[..64 - size_of::<H>()]);
         context.update([0; 32]); // salt
         context.update([0; 144]); // reserved
         context.finalize().into()
@@ -169,7 +194,7 @@ impl<H: FsVerityDigest, const LG_BLKSZ: u8> io::Write for FsVerityHasher<H, LG_B
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         let len = data.len();
         let mut remaining = data;
-        while !remaining.is_empty() {
+        if !self.partial.is_empty() {
             let space = Self::BLOCK_SIZE - self.partial.len();
             let n = remaining.len().min(space);
             self.partial.extend_from_slice(&remaining[..n]);
@@ -177,6 +202,16 @@ impl<H: FsVerityDigest, const LG_BLKSZ: u8> io::Write for FsVerityHasher<H, LG_B
             if self.partial.len() == Self::BLOCK_SIZE {
                 self.add_block_from_partial();
             }
+        }
+        while remaining.len() >= Self::BLOCK_SIZE {
+            self.add_block(&remaining[..Self::BLOCK_SIZE]);
+            remaining = &remaining[Self::BLOCK_SIZE..];
+        }
+        if !remaining.is_empty() {
+            if self.partial.capacity() < Self::BLOCK_SIZE {
+                self.partial.reserve(Self::BLOCK_SIZE - self.partial.len());
+            }
+            self.partial.extend_from_slice(remaining);
         }
         Ok(len)
     }
@@ -284,5 +319,25 @@ mod tests {
         f.rewind().unwrap();
         let err = compute_verity_from_fd::<Sha256HashValue>(&f, Some(42)).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn test_write_unaligned_and_aligned_chunks_match_hash() {
+        let data: Vec<u8> = (0..30_000).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let expected = FsVerityHasher::<Sha256HashValue, 12>::hash(&data);
+
+        for chunk_size in [777usize, 4096, 8192] {
+            let mut hasher = FsVerityHasher::<Sha256HashValue, 12>::new();
+            for chunk in data.chunks(chunk_size) {
+                hasher.write_all(chunk).unwrap();
+            }
+            assert_eq!(hasher.digest(), expected, "chunk_size={chunk_size}");
+        }
+
+        let mut hasher = FsVerityHasher::<Sha256HashValue, 12>::new();
+        hasher.write_all(&data[..1]).unwrap();
+        hasher.write_all(&data[1..10_001]).unwrap();
+        hasher.write_all(&data[10_001..]).unwrap();
+        assert_eq!(hasher.digest(), expected, "1 + 10000 + rest");
     }
 }

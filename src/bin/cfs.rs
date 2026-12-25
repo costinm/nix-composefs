@@ -1,5 +1,5 @@
 //! Unified composefs CAS CLI (`cfs`): local image build/pack/import/commit/checkout/export/gc,
-//! inspection, peer sync (`serve`/`ls`/`pull`/`push`), signing/verification, and mounts/slots.
+//! inspection, pull-only `9P2000.L` sync (`serve`/`ls`/`pull`), signing/verification, and mounts/slots.
 
 #![forbid(unsafe_code)]
 
@@ -34,8 +34,8 @@ use cfs_cas::verify::{
     resolve_unverified, verify_bundle, VerifyConfig,
 };
 use composefs_sync::{
-    list_refs, pull, pull_multi, pull_ref_for_checkout, push, serve_stdio, split_target_spec,
-    PullOptions, PushOptions, RemoteTarget, ServeOptions,
+    list_refs, pull, pull_multi, pull_ref_for_checkout, push, serve_receive_stdio, serve_stdio,
+    split_target_spec, PullOptions, PushOptions, RemoteTarget, ServeOptions,
 };
 use fs_verity::compute_verity_sha256 as compute_verity;
 use nix_composefs::build::{
@@ -73,9 +73,9 @@ enum Commands {
     Export(ExportArgs),
     /// Pull an image and missing files from a remote host
     Pull(PullArgs),
-    /// Push an image and missing files to a remote host
+    /// Push an image and missing files via reverse-pull 9P2000.L
     Push(PushArgs),
-    /// Serve images over stdin/stdout (SSH or socket activation)
+    /// Serve images read-only over stdin/stdout (9P2000.L, or --receive for reverse-pull)
     Serve(ServeArgs),
     /// List local or remote images
     Ls(LsArgs),
@@ -309,9 +309,9 @@ struct DiffArgs {
 
 #[derive(Args)]
 struct ServeArgs {
-    /// Allow push mutations (`REQ_STAGE_REF` / `REQ_PUT_OBJECTS`). Serves read-only by default.
+    /// Receive one pushed image by acting as the 9P2000.L pull client over stdin/stdout.
     #[arg(long)]
-    allow_push: bool,
+    receive: bool,
 
     /// Require kernel fs-verity to be supported and enabled on every CAS object.
     #[arg(long)]
@@ -381,19 +381,19 @@ struct PushArgs {
     #[arg(long)]
     dest_image: Option<String>,
 
-    /// Override push remote (`ssh://`, `[user@]host`, `unix://`, `tcp://`).
+    /// Override push remote (`ssh://`, `[user@]host`, `mux://`, `unix://`, `tcp://`).
     #[arg(long)]
     remote: Option<String>,
 
-    /// Override the remote command executed over SSH.
+    /// Override the remote command executed over SSH/mux.
     #[arg(long)]
     remote_cmd: Option<String>,
 
-    /// Override the transport command (`ssh` for `ssh://`, `mesh` for `mux://`), e.g. `ssh -i ~/.ssh/key` or `mesh -S /run/mux.sock`.
+    /// Override the transport command (`ssh` for `ssh://`, `mesh` for `mux://`).
     #[arg(long = "ssh", value_name = "CMD")]
     ssh_cmd: Option<String>,
 
-    /// Pass `--unverified` to remote `cfs serve` over SSH (skip signature check, kernel fs-verity, and per-object fsync).
+    /// Pass `--unverified` to remote `cfs serve --receive`.
     #[arg(long, conflicts_with = "remote_cmd")]
     unverified: bool,
 }
@@ -1061,13 +1061,10 @@ fn run_ls(cas: PathBuf, user_mode: bool, args: LsArgs) -> Result<()> {
             println!("[");
             for (i, e) in entries.iter().enumerate() {
                 let comma = if i + 1 == entries.len() { "" } else { "," };
-                let leaf_json = opt_json_str(e.leaf_ref.as_deref());
                 let sc_json: Vec<String> = e.sidecars.iter().map(|s| json_escape(s)).collect();
                 println!(
-                    "  {{\"ref\":{},\"leaf\":{},\"digest\":{},\"size\":{},\"sidecars\":[{}]}}{}",
+                    "  {{\"ref\":{},\"size\":{},\"sidecars\":[{}]}}{}",
                     json_escape(&e.ref_name),
-                    leaf_json,
-                    json_escape(&hex::encode(e.erofs_digest)),
                     e.erofs_size,
                     sc_json.join(","),
                     comma
@@ -1082,24 +1079,16 @@ fn run_ls(cas: PathBuf, user_mode: bool, args: LsArgs) -> Result<()> {
             return Ok(());
         }
         for e in entries {
-            let sigs = if e.sidecars.is_empty() {
-                "-".to_owned()
+            if e.sidecars.is_empty() {
+                println!("{}  {:>10}", e.ref_name, e.erofs_size);
             } else {
-                e.sidecars.join(",")
-            };
-            let target_note = e
-                .leaf_ref
-                .as_deref()
-                .map(|l| format!(" -> {l}"))
-                .unwrap_or_default();
-            println!(
-                "{}  {:>10}  {}  sigs=[{}]{}",
-                e.ref_name,
-                e.erofs_size,
-                hex::encode(e.erofs_digest),
-                sigs,
-                target_note
-            );
+                println!(
+                    "{}  {:>10}  sigs=[{}]",
+                    e.ref_name,
+                    e.erofs_size,
+                    e.sidecars.join(",")
+                );
+            }
         }
         return Ok(());
     }
@@ -1433,11 +1422,8 @@ fn run_serve(cas: PathBuf, user_mode: bool, args: ServeArgs) -> Result<()> {
     } else {
         VerifyConfig::for_dir(resolve_trust_dir_for_mode(&cas, user_mode))
     };
-    let read_only = !args.allow_push;
-
     let opts = ServeOptions {
         cas,
-        read_only,
         require_verity: args.require_verity,
         verify_existing: false,
         unverified: skip_verity,
@@ -1445,6 +1431,19 @@ fn run_serve(cas: PathBuf, user_mode: bool, args: ServeArgs) -> Result<()> {
         verify,
     };
 
+    if args.receive {
+        let report = serve_receive_stdio(opts)?;
+        eprintln!(
+            "receive: ref={:?} digest={} required={} transferred={} bytes={} sigs={}",
+            report.ref_name,
+            report.erofs_digest,
+            report.objects_required,
+            report.objects_transferred,
+            report.bytes_transferred,
+            report.sidecars_transferred
+        );
+        return Ok(());
+    }
     serve_stdio(opts)
 }
 
@@ -1570,7 +1569,7 @@ fn run_push(cas: PathBuf, user_mode: bool, args: PushArgs) -> Result<()> {
         },
     )?;
     println!(
-        "push: ref={:?} digest={} required={} transferred={} wire_bytes={} sigs={}",
+        "push: ref={:?} digest={} required={} transferred={} bytes={} sigs={}",
         report.ref_name,
         report.erofs_digest,
         report.objects_required,

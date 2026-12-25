@@ -4,6 +4,7 @@ members = [
     "crates/mnt-rt",
     "crates/fs-verity",
     "crates/cfs-sig",
+    "crates/cfs-9p",
     "crates/composefs",
     "crates/cfs-cas",
     "crates/composefs-sync",

@@ -1,14 +1,9 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{BufReader, BufWriter, ErrorKind};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use base64::Engine;
 use composefs::erofs::reader::collect_objects as upstream_collect_objects;
@@ -18,7 +13,7 @@ use composefs_sync::erofs::{collect_external_files, collect_objects as sync_coll
 use composefs_sync::sign::{ensure_builder_keypair, sign_ref_in_cas, SignOptions};
 use composefs_sync::verify::VerifyConfig;
 use fs_verity::{compute_verity_sha256 as sync_compute_verity, digest_to_object_pathname};
-use composefs_sync::{pull, push, serve_stream, PullOptions, PushOptions, RemoteTarget, ServeOptions};
+use composefs_sync::{pull, PullOptions, RemoteTarget, ServeOptions};
 use ed25519_dalek::{Signer, SigningKey};
 use nix_composefs::build::{build_source_dir, BuildMode, BuildOptions};
 use nix_composefs::checkout::{checkout, CheckoutOptions};
@@ -36,32 +31,42 @@ use x509_cert::time::{Time, Validity};
 use x509_cert::{certificate::Version, Certificate, TbsCertificate};
 
 struct TestUnixServer {
-    stop: Arc<AtomicBool>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     acceptor: Option<JoinHandle<()>>,
 }
 
 impl TestUnixServer {
     fn spawn(sock: &Path, opts: ServeOptions) -> Self {
+        use std::io::ErrorKind;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixListener;
+        use std::process::Stdio;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
         let listener = UnixListener::bind(sock).unwrap();
         listener.set_nonblocking(true).unwrap();
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
+        let cas = opts.cas.clone();
+        let unverified = opts.unverified;
         let acceptor = thread::spawn(move || {
-            let mut workers = Vec::new();
+            let mut children = Vec::new();
             while !stop_flag.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         stream.set_nonblocking(false).unwrap();
-                        let r_stream = stream.try_clone().unwrap();
-                        let srv_opts = opts.clone();
-                        workers.push(thread::spawn(move || {
-                            let _ = serve_stream(
-                                BufReader::new(r_stream),
-                                BufWriter::new(stream),
-                                &srv_opts,
-                            );
-                        }));
+                        let fd_in: OwnedFd = stream.try_clone().unwrap().into();
+                        let fd_out: OwnedFd = stream.into();
+                        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cfs"));
+                        cmd.env("CFS_CAS", &cas).arg("serve");
+                        if unverified {
+                            cmd.arg("--unverified");
+                        }
+                        cmd.stdin(Stdio::from(fd_in)).stdout(Stdio::from(fd_out));
+                        children.push(cmd.spawn().unwrap());
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -69,8 +74,8 @@ impl TestUnixServer {
                     Err(_) => break,
                 }
             }
-            for w in workers {
-                let _ = w.join();
+            for mut ch in children {
+                let _ = ch.wait();
             }
         });
 
@@ -81,16 +86,18 @@ impl TestUnixServer {
     }
 
     fn stop(mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.stop
+            .store(true, std::sync::atomic::Ordering::Release);
         if let Some(handle) = self.acceptor.take() {
-            handle.join().unwrap();
+            let _ = handle.join();
         }
     }
 }
 
 impl Drop for TestUnixServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.stop
+            .store(true, std::sync::atomic::Ordering::Release);
         if let Some(handle) = self.acceptor.take() {
             let _ = handle.join();
         }
@@ -174,12 +181,11 @@ fn pure_rust_erofs_and_verity_match_upstream_composefs() {
 }
 
 #[test]
-fn real_v1_erofs_pull_push_verify_and_checkout_roundtrip() {
+fn real_v1_erofs_pull_verify_and_checkout_roundtrip() {
     let tmp = tempfile::tempdir().unwrap();
     let src_dir = tmp.path().join("src-tree");
     let src_cas = tmp.path().join("src-cas");
     let dst_cas = tmp.path().join("dst-cas");
-    let push_cas = tmp.path().join("push-cas");
     let checkout_dir = tmp.path().join("checkout");
     let ref_name = "devices/firmware.erofs";
 
@@ -208,8 +214,6 @@ fn real_v1_erofs_pull_push_verify_and_checkout_roundtrip() {
 
     fs::create_dir_all(dst_cas.join("trust")).unwrap();
     fs::write(dst_cas.join("trust").join(&pub_id), pub_raw).unwrap();
-    fs::create_dir_all(push_cas.join("trust")).unwrap();
-    fs::write(push_cas.join("trust").join(&pub_id), pub_raw).unwrap();
 
     // Serve src_cas on a Unix socket until stopped.
     let src_sock = tmp.path().join("src.sock");
@@ -217,7 +221,6 @@ fn real_v1_erofs_pull_push_verify_and_checkout_roundtrip() {
         &src_sock,
         ServeOptions {
             cas: src_cas.clone(),
-            read_only: true,
             require_verity: false,
             verify_existing: true,
             unverified: false,
@@ -295,40 +298,6 @@ fn real_v1_erofs_pull_push_verify_and_checkout_roundtrip() {
     assert_eq!(report2.objects_transferred, 1);
     assert_eq!(fs::metadata(&keep_obj).unwrap().ino(), keep_ino);
     src_srv.stop();
-
-    // Push from dst_cas to a verified push_cas server.
-    let push_sock = tmp.path().join("push.sock");
-    let push_srv = TestUnixServer::spawn(
-        &push_sock,
-        ServeOptions {
-            cas: push_cas.clone(),
-            read_only: false,
-            require_verity: false,
-            verify_existing: false,
-            unverified: false,
-            skip_hash: false,
-            verify: VerifyConfig::for_dir(push_cas.join("trust")),
-        },
-    );
-
-    let push_target = RemoteTarget::Unix(push_sock);
-    let push_report = push(
-        &push_target,
-        &PushOptions {
-            cas: dst_cas,
-            image: ref_name.to_owned(),
-            dest_image: Some("pushed/fw.erofs".into()),
-            unverified: false,
-        },
-    )
-    .unwrap();
-    assert_eq!(push_report.objects_transferred, 2);
-    assert!(push_cas.join("images/refs/pushed/fw.erofs").exists());
-    assert_eq!(
-        fs::read(push_cas.join("images/refs/pushed/fw.erofs.0123456789abcdef.sig")).unwrap(),
-        extra_sig_v1
-    );
-    push_srv.stop();
 }
 
 #[test]
@@ -421,7 +390,6 @@ fn end_to_end_builder_signer_worker() {
         &direct_sock,
         ServeOptions {
             cas: direct_cas.clone(),
-            read_only: true,
             require_verity: false,
             verify_existing: false,
             unverified: true,
@@ -466,7 +434,6 @@ fn end_to_end_builder_signer_worker() {
         &b_sock,
         ServeOptions {
             cas: builder_cas.clone(),
-            read_only: true,
             require_verity: false,
             verify_existing: false,
             unverified: true,
@@ -576,7 +543,6 @@ fn end_to_end_builder_signer_worker() {
         &s_sock,
         ServeOptions {
             cas: signer_cas,
-            read_only: true,
             require_verity: false,
             verify_existing: false,
             unverified: true,
@@ -692,7 +658,6 @@ fn direct_no_copy_stat_cache_invalidation_and_multipath_fallback() {
         &sock,
         ServeOptions {
             cas: cas.clone(),
-            read_only: true,
             require_verity: false,
             verify_existing: false,
             unverified: true,
@@ -750,7 +715,6 @@ fn direct_no_copy_stat_cache_invalidation_and_multipath_fallback() {
         &sock2,
         ServeOptions {
             cas,
-            read_only: true,
             require_verity: false,
             verify_existing: false,
             unverified: true,
@@ -883,7 +847,6 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
         &b_sock,
         ServeOptions {
             cas: builder_cas.clone(),
-            read_only: true,
             require_verity: false,
             verify_existing: true,
             unverified: false,
@@ -998,7 +961,6 @@ fn native_redirect_build_signed_pull_upgrade_and_reserve() {
         &w_sock,
         ServeOptions {
             cas: worker_cas.clone(),
-            read_only: true,
             require_verity: false,
             verify_existing: true,
             unverified: false,
@@ -1047,7 +1009,6 @@ fn native_pull_rejects_standard_cas_redirect_image() {
         &sock,
         ServeOptions {
             cas: src_cas,
-            read_only: true,
             require_verity: false,
             verify_existing: false,
             unverified: true,

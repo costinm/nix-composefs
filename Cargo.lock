@@ -126,6 +126,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
+name = "cfs-9p"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "cfs-cas"
 version = "0.1.0"
 dependencies = [
@@ -263,6 +272,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64",
+ "cfs-9p",
  "cfs-cas",
  "cfs-sig",
  "ed25519-dalek",
@@ -273,6 +283,7 @@ dependencies = [
  "rustix",
  "sha2",
  "tempfile",
+ "tokio",
  "x509-cert",
 ]
 

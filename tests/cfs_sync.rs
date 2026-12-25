@@ -28,7 +28,6 @@ use x509_cert::time::{Time, Validity};
 use x509_cert::{certificate::Version, Certificate, TbsCertificate};
 
 use composefs_sync::erofs::collect_objects;
-use composefs_sync::proto::{self, ENC_RAW};
 use composefs_sync::store::{CasStore, ObjectWriteMode, RefBundle};
 use fs_verity::{
     compute_verity_sha256 as compute_verity, digest_to_object_pathname,
@@ -144,27 +143,17 @@ fn populate_cas(
 
     for (name, data) in files {
         let digest = compute_verity(data);
-        let mut wire = Vec::new();
-        proto::send_object_stream(
-            &mut wire,
-            &digest,
-            &mut &data[..],
-            data.len() as u64,
-        )
-        .unwrap();
-        let mut cur = wire.as_slice();
-        let (_, p) = proto::read_frame(&mut cur, 1024).unwrap().unwrap();
-        let (_, size, enc) = proto::decode_obj_start(&p).unwrap();
-        composefs_sync::write_verified_object(
-            &store,
-            &digest,
-            size,
-            enc,
-            &mut cur,
-            ObjectWriteMode::SealVerity {
-                require_verity: false,
-            },
-        )
+        store
+            .write_verified_object_with(
+                &digest,
+                ObjectWriteMode::SealVerity {
+                    require_verity: false,
+                },
+                |w| {
+                    w.write_all(data)?;
+                    Ok(())
+                },
+            )
             .unwrap();
         digests.push(digest);
         entries.push((*name, data.len() as u64));
@@ -180,7 +169,7 @@ fn populate_cas(
 
     let sc = sidecars
         .iter()
-        .map(|(suffix, data)| proto::Sidecar {
+        .map(|(suffix, data)| composefs_sync::store::Sidecar {
             suffix: (*suffix).to_owned(),
             data: data.to_vec(),
         })
@@ -403,11 +392,10 @@ fn verity_hasher_matches_vectors() {
 }
 
 #[test]
-fn ed25519_sig_verification_pull_and_push() {
+fn ed25519_sig_verification_pull() {
     let tmp = tempfile::tempdir().unwrap();
     let src_cas = tmp.path().join("src-cas");
     let pull_cas = tmp.path().join("pull-cas");
-    let push_cas = tmp.path().join("push-cas");
 
     let payload = b"signed-erofs-object-".repeat(400);
     let (_, digests) = populate_cas(&src_cas, "signed.erofs", &[("payload", &payload)], &[]);
@@ -457,34 +445,6 @@ fn ed25519_sig_verification_pull_and_push() {
         fs::read(pull_cas.join("images/refs").join(&sig_name)).unwrap(),
         sig_bytes
     );
-
-    // Push server trusting only wrong key rejects; trusting signer key accepts.
-    fs::create_dir_all(push_cas.join("trust")).unwrap();
-    fs::write(push_cas.join("trust").join(&wrong_id), wrong_raw).unwrap();
-    let push_bad_srv = XinetdServer::spawn_tcp(&push_cas, &["--allow-push"]);
-    let fail_push = Command::new(BIN)
-        .env("CFS_CAS", &src_cas)
-        .args(["push", &format!("{}/signed.erofs", push_bad_srv.addr)])
-        .output()
-        .unwrap();
-    assert!(!fail_push.status.success());
-    assert!(!push_cas.join("images").exists());
-    push_bad_srv.shutdown_and_assert_ok();
-
-    fs::write(push_cas.join("trust").join(&pub_id), pub_raw).unwrap();
-    let push_ok_srv = XinetdServer::spawn_tcp(&push_cas, &["--allow-push"]);
-    let ok_push = Command::new(BIN)
-        .env("CFS_CAS", &src_cas)
-        .args(["push", &format!("{}/signed.erofs", push_ok_srv.addr)])
-        .output()
-        .unwrap();
-    assert!(
-        ok_push.status.success(),
-        "ed25519 push failed: {}",
-        String::from_utf8_lossy(&ok_push.stderr)
-    );
-    push_ok_srv.shutdown_and_assert_ok();
-    assert!(push_cas.join("images/refs/signed.erofs").exists());
 }
 
 #[test]
@@ -568,29 +528,17 @@ fn corrupt_stream_rejected_and_existing_readonly_object_never_overwritten() {
 
     let mut bad = good.clone();
     bad[500] ^= 0xFF;
-    let mut wire = Vec::new();
-    proto::send_object_stream(
-        &mut wire,
-        &expected,
-        &mut bad.as_slice(),
-        bad.len() as u64,
-    )
-    .unwrap();
-    let mut cur = wire.as_slice();
-    let (kind, payload) = proto::read_frame(&mut cur, 1024).unwrap().unwrap();
-    assert_eq!(kind, proto::MSG_OBJ_START);
-    let (_, size, enc) = proto::decode_obj_start(&payload).unwrap();
-    assert_eq!(enc, ENC_RAW);
-    let err = composefs_sync::write_verified_object(
-        &store,
-        &expected,
-        size,
-        enc,
-        &mut cur,
-        ObjectWriteMode::SealVerity {
-            require_verity: false,
-        },
-    )
+    let err = store
+        .write_verified_object_with(
+            &expected,
+            ObjectWriteMode::SealVerity {
+                require_verity: false,
+            },
+            |w| {
+                w.write_all(&bad)?;
+                Ok(())
+            },
+        )
         .unwrap_err();
     assert!(err.to_string().contains("digest mismatch"), "unexpected err: {err:#}");
 
@@ -599,82 +547,38 @@ fn corrupt_stream_rejected_and_existing_readonly_object_never_overwritten() {
     let subdir = obj_path.parent().unwrap();
     assert_eq!(fs::read_dir(subdir).unwrap().count(), 0);
 
-    // Unsupported non-raw encodings (e.g. legacy zstd=1) are rejected at framing decode.
-    assert!(proto::decode_obj_start(&proto::encode_obj_start(&expected, 128, 1)).is_err());
-
-    let mut bomb_wire = Vec::new();
-    proto::send_object_stream(
-        &mut bomb_wire,
-        &expected,
-        &mut good.as_slice(),
-        good.len() as u64,
-    )
-    .unwrap();
-    let mut bomb_cur = bomb_wire.as_slice();
-    let _ = proto::read_frame(&mut bomb_cur, 1024).unwrap().unwrap();
-    let bomb_err = composefs_sync::write_verified_object(
-        &store,
-        &expected,
-        128,
-        ENC_RAW,
-        &mut bomb_cur,
-        ObjectWriteMode::SealVerity {
-            require_verity: false,
-        },
-    )
-        .unwrap_err();
-    assert!(
-        bomb_err.to_string().contains("receiving CAS object"),
-        "unexpected err: {bomb_err:#}"
-    );
-    assert_eq!(fs::read_dir(subdir).unwrap().count(), 0);
-
-    let mut good_wire = Vec::new();
-    proto::send_object_stream(
-        &mut good_wire,
-        &expected,
-        &mut good.as_slice(),
-        good.len() as u64,
-    )
-    .unwrap();
-    let mut good_cur = good_wire.as_slice();
-    let _ = proto::read_frame(&mut good_cur, 1024).unwrap().unwrap();
-    assert!(
-        composefs_sync::write_verified_object(
-            &store,
+    assert!(store
+        .write_verified_object_with(
             &expected,
-            good.len() as u64,
-            ENC_RAW,
-            &mut good_cur,
             ObjectWriteMode::SealVerity {
                 require_verity: false,
             },
+            |w| {
+                w.write_all(&good)?;
+                Ok(())
+            },
         )
-        .unwrap()
-    );
+        .unwrap());
     let meta1 = fs::metadata(&obj_path).unwrap();
     assert_eq!(meta1.permissions().mode() & 0o777, 0o444);
 
-    let mut dup_cur = good_wire.as_slice();
-    let _ = proto::read_frame(&mut dup_cur, 1024).unwrap().unwrap();
-    assert!(
-        !composefs_sync::write_verified_object(
-            &store,
+    assert!(!store
+        .write_verified_object_with(
             &expected,
-            good.len() as u64,
-            ENC_RAW,
-            &mut dup_cur,
             ObjectWriteMode::SealVerity {
                 require_verity: false,
             },
+            |w| {
+                w.write_all(&good)?;
+                Ok(())
+            },
         )
-        .unwrap()
-    );
+        .unwrap());
     assert_eq!(fs::metadata(&obj_path).unwrap().ino(), meta1.ino());
 }
 
 #[test]
-fn xinetd_stdio_unix_and_tcp_serve_pull_and_push() {
+fn xinetd_stdio_unix_and_tcp_serve_pull() {
     let tmp = tempfile::tempdir().unwrap();
     let src_cas = tmp.path().join("src-cas");
     populate_cas(&src_cas, "activated.erofs", &[("file.bin", &vec![9u8; 8192])], &[]);
@@ -698,19 +602,18 @@ fn xinetd_stdio_unix_and_tcp_serve_pull_and_push() {
     }
     unix_server.shutdown_and_assert_ok();
 
-    let tcp_cas = tmp.path().join("tcp-cas");
-    let tcp_server = XinetdServer::spawn_tcp(&tcp_cas, &["--allow-push", "--unverified"]);
-
-    let push_out = Command::new(BIN)
-        .env("CFS_CAS", &src_cas)
-        .args(["push", &format!("{}/activated.erofs", tcp_server.addr)])
+    let tcp_server = XinetdServer::spawn_tcp(&src_cas, &["--unverified"]);
+    let ls_out = Command::new(BIN)
+        .args(["ls", &tcp_server.addr])
         .output()
         .unwrap();
     assert!(
-        push_out.status.success(),
-        "tcp push failed: {}",
-        String::from_utf8_lossy(&push_out.stderr)
+        ls_out.status.success(),
+        "tcp ls failed: {}",
+        String::from_utf8_lossy(&ls_out.stderr)
     );
+    let ls_txt = String::from_utf8_lossy(&ls_out.stdout);
+    assert!(ls_txt.contains("activated.erofs"), "unexpected ls output: {ls_txt}");
 
     let dst_tcp = tmp.path().join("dst-tcp");
     let pull_out = Command::new(BIN)
@@ -732,7 +635,6 @@ fn unverified_mode_skips_verity_and_conflicts_with_require_verity() {
     let tmp = tempfile::tempdir().unwrap();
     let src_cas = tmp.path().join("src-cas");
     let pull_cas = tmp.path().join("pull-cas");
-    let push_cas = tmp.path().join("push-cas");
 
     let payload = b"unverified mode payload checking userspace digest\n".repeat(120);
     let (_, digests) = populate_cas(&src_cas, "fast.erofs", &[("fast.bin", &payload)], &[]);
@@ -779,58 +681,17 @@ fn unverified_mode_skips_verity_and_conflicts_with_require_verity() {
     // Corrupt objects must still fail userspace digest verification under --unverified.
     let mut bad = payload.clone();
     bad[0] ^= 0xff;
-    let mut bad_wire = Vec::new();
-    proto::send_object_stream(
-        &mut bad_wire,
-        &digests[0],
-        &mut bad.as_slice(),
-        bad.len() as u64,
-    )
-    .unwrap();
-    let mut bad_cur = bad_wire.as_slice();
-    let _ = proto::read_frame(&mut bad_cur, 1024).unwrap().unwrap();
     let pull_store = CasStore::open_existing(&pull_cas).unwrap();
-    let corrupt_err = composefs_sync::write_verified_object(
-        &pull_store,
-        &digests[0],
-        bad.len() as u64,
-        ENC_RAW,
-        &mut bad_cur,
-        ObjectWriteMode::VerifyDigestOnly,
-    )
-    .unwrap_err();
+    let corrupt_err = pull_store
+        .write_verified_object_with(&digests[0], ObjectWriteMode::VerifyDigestOnly, |w| {
+            w.write_all(&bad)?;
+            Ok(())
+        })
+        .unwrap_err();
     assert!(
         corrupt_err.to_string().contains("digest mismatch"),
         "unexpected corrupt err: {corrupt_err:#}"
     );
-
-    // Push into a server running --unverified also skips kernel fs-verity.
-    let push_srv = XinetdServer::spawn_tcp(&push_cas, &["--allow-push", "--unverified"]);
-    let push_out = Command::new(BIN)
-        .env("CFS_CAS", &src_cas)
-        .args([
-            "push",
-            &format!("{}/fast.erofs", push_srv.addr),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        push_out.status.success(),
-        "unverified push failed: {}",
-        String::from_utf8_lossy(&push_out.stderr)
-    );
-    push_srv.shutdown_and_assert_ok();
-    let pushed_obj = push_cas.join("objects").join(&obj_rel);
-    assert_eq!(
-        fs::metadata(&pushed_obj).unwrap().permissions().mode() & 0o777,
-        0o444
-    );
-    let pushed_file = fs::File::open(&pushed_obj).unwrap();
-    match measure_verity::<Sha256HashValue>(&pushed_file) {
-        Err(MeasureVerityError::VerityMissing) => {}
-        Err(ref e) if is_verity_unsupported_measure(e) => {}
-        other => panic!("unexpected verity state on pushed object: {other:?}"),
-    }
 
     // CLI checks: --unverified conflicts with --require-verity and --verify, and --verify
     // overrides CFS_UNVERIFIED=1 / config unverified=true.
@@ -876,6 +737,7 @@ fn unverified_mode_skips_verity_and_conflicts_with_require_verity() {
         "unsigned image must not be committed when --verify is set"
     );
     for legacy_args in [
+        vec!["serve", "--allow-push"],
         vec!["serve", "--read-only"],
         vec!["serve", "--insecure"],
         vec!["serve", "--unsigned"],
@@ -895,9 +757,6 @@ fn unverified_mode_skips_verity_and_conflicts_with_require_verity() {
         vec!["pull", "--ssh-opt", "-q", "tcp://127.0.0.1:1/fast.erofs"],
         vec!["pull", "--verify-existing", "tcp://127.0.0.1:1/fast.erofs"],
         vec!["push", "--next", "tcp://127.0.0.1:1/fast.erofs"],
-        vec!["push", "--rsh", "ssh", "tcp://127.0.0.1:1/fast.erofs"],
-        vec!["push", "--remote-cas", "/tmp", "tcp://127.0.0.1:1/fast.erofs"],
-        vec!["push", "--ssh-opt", "-q", "tcp://127.0.0.1:1/fast.erofs"],
         vec!["sign", "--rsa-key", "/tmp/k", "--rsa-cert", "/tmp/c", "app"],
         vec!["sign", "--ed25519-key", "/tmp/k", "app"],
         vec!["unmount", "app"],
@@ -958,39 +817,6 @@ fn parses_remote_targets() {
         RemoteTarget::parse(Some("tcp://127.0.0.1:7777"), None).unwrap(),
         RemoteTarget::Tcp("127.0.0.1:7777".into())
     );
-}
-
-#[test]
-fn serve_is_read_only_by_default() {
-    let tmp = tempfile::tempdir().unwrap();
-    let src_cas = tmp.path().join("src");
-    let dst_cas = tmp.path().join("dst");
-    populate_cas(&src_cas, "ro.cfs", &[("data.bin", b"read-only-check-data")], &[]);
-
-    let ro_srv = XinetdServer::spawn_tcp(&src_cas, &[]);
-    let ro_push = Command::new(BIN)
-        .env("CFS_CAS", &src_cas)
-        .args(["push", &format!("{}/ro.cfs", ro_srv.addr)])
-        .output()
-        .unwrap();
-    assert!(!ro_push.status.success(), "default serve should reject push");
-    let err_msg = String::from_utf8_lossy(&ro_push.stderr);
-    assert!(err_msg.contains("read-only"), "unexpected stderr: {err_msg}");
-    ro_srv.shutdown_and_assert_ok();
-
-    let rw_srv = XinetdServer::spawn_tcp(&dst_cas, &["--allow-push", "--unverified"]);
-    let rw_push = Command::new(BIN)
-        .env("CFS_CAS", &src_cas)
-        .args(["push", &format!("{}/ro.cfs", rw_srv.addr)])
-        .output()
-        .unwrap();
-    assert!(
-        rw_push.status.success(),
-        "--allow-push should succeed: {}",
-        String::from_utf8_lossy(&rw_push.stderr)
-    );
-    rw_srv.shutdown_and_assert_ok();
-    assert!(dst_cas.join("images/refs/ro.cfs").exists());
 }
 
 #[test]
@@ -1192,72 +1018,6 @@ fn config_defaults_and_multi_builder_digest_match() {
 }
 
 #[test]
-fn serve_allow_push_verifies_signature_before_parsing_erofs() {
-    use composefs_sync::store::{RefPayload, Sidecar};
-    use std::io::Write;
-    use std::net::TcpStream;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let dst_cas = tmp.path().join("dst-cas");
-
-    let trusted_key = SigningKey::generate(&mut OsRng);
-    let trusted_raw = trusted_key.verifying_key().to_bytes();
-    let trusted_id = cfs_sig::verify::public_key_id(&trusted_raw);
-    let wrong_key = SigningKey::generate(&mut OsRng);
-    let wrong_id = cfs_sig::verify::public_key_id(&wrong_key.verifying_key().to_bytes());
-    fs::create_dir_all(dst_cas.join("trust")).unwrap();
-    fs::write(dst_cas.join("trust").join(&trusted_id), trusted_raw).unwrap();
-
-    let srv = XinetdServer::spawn_tcp(&dst_cas, &["--allow-push"]);
-    let addr = srv.addr.strip_prefix("tcp://").unwrap();
-    let mut stream = TcpStream::connect(addr).unwrap();
-    let mut reader = stream.try_clone().unwrap();
-    proto::client_handshake(&mut reader, &mut stream).unwrap();
-
-    // Synthesize malformed non-EROFS payload with matching fs-verity digest so
-    // `RefBundle::from_payload` passes and signature check races EROFS parsing.
-    let garbage_erofs = b"not-a-valid-erofs-image".to_vec();
-    let erofs_digest = compute_verity(&garbage_erofs);
-
-    for sidecars in [
-        vec![],
-        vec![Sidecar {
-            suffix: format!(".{wrong_id}.sig"),
-            data: wrong_key.sign(&erofs_digest).to_bytes().to_vec(),
-        }],
-    ] {
-        let frame = proto::encode_stage_ref(
-            "bad.cfs",
-            &RefPayload {
-                erofs_digest,
-                erofs: garbage_erofs.clone(),
-                sidecars,
-            },
-        )
-        .unwrap();
-        proto::write_frame(&mut stream, proto::REQ_STAGE_REF, &frame).unwrap();
-        stream.flush().unwrap();
-        let (kind, resp) = proto::read_frame(&mut reader, proto::MAX_CONTROL_FRAME)
-            .unwrap()
-            .expect("expected RESP_ERROR frame");
-        assert_eq!(kind, proto::RESP_ERROR);
-        let (code, msg) = proto::decode_error(&resp).unwrap();
-        assert_eq!(
-            code,
-            proto::ERR_VERIFY_FAILED,
-            "expected ERR_VERIFY_FAILED before EROFS parse, got code={code} msg={msg:?}"
-        );
-    }
-
-    proto::write_frame(&mut stream, proto::REQ_BYE, &[]).unwrap();
-    stream.flush().unwrap();
-    drop(stream);
-    drop(reader);
-    srv.shutdown_and_assert_ok();
-    assert!(!dst_cas.join("images").exists());
-}
-
-#[test]
 fn pull_next_and_slot_lifecycle_switch_rollback_promote() {
     let tmp = tempfile::tempdir().unwrap();
     let src_cas = tmp.path().join("src-cas");
@@ -1311,8 +1071,10 @@ fn pull_next_and_slot_lifecycle_switch_rollback_promote() {
     let ls_stdout = String::from_utf8_lossy(&ls_out.stdout);
     assert!(ls_stdout.contains("costinm/ssh-mesh/ssh-mesh-1.cfs"), "{ls_stdout}");
     assert!(ls_stdout.contains("costinm/ssh-mesh/ssh-mesh-2.cfs"), "{ls_stdout}");
-    assert!(ls_stdout.contains(&hex::encode(d1)), "{ls_stdout}");
-    assert!(ls_stdout.contains(&hex::encode(d2)), "{ls_stdout}");
+    assert!(ls_stdout.contains("\"size\":"), "{ls_stdout}");
+    assert!(ls_stdout.contains("\"sidecars\":["), "{ls_stdout}");
+    assert!(!ls_stdout.contains("\"digest\":"), "remote ls should be minimal: {ls_stdout}");
+    let _ = (d1, d2);
 
     let p1 = Command::new(BIN)
         .env("CFS_CAS", &dst_cas)
@@ -1799,4 +1561,115 @@ fn keygen_generates_keypair_signs_and_verifies() {
     );
     let ctl_help = Command::new(BIN).args(["ctl", "--help"]).output().unwrap();
     assert!(ctl_help.status.success());
+}
+
+#[test]
+fn reverse_pull_push_verified_unverified_and_dest_image() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_cas = tmp.path().join("src-cas");
+    let dst_cas = tmp.path().join("dst-cas");
+
+    let payload = b"reverse-pull-9p-payload-".repeat(250);
+    populate_cas(&src_cas, "app.cfs", &[("data.bin", &payload)], &[]);
+    // Unrelated ref in src_cas must never be exposed by ScopedPushFs.
+    populate_cas(&src_cas, "secret.cfs", &[("s.bin", b"top-secret-data")], &[]);
+
+    let erofs = fs::read(src_cas.join("images/refs/app.cfs")).unwrap();
+    let erofs_digest = compute_verity(&erofs);
+    let sk = SigningKey::generate(&mut OsRng);
+    let pk = sk.verifying_key().to_bytes();
+    let kid = cfs_sig::verify::public_key_id(&pk);
+    let sig = sk.sign(&erofs_digest).to_bytes();
+    let sig_name = format!("app.cfs.{kid}.sig");
+    fs::write(src_cas.join("images/refs").join(&sig_name), sig).unwrap();
+
+    // Receiver with wrong key rejects before committing anything.
+    let wrong_sk = SigningKey::generate(&mut OsRng);
+    let wrong_pk = wrong_sk.verifying_key().to_bytes();
+    let wrong_kid = cfs_sig::verify::public_key_id(&wrong_pk);
+    fs::create_dir_all(dst_cas.join("trust")).unwrap();
+    fs::write(dst_cas.join("trust").join(&wrong_kid), wrong_pk).unwrap();
+
+    let bad_srv = XinetdServer::spawn_tcp(&dst_cas, &["--receive"]);
+    let bad_push = Command::new(BIN)
+        .env("CFS_CAS", &src_cas)
+        .args(["push", &format!("{}/app.cfs", bad_srv.addr)])
+        .output()
+        .unwrap();
+    let _ = bad_push;
+    let out = bad_srv
+        .children
+        .lock()
+        .unwrap()
+        .pop()
+        .unwrap()
+        .wait_with_output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "receiver must reject untrusted signature"
+    );
+    drop(bad_srv);
+    assert!(!dst_cas.join("images/refs/app.cfs").exists());
+    assert!(!dst_cas.join("images/refs/secret.cfs").exists());
+
+    // Receiver with valid trusted key accepts pushed ref remapped via --dest-image.
+    fs::write(dst_cas.join("trust").join(&kid), pk).unwrap();
+    let ok_srv = XinetdServer::spawn_tcp(&dst_cas, &["--receive"]);
+    let ok_push = Command::new(BIN)
+        .env("CFS_CAS", &src_cas)
+        .args([
+            "push",
+            &format!("{}/app.cfs", ok_srv.addr),
+            "--dest-image",
+            "pushed/renamed.cfs",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_push.status.success(),
+        "reverse-pull push failed: {}",
+        String::from_utf8_lossy(&ok_push.stderr)
+    );
+    ok_srv.shutdown_and_assert_ok();
+    assert!(dst_cas.join("images/refs/pushed/renamed.cfs").exists());
+    assert!(
+        dst_cas
+            .join(format!("images/refs/pushed/renamed.cfs.{kid}.sig"))
+            .exists()
+    );
+    assert!(!dst_cas.join("images/refs/secret.cfs").exists());
+    assert!(
+        String::from_utf8_lossy(&ok_push.stdout).contains("transferred=1"),
+        "expected transferred=1 in push report: {}",
+        String::from_utf8_lossy(&ok_push.stdout)
+    );
+
+    // SSH-style stdio child propagates receiver failure back to `cfs push` exit code.
+    let dst_cas2 = tmp.path().join("dst-cas2");
+    fs::create_dir_all(dst_cas2.join("trust")).unwrap();
+    fs::write(dst_cas2.join("trust").join(&wrong_kid), wrong_pk).unwrap();
+    let fake_ssh = tmp.path().join("fake-ssh.sh");
+    fs::write(
+        &fake_ssh,
+        format!(
+            "#!/bin/sh\nshift; shift\nCFS_CAS={} exec {} serve --receive\n",
+            dst_cas2.display(),
+            BIN
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    let ssh_fail = Command::new(BIN)
+        .env("CFS_CAS", &src_cas)
+        .args([
+            "push",
+            "--ssh",
+            fake_ssh.to_str().unwrap(),
+            "dummy/app.cfs",
+        ])
+        .output()
+        .unwrap();
+    assert!(!ssh_fail.status.success(), "push over ssh must propagate receiver failure");
+    assert!(!dst_cas2.join("images/refs/app.cfs").exists());
 }

@@ -70,6 +70,7 @@ See [docs/flow.md](docs/flow.md) for one-time host setup and distributing the si
 - [docs/flow.md](docs/flow.md) — multi-host setup (builder, signer, worker, control) and trust provisioning
 - [docs/container-layout.md](docs/container-layout.md) — `nix-cfs build` rootfs layout and `bwrap` / `podman` / `systemd` examples
 - [docs/upgrades.md](docs/upgrades.md) — optional atomic A/B slot upgrades
+- [docs/protocol.md](docs/protocol.md) — core sync operations, layered transports, and benchmark notes
 - [docs/advanced.md](docs/advanced.md) — CLI reference (`cfs`, `nix-cfs`, `cfs-oci`), trust roots, OCI serving/pulling, `--no-copy`, `--native`, config & env vars
 
 ## Development
