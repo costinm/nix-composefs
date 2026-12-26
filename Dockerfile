@@ -31,7 +31,7 @@ RUN set -eu; \
       CARGO_PROFILE_RELEASE_STRIP=symbols \
       cargo build --locked --release --target "$TARGET" --workspace --bins; \
     mkdir -p /staging/bin /staging/lib/systemd/system /staging/etc/mesh-init; \
-    for name in nix-cfs cfs-sync cfs-oci; do \
+    for name in cfs nix-cfs cfs-oci; do \
       bin="/src/target/${TARGET}/release/${name}"; \
       [ -x "$bin" ] || { echo "ERROR: missing executable $bin" >&2; exit 1; }; \
       readelf -h "$bin" >/dev/null; \
@@ -47,12 +47,12 @@ RUN set -eu; \
       cp "$bin" "/staging/bin/${name}"; \
     done; \
     cp /src/lib/systemd/system/* /staging/lib/systemd/system/; \
-    sed -i 's|/usr/bin/cfs-sync|/bin/cfs-sync|g; s|/usr/bin/cfs-oci|/bin/cfs-oci|g' /staging/lib/systemd/system/*; \
+    sed -i 's|/usr/bin/cfs|/bin/cfs|g' /staging/lib/systemd/system/*; \
     cp /src/etc/mesh-init/cfs-mount.toml /staging/etc/mesh-init/cfs-mount.toml
 
 FROM scratch
 COPY --from=build /staging/bin/nix-cfs /bin/nix-cfs
-COPY --from=build /staging/bin/cfs-sync /bin/cfs-sync
+COPY --from=build /staging/bin/cfs /bin/cfs
 COPY --from=build /staging/bin/cfs-oci /bin/cfs-oci
 COPY --from=build /staging/lib/systemd/system/ /lib/systemd/system/
 COPY --from=build /staging/etc/mesh-init/cfs-mount.toml /etc/mesh-init/cfs-mount.toml
