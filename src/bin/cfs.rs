@@ -37,16 +37,17 @@ use composefs_sync::{
     list_refs, pull, pull_multi, pull_ref_for_checkout, push, serve_receive_stdio, serve_stdio,
     split_target_spec, PullOptions, PushOptions, RemoteTarget, ServeOptions,
 };
-use fs_verity::compute_verity_sha256 as compute_verity;
+use fs_verity::{compute_verity_sha256 as compute_verity, FsVerityHashValue};
 use nix_composefs::build::{
-    build_pack, build_source_dir, BuildMode, BuildOptions, BuildReport, PackOptions,
+    build_pack, build_source_dir, build_standalone_image, BuildMode, BuildOptions, BuildReport,
+    MkImageOptions, PackOptions,
 };
 use nix_composefs::checkout::{
     checkout, default_checkout_app_name, default_opt_base, export, is_cross_device_err,
-    CheckoutOptions, ExportOptions,
+    resolve_image_path, CheckoutOptions, ExportOptions,
 };
 use nix_composefs::gc::{gc, GcOptions};
-use nix_composefs::inspect::{diff_images, inspect_image, list_cas_refs};
+use nix_composefs::inspect::{diff_images, inspect_image, list_cas_refs, list_image_objects};
 
 #[derive(Parser)]
 #[command(
@@ -91,6 +92,10 @@ enum Commands {
     },
     /// Show image metadata, signatures, and missing objects
     Info(InfoArgs),
+    /// List external CAS objects referenced by an EROFS image (or those missing from a basedir)
+    Objects(ObjectsArgs),
+    /// Build a standalone composefs V1 EROFS image from a directory without a CAS repository
+    Mkimage(MkimageArgs),
     /// Show changes between two images
     Diff(DiffArgs),
     /// Remove unreferenced objects and old images
@@ -300,6 +305,52 @@ struct InfoArgs {
     /// Output JSON instead of a formatted summary.
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Args)]
+struct ObjectsArgs {
+    /// Path to EROFS image file, or CAS image ref/digest.
+    #[arg(value_name = "IMAGE")]
+    image: String,
+
+    /// Only print objects absent from `--basedir` (or `<cas>/objects`).
+    #[arg(long)]
+    missing: bool,
+
+    /// Object store directory for `--missing`.
+    #[arg(long, value_name = "DIR")]
+    basedir: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct MkimageArgs {
+    /// Directory tree to scan into a composefs V1 EROFS image.
+    #[arg(value_name = "DIR")]
+    source: PathBuf,
+
+    /// Output EROFS image file path.
+    #[arg(value_name = "OUT")]
+    output: PathBuf,
+
+    /// Optional flat digest store (`<DIR>/xx/<62-hex>`).
+    #[arg(long, value_name = "DIR")]
+    digest_store: Option<PathBuf>,
+
+    /// Normalize uid/gid to 0, mode to 0755/0644/0777, uniform mtime, and strip xattrs.
+    #[arg(long)]
+    normalize: bool,
+
+    /// Override inode and superblock mtime in epoch seconds.
+    #[arg(long, value_name = "SECS")]
+    mtime: Option<i64>,
+
+    /// Override scanner worker thread count.
+    #[arg(long, value_name = "N")]
+    threads: Option<usize>,
+
+    /// Print the image's fs-verity SHA-256 digest to stdout.
+    #[arg(long)]
+    print_digest: bool,
 }
 
 #[derive(Args)]
@@ -609,6 +660,8 @@ fn run() -> Result<()> {
         Commands::Umount(args) => run_umount(args),
         Commands::Slot(args) => run_slot(args),
         Commands::Ctl(args) => run_ctl(args),
+        Commands::Objects(args) => run_objects(args),
+        Commands::Mkimage(args) => run_mkimage(args),
         cmd => {
             let resolved = resolve_cas();
             let cas = resolved.path;
@@ -646,7 +699,9 @@ fn run() -> Result<()> {
                 Commands::Mount(_)
                 | Commands::Umount(_)
                 | Commands::Slot(_)
-                | Commands::Ctl(_) => unreachable!(),
+                | Commands::Ctl(_)
+                | Commands::Objects(_)
+                | Commands::Mkimage(_) => unreachable!(),
             }
         }
     }
@@ -1186,6 +1241,47 @@ fn run_ls(cas: PathBuf, user_mode: bool, args: LsArgs) -> Result<()> {
             "{}  slot=[{}]  {:>10}  {}  sigs=[{}]{}",
             it.ref_name, it.slot, size_str, dig, sigs, target_note
         );
+    }
+    Ok(())
+}
+
+fn run_objects(args: ObjectsArgs) -> Result<()> {
+    let image_path = if Path::new(&args.image).is_file() {
+        PathBuf::from(&args.image)
+    } else {
+        resolve_image_path(&resolve_cas().path, &args.image)?
+    };
+    let objects = list_image_objects(&image_path)?;
+    if args.missing {
+        let basedir = args
+            .basedir
+            .unwrap_or_else(|| resolve_cas().path.join("objects"));
+        for obj in objects {
+            if !basedir.join(&obj).is_file() {
+                println!("{obj}");
+            }
+        }
+    } else {
+        for obj in objects {
+            println!("{obj}");
+        }
+    }
+    Ok(())
+}
+
+fn run_mkimage(args: MkimageArgs) -> Result<()> {
+    let digest = build_standalone_image(
+        &args.source,
+        &args.output,
+        &MkImageOptions {
+            digest_store: args.digest_store,
+            threads: args.threads.unwrap_or_else(default_thread_count),
+            normalize: args.normalize,
+            mtime: args.mtime,
+        },
+    )?;
+    if args.print_digest {
+        println!("{}", digest.to_hex());
     }
     Ok(())
 }

@@ -27,7 +27,10 @@ use anyhow::{bail, ensure, Context, Result};
 use cfs_cas::erofs::validate_opt_entry_name;
 use cfs_cas::index::{IndexedSource, ObjectIndex, SourceRecord, SourcesIndex};
 use cfs_cas::store::{replace_symlinkat, validate_ref_name};
-use composefs::erofs::writer::{mkfs_erofs_with_redirect, RedirectMode, ValidatedFileSystem};
+use composefs::erofs::writer::{
+    mkfs_erofs_with_options, mkfs_erofs_with_redirect, ErofsOptions, RedirectMode,
+    ValidatedFileSystem,
+};
 use composefs::fs::{
     read_filesystem_with_opts, read_xattrs, FlatDigestStore, HardlinkBehavior, ObjectStore,
     ReadFilesystemOpts,
@@ -94,6 +97,20 @@ pub struct BuildOptions {
     /// Normalize POSIX metadata (`uid=0`, `gid=0`, normalized modes, uniform mtime, stripped xattrs).
     pub normalize: bool,
     /// Optional timestamp used when `normalize` is enabled (defaults to `$SOURCE_DATE_EPOCH` or `0`).
+    pub mtime: Option<i64>,
+}
+
+/// Options for building a standalone composefs V1 EROFS image without a CAS repository.
+#[derive(Debug, Clone, Default)]
+pub struct MkImageOptions {
+    /// Optional flat digest store (`<DIR>/xx/<62-hex>`). When `None`, computes digests without writing objects.
+    pub digest_store: Option<PathBuf>,
+    /// Scanner worker threads (0 = default).
+    pub threads: usize,
+    /// Normalize uid/gid to 0, mode to 0755/0644/0777, uniform mtime, and strip xattrs.
+    pub normalize: bool,
+    /// Override inode and superblock mtime in epoch seconds.
+    /// With `normalize = false`, clamps only mtime while preserving uid/gid/mode/xattrs.
     pub mtime: Option<i64>,
 }
 
@@ -989,6 +1006,114 @@ pub fn normalize_tree(tree: &mut FileSystem<Sha256HashValue>, mtime: i64) {
             xattrs: Default::default(),
         };
     }
+}
+
+fn clamp_tree_mtime(tree: &mut FileSystem<Sha256HashValue>, mtime: i64) {
+    fn clamp_dir(dir: &mut Directory<RegularFile<Sha256HashValue>>, mtime: i64) {
+        dir.stat.st_mtim_sec = mtime;
+        dir.stat.st_mtim_nsec = 0;
+        let names: Vec<OsString> = dir.entries().map(|(n, _)| n.to_os_string()).collect();
+        for name in names {
+            if let Ok(sub) = dir.get_directory_mut(&name) {
+                clamp_dir(sub, mtime);
+            }
+        }
+    }
+
+    clamp_dir(&mut tree.root, mtime);
+    for leaf in &mut tree.leaves {
+        leaf.stat.st_mtim_sec = mtime;
+        leaf.stat.st_mtim_nsec = 0;
+    }
+}
+
+/// Build a standalone composefs V1 EROFS image from `source` and write it to `output`
+/// without creating a CAS repository or ref. Returns the image's fs-verity SHA-256 digest.
+pub fn build_standalone_image(
+    source: &Path,
+    output: &Path,
+    opts: &MkImageOptions,
+) -> Result<Sha256HashValue> {
+    let threads = if opts.threads == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 64)
+    } else {
+        opts.threads
+    };
+    let source_fd = open(
+        source,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("opening source directory {:?}", source))?;
+
+    let store = match &opts.digest_store {
+        Some(store_dir) => {
+            std::fs::create_dir_all(store_dir)
+                .with_context(|| format!("creating digest store {:?}", store_dir))?;
+            let flat = FlatDigestStore::open(store_dir, threads)?;
+            Some(Arc::new(flat) as Arc<dyn ObjectStore<Sha256HashValue>>)
+        }
+        None => None,
+    };
+
+    let mut tree = read_filesystem_with_opts(
+        source_fd,
+        PathBuf::from("."),
+        ReadFilesystemOpts {
+            store,
+            concurrency: Some(threads),
+            hardlinks: HardlinkBehavior::Tracked,
+            ..Default::default()
+        },
+    )
+    .with_context(|| format!("scanning source directory {:?}", source))?;
+
+    let build_time = if opts.normalize {
+        let ts = resolve_normalized_mtime(opts.mtime);
+        normalize_tree(&mut tree, ts);
+        Some((ts.max(0) as u64, 0))
+    } else if let Some(ts) = opts.mtime {
+        clamp_tree_mtime(&mut tree, ts);
+        Some((ts.max(0) as u64, 0))
+    } else {
+        None
+    };
+
+    let validated = ValidatedFileSystem::new(tree).context("validating source tree")?;
+    let mut erofs_opts = ErofsOptions::composefs(RedirectMode::Cas);
+    erofs_opts.build_time = build_time;
+    let image = mkfs_erofs_with_options(&validated, &erofs_opts);
+    let digest: Sha256HashValue = compute_verity(&image);
+
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating output directory {:?}", parent))?;
+        let seq = REFLINK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            ".{}.tmp.{}.{}",
+            output
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("image"),
+            std::process::id(),
+            seq
+        );
+        let tmp_path = parent.join(tmp_name);
+        std::fs::write(&tmp_path, &image)
+            .with_context(|| format!("writing temporary image {:?}", tmp_path))?;
+        if let Err(rename_err) = std::fs::rename(&tmp_path, output) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(rename_err).with_context(|| format!("moving image to {:?}", output));
+        }
+    } else {
+        std::fs::write(output, &image)
+            .with_context(|| format!("writing EROFS image {:?}", output))?;
+    }
+
+    Ok(digest)
 }
 
 fn validate_rel_parts(rel: &Path, allow_empty: bool) -> Result<Vec<String>> {

@@ -521,3 +521,157 @@ fn build_closure_emits_docker_aligned_container_rootfs_with_inline_etc() {
         LeafContent::Symlink(target) if target.to_str() == Some("/nix/store/a1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-myapp-1.0")
     ));
 }
+
+#[test]
+fn cfs_mkimage_and_objects_work_without_cas() {
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path();
+    let src = root.join("src");
+    let store = root.join("objects");
+    let empty_store = root.join("empty");
+    let out1 = root.join("out/image1.composefs");
+    let out2 = root.join("out/image2.composefs");
+    let out_no_store = root.join("out/image3.composefs");
+    let bad = root.join("bad.composefs");
+
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::create_dir_all(&empty_store).unwrap();
+    std::fs::write(src.join("small.txt"), b"inline\n").unwrap();
+    let large_path = src.join("sub/large.bin");
+    std::fs::write(&large_path, vec![0x5a; 8192]).unwrap();
+    std::fs::hard_link(&large_path, src.join("hardlink.bin")).unwrap();
+    std::os::unix::fs::symlink("sub/large.bin", src.join("link")).unwrap();
+    std::fs::write(&bad, b"not an erofs image\n").unwrap();
+
+    // Best-effort user xattr check (ignored on filesystems without xattr support).
+    let _ = rustix::fs::setxattr(
+        &large_path,
+        "user.compat",
+        b"composefs fixture",
+        rustix::fs::XattrFlags::empty(),
+    );
+
+    let cfs_bin = env!("CARGO_BIN_EXE_cfs");
+    let run_cfs = |args: &[&str]| {
+        Command::new(cfs_bin)
+            .env_clear()
+            .env("PATH", "/nonexistent")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let res1 = run_cfs(&[
+        "mkimage",
+        "--mtime",
+        "0",
+        "--threads",
+        "1",
+        "--digest-store",
+        store.to_str().unwrap(),
+        "--print-digest",
+        src.to_str().unwrap(),
+        out1.to_str().unwrap(),
+    ]);
+    assert!(
+        res1.status.success(),
+        "mkimage failed: {}",
+        String::from_utf8_lossy(&res1.stderr)
+    );
+    let digest1 = String::from_utf8(res1.stdout).unwrap().trim().to_owned();
+    assert_eq!(digest1.len(), 64);
+    assert!(digest1.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    let res2 = run_cfs(&[
+        "mkimage",
+        "--mtime",
+        "0",
+        "--threads",
+        "1",
+        "--digest-store",
+        store.to_str().unwrap(),
+        "--print-digest",
+        src.to_str().unwrap(),
+        out2.to_str().unwrap(),
+    ]);
+    assert!(
+        res2.status.success(),
+        "second mkimage failed: {}",
+        String::from_utf8_lossy(&res2.stderr)
+    );
+    let digest2 = String::from_utf8(res2.stdout).unwrap().trim().to_owned();
+    assert_eq!(digest1, digest2);
+    assert_eq!(std::fs::read(&out1).unwrap(), std::fs::read(&out2).unwrap());
+
+    // Without --digest-store: byte-identical image.
+    let res3 = run_cfs(&[
+        "mkimage",
+        "--mtime",
+        "0",
+        "--threads",
+        "1",
+        src.to_str().unwrap(),
+        out_no_store.to_str().unwrap(),
+    ]);
+    assert!(
+        res3.status.success(),
+        "mkimage without store failed: {}",
+        String::from_utf8_lossy(&res3.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&out1).unwrap(),
+        std::fs::read(&out_no_store).unwrap()
+    );
+
+    // cfs objects lists the unique large object, and store contains it at mode 0444.
+    let objs = run_cfs(&["objects", out1.to_str().unwrap()]);
+    assert!(
+        objs.status.success(),
+        "cfs objects failed: {}",
+        String::from_utf8_lossy(&objs.stderr)
+    );
+    let listed: Vec<String> = String::from_utf8(objs.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(listed.len(), 1, "expected 1 external object, got {listed:?}");
+    let obj_path = store.join(&listed[0]);
+    assert!(obj_path.is_file(), "missing object {obj_path:?}");
+    assert_eq!(
+        std::fs::metadata(&obj_path).unwrap().permissions().mode() & 0o777,
+        0o444
+    );
+
+    // --missing against populated store -> empty output.
+    let miss_none = run_cfs(&[
+        "objects",
+        "--missing",
+        "--basedir",
+        store.to_str().unwrap(),
+        out1.to_str().unwrap(),
+    ]);
+    assert!(miss_none.status.success());
+    assert!(miss_none.stdout.is_empty());
+
+    // --missing against empty store -> prints the object.
+    let miss_all = run_cfs(&[
+        "objects",
+        "--missing",
+        "--basedir",
+        empty_store.to_str().unwrap(),
+        out1.to_str().unwrap(),
+    ]);
+    assert!(miss_all.status.success());
+    assert_eq!(
+        String::from_utf8(miss_all.stdout)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        listed.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+
+    // Corrupt/non-EROFS image rejected.
+    let bad_res = run_cfs(&["objects", bad.to_str().unwrap()]);
+    assert!(!bad_res.status.success());
+}

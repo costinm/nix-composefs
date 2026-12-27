@@ -9,7 +9,9 @@ use anyhow::{Context, Result};
 use cfs_cas::erofs::{detect_opt_links, OptLinkTarget};
 use cfs_cas::slots::parse_versioned_ref;
 use cfs_cas::store::{is_valid_sidecar_suffix, CasStore};
-use composefs::erofs::reader::{collect_external_files, erofs_to_filesystem, Image};
+use composefs::erofs::reader::{
+    collect_external_files, collect_objects, erofs_to_filesystem, Image,
+};
 use composefs::generic_tree::{Directory, Inode, LeafContent};
 use composefs::tree::{FileSystem, RegularFile};
 use fs_verity::{
@@ -706,4 +708,16 @@ pub fn diff_images(cas: &Path, spec_a: &str, spec_b: &str) -> Result<ImageDiff> 
         removed,
         changed,
     })
+}
+
+/// List all unique external CAS object relative paths (`xx/<62-hex>`, sorted)
+/// referenced by a composefs EROFS image file.
+pub fn list_image_objects(image_path: &Path) -> Result<Vec<String>> {
+    let bytes =
+        fs::read(image_path).with_context(|| format!("reading EROFS image {:?}", image_path))?;
+    let ids = collect_objects::<Sha256HashValue>(&bytes)
+        .with_context(|| format!("parsing EROFS image {:?}", image_path))?;
+    let mut paths: Vec<String> = ids.into_iter().map(|id| id.to_object_pathname()).collect();
+    paths.sort();
+    Ok(paths)
 }
