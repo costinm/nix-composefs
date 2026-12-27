@@ -6,13 +6,15 @@ target="$(uname -m)-unknown-linux-musl"
 release="target/cargo/$target/release"
 flags=(--workspace --target "$target" --target-dir target/cargo)
 
+if [[ -z ${OPT:-} ]]; then
+    [[ -d ${HOME:-}/opt ]] && OPT="$HOME/opt" || OPT=/opt
+fi
+
 use_env() {
-    local env=$1 ref=$2 check=${3:-} p
+    local env=$1 ref=$2 check=${3:-}
     [[ -n $check ]] && command -v "$check" >/dev/null 2>&1 && return 0
-    for p in "${HOME:-}/opt/$env/bin/activate" "/mnt/$env/bin/activate" "/opt/$env/bin/activate"; do
-        if [[ -r $p ]]; then . "$p"; return 0; fi
-    done
-    printf 'Missing %s. Setup:\n  nix build %s -o ~/opt/%s\n' "$env" "$ref" "$env" >&2
+    [[ -r "$OPT/$env/bin/activate" ]] && { . "$OPT/$env/bin/activate"; return 0; }
+    printf 'Missing %s. Setup:\n  nix build %s -o %s/%s\n' "$env" "$ref" "$OPT" "$env" >&2
     return 1
 }
 
