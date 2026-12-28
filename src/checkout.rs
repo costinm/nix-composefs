@@ -105,6 +105,7 @@ pub struct CheckoutReport {
     pub skipped_valid_paths: usize,
     pub nix_registered_paths: usize,
     pub registration: String,
+    pub opt_links: Vec<PathBuf>,
 }
 
 /// Summary statistics returned by [`export`].
@@ -404,6 +405,18 @@ pub fn checkout(opts: &CheckoutOptions) -> Result<CheckoutReport> {
         }
     }
 
+    if extract_store_only {
+        if let Some(opt_dir) = derive_store_opt_dir(&opts.dest) {
+            report.opt_links = materialize_opt_store_links(
+                &fs.root,
+                &fs.leaves,
+                container_store_dir,
+                &opt_dir,
+                &opts.nix_store_prefix,
+            )?;
+        }
+    }
+
     Ok(report)
 }
 
@@ -451,6 +464,113 @@ fn resolve_store_dir(
         Some((_, Inode::Directory(d))) => Some(d),
         _ => None,
     }
+}
+
+fn derive_store_opt_dir(dest: &Path) -> Option<PathBuf> {
+    if dest.file_name() != Some(OsStr::new("store")) {
+        return None;
+    }
+    let nix_dir = dest.parent()?;
+    if nix_dir.file_name() != Some(OsStr::new("nix")) {
+        return None;
+    }
+    Some(nix_dir.parent()?.join("opt"))
+}
+
+fn collect_opt_store_links(
+    root: &Directory<RegularFile<Sha256HashValue>>,
+    leaves: &[Leaf<RegularFile<Sha256HashValue>>],
+    container_store_dir: Option<&Directory<RegularFile<Sha256HashValue>>>,
+    nix_store_prefix: &str,
+) -> Vec<(String, PathBuf)> {
+    let Some(store_dir) = container_store_dir else {
+        return Vec::new();
+    };
+    let prefix = nix_store_prefix.trim_end_matches('/');
+    if prefix.is_empty() {
+        return Vec::new();
+    }
+    let Some((_, Inode::Directory(opt_dir))) = root.entries().find(|(n, _)| *n == OsStr::new("opt"))
+    else {
+        return Vec::new();
+    };
+
+    let mut links = Vec::new();
+    for (name_os, inode) in opt_dir.sorted_entries() {
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if validate_opt_entry_name(name).is_err() {
+            continue;
+        }
+        let Inode::Leaf(leaf_id, _) = inode else {
+            continue;
+        };
+        let Some(leaf) = leaves.get(leaf_id.0) else {
+            continue;
+        };
+        let LeafContent::Symlink(raw_target) = &leaf.content else {
+            continue;
+        };
+        let Some(target_str) = raw_target.to_str() else {
+            continue;
+        };
+        let Some(entry) = target_str.strip_prefix("/nix/store/") else {
+            continue;
+        };
+        if StorePath::parse(entry).is_err() {
+            continue;
+        }
+        if !store_dir.entries().any(|(n, _)| n == OsStr::new(entry)) {
+            continue;
+        }
+        links.push((name.to_owned(), PathBuf::from(format!("{prefix}/{entry}"))));
+    }
+    links
+}
+
+fn materialize_opt_store_links(
+    root: &Directory<RegularFile<Sha256HashValue>>,
+    leaves: &[Leaf<RegularFile<Sha256HashValue>>],
+    container_store_dir: Option<&Directory<RegularFile<Sha256HashValue>>>,
+    opt_dir: &Path,
+    nix_store_prefix: &str,
+) -> Result<Vec<PathBuf>> {
+    let links = collect_opt_store_links(root, leaves, container_store_dir, nix_store_prefix);
+    if links.is_empty() {
+        return Ok(Vec::new());
+    }
+    std::fs::create_dir_all(opt_dir)
+        .with_context(|| format!("creating opt link directory {:?}", opt_dir))?;
+    let opt_fd = open(
+        opt_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("opening opt link directory {:?}", opt_dir))?;
+
+    let mut created = Vec::with_capacity(links.len());
+    for (name, target) in links {
+        let link_path = opt_dir.join(&name);
+        match statat(&opt_fd, &name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) != FileType::Symlink => {
+                bail!(
+                    "refusing to replace existing non-symlink {:?} with symlink to {:?}",
+                    link_path,
+                    target
+                );
+            }
+            Ok(_) | Err(Errno::NOENT) => {
+                replace_symlinkat(&target, &opt_fd, Path::new(&name))
+                    .with_context(|| format!("updating opt symlink {:?} -> {:?}", link_path, target))?;
+                created.push(link_path);
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("inspecting opt entry {:?}", link_path));
+            }
+        }
+    }
+    Ok(created)
 }
 
 pub fn resolve_image_path(cas: &Path, image: &str) -> Result<PathBuf> {
@@ -1714,5 +1834,19 @@ mod tests {
         assert_eq!(default_checkout_app_name("owner/proj/myapp.cfs").unwrap(), "myapp");
         assert_eq!(default_checkout_app_name("myapp-2.cfs").unwrap(), "myapp");
         assert_eq!(default_checkout_app_name("my-tool.erofs").unwrap(), "my-tool");
+    }
+
+    #[test]
+    fn derive_store_opt_dir_maps_nix_store_to_sibling_opt() {
+        assert_eq!(
+            derive_store_opt_dir(Path::new("/nix/store")),
+            Some(PathBuf::from("/opt"))
+        );
+        assert_eq!(
+            derive_store_opt_dir(Path::new("/tmp/nix-root/nix/store")),
+            Some(PathBuf::from("/tmp/nix-root/opt"))
+        );
+        assert_eq!(derive_store_opt_dir(Path::new("/tmp/custom-store")), None);
+        assert_eq!(derive_store_opt_dir(Path::new("/tmp/other/store")), None);
     }
 }

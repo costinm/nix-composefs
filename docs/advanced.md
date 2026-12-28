@@ -64,7 +64,7 @@ See [rootless.md](rootless.md) for zero-root, zero-mount non-Nix sync/checkout/e
   ```sh
   cfs pull --unverified builder/app
   ```
-  Production mounts go through `--restricted` service units; `--unverified` is disallowed with `--restricted` and `--require-verity`.
+  Production mounts go through `--restricted` service units; `--unverified` is disallowed with `--restricted`.
 - **`--no-copy`:** computes userspace fs-verity digests and indexes source paths in `<cas>/sources.redb` without copying objects into `<cas>/objects`:
   ```sh
   nix-cfs build target/app --no-copy --no-sign
@@ -92,7 +92,7 @@ cfs checkout myapp
 
 # Zero-copy in-place commit & hardlink checkout (same FS, 0444/0555, fs-verity):
 cfs commit ./tree
-nix-cfs checkout app --require-verity         # 1-arg: /nix/store + nix-store --load-db (requires /nix/store write access)
+nix-cfs checkout app                          # /nix/store + nix-store --load-db + /opt/<stem> link
 cfs checkout app /srv/app                     # 2-arg: full rootfs
 
 # Cross-FS R/W copy/CoW (FICLONE, st_nlink == 1):

@@ -237,10 +237,6 @@ struct CheckoutArgs {
     /// Optional subpath within the EROFS image to check out.
     #[arg(long)]
     subpath: Option<PathBuf>,
-
-    /// Require kernel fs-verity to be enabled on every checked-out external file.
-    #[arg(long)]
-    require_verity: bool,
 }
 
 #[derive(Args)]
@@ -256,10 +252,6 @@ struct ExportArgs {
     /// Optional subpath within the EROFS image to export.
     #[arg(long)]
     subpath: Option<PathBuf>,
-
-    /// Require kernel fs-verity to be enabled on every backing CAS object.
-    #[arg(long)]
-    require_verity: bool,
 }
 
 #[derive(Args)]
@@ -374,12 +366,8 @@ struct ServeArgs {
     #[arg(long)]
     receive: bool,
 
-    /// Require kernel fs-verity to be supported and enabled on every CAS object.
-    #[arg(long)]
-    require_verity: bool,
-
     /// Skip signature verification, kernel fs-verity, and per-object fsync (dev/unverified mode).
-    #[arg(long, conflicts_with = "require_verity")]
+    #[arg(long)]
     unverified: bool,
 
     /// Require signature verification and download-time digest checks (overrides user-mode/config/env defaults).
@@ -416,16 +404,12 @@ struct PullArgs {
     ssh_cmd: Option<String>,
 
     /// Skip signature verification, kernel fs-verity, and per-object fsync (dev/unverified pull).
-    #[arg(long, conflicts_with = "require_verity")]
+    #[arg(long)]
     unverified: bool,
 
     /// Require signature verification and download-time digest checks (overrides user-mode/config/env defaults).
     #[arg(long, conflicts_with = "unverified")]
     verify: bool,
-
-    /// Require kernel fs-verity to be supported and enabled on every CAS object.
-    #[arg(long)]
-    require_verity: bool,
 
     /// Stage the pulled ref into `<name>-next.cfs` (auto-assigns `<name>-<N>.cfs` locally if unversioned).
     #[arg(long)]
@@ -980,9 +964,9 @@ fn finalize_built_ref(
 
 fn run_checkout(cas: PathBuf, user_mode: bool, mut args: CheckoutArgs) -> Result<()> {
     if args.pull {
-        args.image = pull_ref_for_checkout(&cas, user_mode, &args.image, args.require_verity)?;
+        args.image = pull_ref_for_checkout(&cas, user_mode, &args.image)?;
     }
-    let skip_verity = user_mode && !args.require_verity;
+    let skip_verity = user_mode;
     let (dest, is_default_opt) = match args.dest {
         Some(d) => (d, false),
         None => {
@@ -996,7 +980,7 @@ fn run_checkout(cas: PathBuf, user_mode: bool, mut args: CheckoutArgs) -> Result
         image: args.image.clone(),
         dest: dest.clone(),
         subpath: args.subpath.clone(),
-        require_verity: args.require_verity,
+        require_verity: false,
         skip_verity,
         register_nix_db: false,
         force: false,
@@ -1017,7 +1001,7 @@ fn run_checkout(cas: PathBuf, user_mode: bool, mut args: CheckoutArgs) -> Result
             );
             Ok(())
         }
-        Err(err) if is_default_opt && !args.require_verity && is_cross_device_err(&err) => {
+        Err(err) if is_default_opt && is_cross_device_err(&err) => {
             let report = export(&ExportOptions {
                 cas,
                 image: args.image,
@@ -1048,8 +1032,8 @@ fn run_export(cas: PathBuf, user_mode: bool, args: ExportArgs) -> Result<()> {
         image: args.image,
         dest: args.dest.clone(),
         subpath: args.subpath,
-        require_verity: args.require_verity,
-        skip_verity: user_mode && !args.require_verity,
+        require_verity: false,
+        skip_verity: user_mode,
     })?;
     println!(
         "export:  dest={:?} dirs={} copied={} reflinked={} inline={} symlinks={} verity={}",
@@ -1554,8 +1538,8 @@ fn merged_ssh_cmd(cli_cmd: Option<&str>) -> Option<String> {
 fn run_serve(cas: PathBuf, user_mode: bool, args: ServeArgs) -> Result<()> {
     let cfg = CfsConfig::load_for_mode(&cas, user_mode)?;
     let unverified_mode = resolve_unverified(args.verify, args.unverified, &cfg, user_mode)?;
-    let skip_verity = !args.require_verity && (unverified_mode || user_mode);
-    let skip_hash = user_mode && unverified_mode && !args.require_verity;
+    let skip_verity = unverified_mode || user_mode;
+    let skip_hash = user_mode && unverified_mode;
     let verify = if unverified_mode {
         VerifyConfig::default()
     } else {
@@ -1563,7 +1547,7 @@ fn run_serve(cas: PathBuf, user_mode: bool, args: ServeArgs) -> Result<()> {
     };
     let opts = ServeOptions {
         cas,
-        require_verity: args.require_verity,
+        require_verity: false,
         verify_existing: false,
         unverified: skip_verity,
         skip_hash,
@@ -1611,8 +1595,8 @@ fn run_pull(cas: PathBuf, user_mode: bool, args: PullArgs) -> Result<()> {
             .iter()
             .all(|(target, _)| target.is_authenticated_transport());
     let unverified_mode = resolve_unverified(args.verify, args.unverified, &cfg, default_unverified)?;
-    let skip_verity = !args.require_verity && (unverified_mode || user_mode);
-    let skip_hash = user_mode && unverified_mode && !args.require_verity;
+    let skip_verity = unverified_mode || user_mode;
+    let skip_hash = user_mode && unverified_mode;
     let verify = if unverified_mode {
         VerifyConfig::default()
     } else {
@@ -1629,7 +1613,7 @@ fn run_pull(cas: PathBuf, user_mode: bool, args: PullArgs) -> Result<()> {
         image: primary_image.clone(),
         dest_image,
         native_dir: args.native_dir,
-        require_verity: args.require_verity,
+        require_verity: false,
         verify_existing: false,
         unverified: skip_verity,
         skip_hash,

@@ -1930,21 +1930,20 @@ pub fn split_target_spec(
     Ok((target, config::normalize_ref_name(spec)))
 }
 
-/// Pull a single image target into `cas` for `checkout --pull`, honoring `user_mode`,
-/// `CFS_REMOTE` / `worker.conf` `remote`, and `require_verity`. Returns the committed ref name.
+/// Pull a single image target into `cas` for `checkout --pull`, honoring `user_mode`
+/// and `CFS_REMOTE` / `worker.conf` `remote`. Returns the committed ref name.
 pub fn pull_ref_for_checkout(
     cas: &Path,
     user_mode: bool,
     spec: &str,
-    require_verity: bool,
 ) -> Result<String> {
     let cfg = config::CfsConfig::load_for_mode(cas, user_mode)?;
     let default_remote = config::env_string(&["CFS_REMOTE"]).or_else(|| cfg.remote.clone());
     let (target, image) = split_target_spec(spec, None, default_remote.as_deref(), None)?;
     let default_unverified = user_mode && target.is_authenticated_transport();
     let unverified_mode = verify::resolve_unverified(false, false, &cfg, default_unverified)?;
-    let skip_verity = !require_verity && (unverified_mode || user_mode);
-    let skip_hash = user_mode && unverified_mode && !require_verity;
+    let skip_verity = unverified_mode || user_mode;
+    let skip_hash = user_mode && unverified_mode;
     let verify_cfg = if unverified_mode {
         VerifyConfig::default()
     } else {
@@ -1957,7 +1956,7 @@ pub fn pull_ref_for_checkout(
             image,
             dest_image: None,
             native_dir: None,
-            require_verity,
+            require_verity: false,
             verify_existing: false,
             unverified: skip_verity,
             skip_hash,

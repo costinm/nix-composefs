@@ -5,7 +5,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
 
-use nix_composefs::build::{build, build_source_dir, BuildMode, BuildOptions};
+use nix_composefs::build::{build, build_closure, build_source_dir, BuildMode, BuildOptions};
 use nix_composefs::checkout::{checkout, export, CheckoutOptions, ExportOptions};
 use nix_composefs::gc::{gc, GcOptions};
 use nix_composefs::store::StorePath;
@@ -869,20 +869,18 @@ fn export_cli_creates_independent_rw_copies_and_preserves_cas() {
         std::fs::set_permissions(&unsealed_obj, std::fs::Permissions::from_mode(0o444)).unwrap();
     }
 
-    // Backing CAS object lacks kernel verity; `--require-verity` must fail.
-    let req_fail = Command::new(env!("CARGO_BIN_EXE_cfs"))
-        .env("CFS_CAS", &cas)
-        .args([
-            "export",
-            "--require-verity",
-            "src-bundle",
-            root.join("should-fail").to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+    // Backing CAS object lacks kernel verity; library `require_verity: true` must fail.
+    let req_fail = export(&ExportOptions {
+        cas: cas.clone(),
+        image: "src-bundle".into(),
+        dest: root.join("should-fail"),
+        subpath: None,
+        require_verity: true,
+        skip_verity: false,
+    });
     assert!(
-        !req_fail.status.success(),
-        "export --require-verity must fail when object lacks kernel fs-verity"
+        req_fail.is_err(),
+        "export with require_verity=true must fail when object lacks kernel fs-verity"
     );
 
     // Full export produces independent R/W copies (`st_nlink == 1`, `0644`/`0755`, no verity).
@@ -1008,21 +1006,15 @@ fn export_cli_creates_independent_rw_copies_and_preserves_cas() {
 
     if ck.verity_enabled > 0 {
         let verified_rw = root.join("verified-rw");
-        let vout = Command::new(env!("CARGO_BIN_EXE_cfs"))
-            .env("CFS_CAS", &cas)
-            .args([
-                "export",
-                "--require-verity",
-                "src-bundle",
-                verified_rw.to_str().unwrap(),
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            vout.status.success(),
-            "export --require-verity after checkout failed: {}",
-            String::from_utf8_lossy(&vout.stderr)
-        );
+        export(&ExportOptions {
+            cas: cas.clone(),
+            image: "src-bundle".into(),
+            dest: verified_rw.clone(),
+            subpath: None,
+            require_verity: true,
+            skip_verity: false,
+        })
+        .expect("export with require_verity=true after checkout failed");
         // Even with FICLONE on verity-enabled btrfs CAS objects, exported copies remain R/W and non-verity.
         let p = verified_rw.join("share/blob1.bin");
         assert_eq!(std::fs::metadata(&p).unwrap().mode() & 0o777, 0o644);
@@ -1236,4 +1228,163 @@ fn regular_user_skip_verity_hashes_without_kernel_verity() {
         exp_msg.contains("digest mismatch") || exp_msg.contains("fs-verity mismatch"),
         "expected mismatch on verified export, got: {exp_msg}"
     );
+}
+
+#[test]
+fn nix_cfs_checkout_creates_updates_and_protects_opt_link() {
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path();
+    let src_store = root.join("src-store");
+    let cas = root.join("cas");
+    let cli_root = root.join("cli-nix-root");
+    let cli_store = cli_root.join("nix/store");
+    let opt_link = cli_root.join("opt/mytool");
+    let nix_cfg = format!("store = local?root={}", cli_root.display());
+
+    let dep = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-dep";
+    let app_v1 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-mytool-v1";
+    let app_v2 = "cccccccccccccccccccccccccccccccc-mytool-v2";
+    write_file_mode(
+        &src_store.join(dep).join("bin/tool"),
+        format!("#!/bin/sh\necho {}\n", "d".repeat(120)).as_bytes(),
+        0o755,
+    );
+    write_file_mode(
+        &src_store.join(app_v1).join("bin/mytool"),
+        format!("#!/bin/sh\nexec /nix/store/{dep}/bin/tool v1 {}\n", "x".repeat(80)).as_bytes(),
+        0o755,
+    );
+    write_file_mode(
+        &src_store.join(app_v2).join("bin/mytool"),
+        format!("#!/bin/sh\nexec /nix/store/{dep}/bin/tool v2 {}\n", "y".repeat(80)).as_bytes(),
+        0o755,
+    );
+
+    let dep_sp = StorePath::parse(dep).unwrap();
+    let app_v1_sp = StorePath::parse(app_v1).unwrap();
+    let app_v2_sp = StorePath::parse(app_v2).unwrap();
+
+    build_closure(
+        &[dep_sp.clone(), app_v1_sp.clone()],
+        Some(&app_v1_sp),
+        &BuildOptions {
+            store: src_store.clone(),
+            cas: cas.clone(),
+            image: "mytool.cfs".into(),
+            threads: 1,
+            mode: BuildMode::Copy,
+            native_redirects: false,
+            verify_existing: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let v1_out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+        .env("CFS_CAS", &cas)
+        .env("NIX_CONFIG", &nix_cfg)
+        .args(["checkout", "mytool", "--no-import"])
+        .output()
+        .unwrap();
+    assert!(
+        v1_out.status.success(),
+        "v1 nix-cfs checkout failed: {}",
+        String::from_utf8_lossy(&v1_out.stderr)
+    );
+    assert!(cli_store.join(app_v1).join("bin/mytool").exists());
+    assert!(cli_store.join(dep).join("bin/tool").exists());
+    assert_eq!(
+        std::fs::read_link(&opt_link).unwrap(),
+        Path::new(&format!("/nix/store/{app_v1}"))
+    );
+    let v1_stdout = String::from_utf8_lossy(&v1_out.stdout);
+    assert!(
+        v1_stdout.contains("link=") && v1_stdout.contains(&opt_link.to_string_lossy().to_string()),
+        "expected opt link in stdout, got: {v1_stdout}"
+    );
+
+    build_closure(
+        &[dep_sp, app_v2_sp.clone()],
+        Some(&app_v2_sp),
+        &BuildOptions {
+            store: src_store,
+            cas: cas.clone(),
+            image: "mytool.cfs".into(),
+            threads: 1,
+            mode: BuildMode::Copy,
+            native_redirects: false,
+            verify_existing: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let v2_out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+        .env("CFS_CAS", &cas)
+        .env("NIX_CONFIG", &nix_cfg)
+        .args(["checkout", "mytool", "--no-import"])
+        .output()
+        .unwrap();
+    assert!(
+        v2_out.status.success(),
+        "v2 nix-cfs checkout failed: {}",
+        String::from_utf8_lossy(&v2_out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_link(&opt_link).unwrap(),
+        Path::new(&format!("/nix/store/{app_v2}"))
+    );
+
+    if Command::new("nix-store").arg("--version").output().is_ok() {
+        let import_out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+            .env("CFS_CAS", &cas)
+            .env("NIX_CONFIG", &nix_cfg)
+            .args(["checkout", "mytool"])
+            .output()
+            .unwrap();
+        assert!(
+            import_out.status.success(),
+            "import nix-cfs checkout failed: {}",
+            String::from_utf8_lossy(&import_out.stderr)
+        );
+
+        std::fs::remove_file(&opt_link).unwrap();
+        let skip_out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+            .env("CFS_CAS", &cas)
+            .env("NIX_CONFIG", &nix_cfg)
+            .args(["checkout", "mytool"])
+            .output()
+            .unwrap();
+        assert!(
+            skip_out.status.success(),
+            "skipped-valid nix-cfs checkout failed: {}",
+            String::from_utf8_lossy(&skip_out.stderr)
+        );
+        let skip_stdout = String::from_utf8_lossy(&skip_out.stdout);
+        assert!(
+            skip_stdout.contains("skipped_valid=2") && skip_stdout.contains("nix_db=0"),
+            "unexpected stdout: {skip_stdout}"
+        );
+        assert_eq!(
+            std::fs::read_link(&opt_link).unwrap(),
+            Path::new(&format!("/nix/store/{app_v2}"))
+        );
+    }
+
+    // Refuse to replace a real directory at `<opt_dir>/mytool`.
+    std::fs::remove_file(&opt_link).unwrap();
+    write_file_mode(&opt_link.join("keep.txt"), b"keep\n", 0o644);
+    let conflict = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+        .env("CFS_CAS", &cas)
+        .env("NIX_CONFIG", &nix_cfg)
+        .args(["checkout", "mytool", "--no-import"])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success(), "expected refusal on non-symlink");
+    let conflict_stderr = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        conflict_stderr.contains("non-symlink"),
+        "expected non-symlink error, got: {conflict_stderr}"
+    );
+    assert_eq!(std::fs::read(opt_link.join("keep.txt")).unwrap(), b"keep\n");
 }

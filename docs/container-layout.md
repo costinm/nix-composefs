@@ -18,7 +18,7 @@
 | `/run`, `/dev`, `/proc`, `/sys`, `/mnt` | Directories (`0755`) | Runtime/kernel mountpoints |
 
 - `cfs commit` / `nix-cfs commit` hardlinks source files into CAS in-place (`fs-verity`); `cfs import <DIR>` copies/CoWs arbitrary directories unchanged with no synthetic rootfs wrapper.
-- `nix-cfs checkout <IMAGE>` (1 arg) hardlinks `/nix/store/*` read-only and registers paths via `nix-store --load-db`; `cfs checkout <IMAGE> <DIR>` extracts the full rootfs; `cfs export <IMAGE> <DIR>` writes independent R/W copies (`FICLONE`/copy).
+- `nix-cfs checkout <IMAGE>` (1 arg) hardlinks `/nix/store/*` read-only, registers paths via `nix-store --load-db`, and creates/updates the `/opt/<stem>` symlink; `cfs checkout <IMAGE> <DIR>` extracts the full rootfs; `cfs export <IMAGE> <DIR>` writes independent R/W copies (`FICLONE`/copy).
 
 ## 2. Running an Image
 

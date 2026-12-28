@@ -72,16 +72,12 @@ struct PullArgs {
     remote: Option<String>,
 
     /// Skip signature verification, kernel fs-verity, and per-object fsync (dev/unverified pull).
-    #[arg(long, conflicts_with = "require_verity")]
+    #[arg(long)]
     unverified: bool,
 
     /// Require signature verification and download-time digest checks (overrides user-mode/config/env defaults).
     #[arg(long, conflicts_with = "unverified")]
     verify: bool,
-
-    /// Require kernel fs-verity to be supported and enabled on every CAS object.
-    #[arg(long)]
-    require_verity: bool,
 
     /// Stage the pulled ref into `<name>-next.cfs` (auto-assigns `<name>-<N>.cfs` locally if unversioned).
     #[arg(long)]
@@ -175,8 +171,8 @@ fn run_pull(cas: PathBuf, user_mode: bool, args: PullArgs) -> Result<()> {
     }
 
     let unverified_mode = resolve_unverified(args.verify, args.unverified, &cfg, false)?;
-    let skip_verity = !args.require_verity && (unverified_mode || user_mode);
-    let skip_hash = user_mode && unverified_mode && !args.require_verity;
+    let skip_verity = unverified_mode || user_mode;
+    let skip_hash = user_mode && unverified_mode;
     let verify = if unverified_mode {
         VerifyConfig::default()
     } else {
@@ -194,7 +190,7 @@ fn run_pull(cas: PathBuf, user_mode: bool, args: PullArgs) -> Result<()> {
         image: primary_image.clone(),
         dest_image,
         native_dir: args.native_dir,
-        require_verity: args.require_verity,
+        require_verity: false,
         verify_existing: false,
         unverified: skip_verity,
         skip_hash,

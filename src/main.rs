@@ -33,7 +33,7 @@ enum Commands {
     Build(BuildArgs),
     /// Hardlink a Nix closure in-place into the store
     Commit(CommitArgs),
-    /// Extract /nix/store paths and register them in the Nix DB
+    /// Extract /nix/store paths, register them in the Nix DB, and link /opt/<name>
     Checkout(CheckoutArgs),
 }
 
@@ -98,10 +98,6 @@ struct CheckoutArgs {
     /// Nix store prefix to populate and register against.
     #[arg(long, default_value = "/nix/store")]
     store: PathBuf,
-
-    /// Require kernel fs-verity to be enabled on every checked-out external file.
-    #[arg(long)]
-    require_verity: bool,
 
     /// Skip Nix DB registration (`nix-store --load-db`).
     #[arg(long)]
@@ -378,11 +374,12 @@ fn nix_local_store_root() -> Option<PathBuf> {
 
 fn run_checkout(cas: PathBuf, user_mode: bool, mut args: CheckoutArgs) -> Result<()> {
     if args.pull {
-        args.image = pull_ref_for_checkout(&cas, user_mode, &args.image, args.require_verity)?;
+        args.image = pull_ref_for_checkout(&cas, user_mode, &args.image)?;
     }
-    let skip_verity = user_mode && !args.require_verity;
+    let skip_verity = user_mode;
     let nix_store_prefix = args.store.to_string_lossy().into_owned();
-    let dest = if let Some(root_dir) = nix_local_store_root() {
+    let local_root = nix_local_store_root();
+    let dest = if let Some(root_dir) = local_root.as_deref() {
         let rel = args.store.strip_prefix("/").unwrap_or(&args.store);
         root_dir.join(rel)
     } else {
@@ -393,7 +390,7 @@ fn run_checkout(cas: PathBuf, user_mode: bool, mut args: CheckoutArgs) -> Result
         image: args.image,
         dest: dest.clone(),
         subpath: None,
-        require_verity: args.require_verity,
+        require_verity: false,
         skip_verity,
         register_nix_db: !args.no_import,
         force: args.force,
@@ -401,8 +398,8 @@ fn run_checkout(cas: PathBuf, user_mode: bool, mut args: CheckoutArgs) -> Result
         nix_store_prefix,
     })?;
 
-    if report.skipped_valid_paths > 0 {
-        println!(
+    let mut summary = if report.skipped_valid_paths > 0 {
+        format!(
             "checkout: dest={:?} dirs={} hardlinked={} inline={} symlinks={} verity={} nix_db={} skipped_valid={}",
             dest,
             report.directories,
@@ -412,9 +409,9 @@ fn run_checkout(cas: PathBuf, user_mode: bool, mut args: CheckoutArgs) -> Result
             report.verity_enabled,
             report.nix_registered_paths,
             report.skipped_valid_paths
-        );
+        )
     } else {
-        println!(
+        format!(
             "checkout: dest={:?} dirs={} hardlinked={} inline={} symlinks={} verity={} nix_db={}",
             dest,
             report.directories,
@@ -423,8 +420,12 @@ fn run_checkout(cas: PathBuf, user_mode: bool, mut args: CheckoutArgs) -> Result
             report.symlinks,
             report.verity_enabled,
             report.nix_registered_paths
-        );
+        )
+    };
+    for link in &report.opt_links {
+        summary.push_str(&format!(" link={:?}", link));
     }
+    println!("{summary}");
     Ok(())
 }
 

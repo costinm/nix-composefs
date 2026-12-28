@@ -631,7 +631,7 @@ fn xinetd_stdio_unix_and_tcp_serve_pull() {
 }
 
 #[test]
-fn unverified_mode_skips_verity_and_conflicts_with_require_verity() {
+fn unverified_mode_skips_verity_and_conflicts_with_verify() {
     let tmp = tempfile::tempdir().unwrap();
     let src_cas = tmp.path().join("src-cas");
     let pull_cas = tmp.path().join("pull-cas");
@@ -693,19 +693,9 @@ fn unverified_mode_skips_verity_and_conflicts_with_require_verity() {
         "unexpected corrupt err: {corrupt_err:#}"
     );
 
-    // CLI checks: --unverified conflicts with --require-verity and --verify, and --verify
+    // CLI checks: --unverified conflicts with --verify, and --verify
     // overrides CFS_UNVERIFIED=1 / config unverified=true.
     for sub in ["serve", "pull"] {
-        let mut args = vec![sub, "--unverified", "--require-verity"];
-        if sub == "pull" {
-            args.push("tcp://127.0.0.1:1/fast.erofs");
-        }
-        let conflict = Command::new(BIN).args(&args).output().unwrap();
-        assert!(
-            !conflict.status.success(),
-            "{sub} --unverified --require-verity should fail"
-        );
-
         let mut vargs = vec![sub, "--unverified", "--verify"];
         if sub == "pull" {
             vargs.push("tcp://127.0.0.1:1/fast.erofs");
