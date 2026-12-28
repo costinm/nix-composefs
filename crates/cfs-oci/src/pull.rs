@@ -33,60 +33,7 @@ use fs_verity::{
 const OCI_ACCEPT: &str = "application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json";
 const MAX_IMAGE_CANDIDATES: usize = 16;
 
-/// Return `true` when `spec` starts with an explicit OCI transport scheme.
-pub fn has_oci_scheme(spec: &str) -> bool {
-    spec.starts_with("ocidir://")
-        || spec.starts_with("http://")
-        || spec.starts_with("https://")
-        || spec.starts_with("oci://")
-        || spec.starts_with("oci+http://")
-        || spec.starts_with("oci+https://")
-        || spec.starts_with("docker://")
-}
-
-/// Return `true` when `spec` looks like `<host.domain[:port]>/<path>` or `<host:port>/<path>`.
-pub fn is_bare_oci_base(spec: &str) -> bool {
-    if spec.starts_with('/')
-        || spec.starts_with("./")
-        || spec.starts_with("../")
-        || spec.contains("://")
-    {
-        return false;
-    }
-    let Some((head, tail)) = spec.split_once('/') else {
-        return false;
-    };
-    if head.is_empty() || tail.is_empty() || head.contains('@') || head.ends_with(':') {
-        return false;
-    }
-    let has_port = if let Some(rest) = head
-        .strip_prefix('[')
-        .and_then(|s| s.split_once(']'))
-        .map(|(_, rest)| rest)
-    {
-        if !rest.is_empty()
-            && !rest
-                .strip_prefix(':')
-                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-        {
-            return false;
-        }
-        return true;
-    } else if let Some((h, p)) = head.split_once(':') {
-        if h.is_empty() || p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-        true
-    } else {
-        false
-    };
-    head.contains('.') || has_port
-}
-
-/// Return `true` when `spec` is an OCI remote base (explicit scheme or bare host/prefix).
-pub fn is_oci_remote(spec: &str) -> bool {
-    has_oci_scheme(spec) || is_bare_oci_base(spec)
-}
+pub use cfs_cas::config::{has_oci_scheme, is_bare_oci_base, is_oci_remote};
 
 /// Normalize an OCI `<image>[:tag]` ref name, preserving the `:tag` suffix.
 pub fn normalize_oci_image_spec(spec: &str) -> String {

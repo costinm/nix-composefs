@@ -1663,3 +1663,92 @@ fn reverse_pull_push_verified_unverified_and_dest_image() {
     assert!(!ssh_fail.status.success(), "push over ssh must propagate receiver failure");
     assert!(!dst_cas2.join("images/refs/app.cfs").exists());
 }
+
+#[test]
+fn cfs_pull_execs_sibling_cfs_oci_for_oci_remotes() {
+    let tmp = Path::new(BIN)
+        .parent()
+        .and_then(|dir| tempfile::tempdir_in(dir).ok())
+        .unwrap_or_else(|| tempfile::tempdir().unwrap());
+    let bin_dir = tmp.path().join("bin");
+    let cas = tmp.path().join("cas");
+    let trace = tmp.path().join("oci-trace.log");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&cas).unwrap();
+
+    let cfs_bin = bin_dir.join("cfs");
+    if fs::hard_link(BIN, &cfs_bin).is_err() {
+        fs::copy(BIN, &cfs_bin).unwrap();
+    }
+    let mock_oci = bin_dir.join("cfs-oci");
+    fs::write(
+        &mock_oci,
+        "#!/bin/sh\nset -eu\nprintf 'CAS=%s CFG=%s ARGS=%s\\n' \"${CFS_CAS:-}\" \"${CFS_CONFIG:-}\" \"$*\" >> \"$MOCK_OCI_TRACE\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&mock_oci, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg = tmp.path().join("cfs.conf");
+    fs::write(&cfg, "remote = http://127.0.0.1:15031/composefs\n").unwrap();
+
+    let out1 = Command::new(&cfs_bin)
+        .env("CFS_CAS", &cas)
+        .env("CFS_CONFIG", &cfg)
+        .env("MOCK_OCI_TRACE", &trace)
+        .args(["pull", "--dest-image", "slot-102", "initos-boot"])
+        .output()
+        .unwrap();
+    assert!(
+        out1.status.success(),
+        "cfs pull via OCI remote failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let logged1 = fs::read_to_string(&trace).unwrap();
+    assert_eq!(
+        logged1.trim(),
+        format!(
+            "CAS={} CFG={} ARGS=pull --dest-image slot-102 -- initos-boot",
+            cas.display(),
+            cfg.display()
+        )
+    );
+
+    fs::write(&trace, "").unwrap();
+    let out2 = Command::new(&cfs_bin)
+        .env("CFS_CAS", &cas)
+        .env("CFS_CONFIG", &cfg)
+        .env("MOCK_OCI_TRACE", &trace)
+        .args(["pull", "--next", "oci://ghcr.io/myorg/app:v2"])
+        .output()
+        .unwrap();
+    assert!(
+        out2.status.success(),
+        "cfs pull direct OCI target failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let logged2 = fs::read_to_string(&trace).unwrap();
+    assert_eq!(
+        logged2.trim(),
+        format!(
+            "CAS={} CFG={} ARGS=pull --next -- oci://ghcr.io/myorg/app:v2",
+            cas.display(),
+            cfg.display()
+        )
+    );
+
+    fs::write(&trace, "").unwrap();
+    let out3 = Command::new(&cfs_bin)
+        .env("CFS_CAS", &cas)
+        .env("CFS_CONFIG", &cfg)
+        .env("MOCK_OCI_TRACE", &trace)
+        .args(["pull", "--ssh", "ssh -p 2222", "initos-boot"])
+        .output()
+        .unwrap();
+    assert!(!out3.status.success(), "expected --ssh rejection on OCI remote");
+    assert!(
+        String::from_utf8_lossy(&out3.stderr).contains("--ssh is not supported with OCI remotes"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
+    assert!(fs::read_to_string(&trace).unwrap().is_empty());
+}

@@ -603,3 +603,95 @@ fn rest_getters_serve_refs_and_immutable_objects() {
 
     srv.shutdown_and_assert_ok();
 }
+
+#[test]
+fn cfs_pull_and_checkout_delegate_to_cfs_oci() {
+    let cfs_bin = Path::new(CFS_OCI).parent().unwrap().join("cfs");
+    if !cfs_bin.is_file() {
+        eprintln!("skipping cfs delegation test: sibling {:?} not built", cfs_bin);
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let src_cas = root.join("src-cas");
+    let dst_cas = root.join("dst-cas");
+    let dst_cas_2 = root.join("dst-cas-2");
+    let checkout_dir = root.join("out");
+
+    let tree = root.join("app-tree");
+    fs::create_dir_all(&tree).unwrap();
+    let payload = b"delegated-oci-pull-payload\n".repeat(120);
+    fs::write(tree.join("data.bin"), &payload).unwrap();
+
+    build_source_dir(
+        &tree,
+        &BuildOptions {
+            store: "/nix/store".into(),
+            cas: src_cas.clone(),
+            image: "app.cfs".into(),
+            threads: 1,
+            mode: BuildMode::Copy,
+            native_redirects: false,
+            verify_existing: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _ = ensure_default_config(&src_cas, &Default::default()).unwrap();
+    let (priv_key, _) = ensure_builder_keypair(&src_cas).unwrap();
+    sign_ref_in_cas(
+        &src_cas,
+        "app.cfs",
+        &SignOptions {
+            ed25519_key: Some(priv_key),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let srv = XinetdOciServer::spawn(&src_cas);
+    let addr = srv.addr();
+    let pub_key_text = fs::read_to_string(src_cas.join("builder.pub")).unwrap();
+    let pub_id = cfs_sig::verify::ed25519_key_id_from_b64(&pub_key_text).unwrap();
+    for cas_dir in [&dst_cas, &dst_cas_2] {
+        fs::create_dir_all(cas_dir.join("trust")).unwrap();
+        fs::write(cas_dir.join("trust").join(&pub_id), &pub_key_text).unwrap();
+    }
+    fs::write(
+        dst_cas.join("worker.conf"),
+        format!("remote = http://{addr}/composefs\n"),
+    )
+    .unwrap();
+
+    let pull_out = Command::new(&cfs_bin)
+        .env("CFS_CAS", &dst_cas)
+        .args(["pull", "--dest-image", "pulled-slot", "app"])
+        .output()
+        .unwrap();
+    assert!(
+        pull_out.status.success(),
+        "cfs pull via OCI delegation failed: {}",
+        String::from_utf8_lossy(&pull_out.stderr)
+    );
+    assert!(dst_cas.join("images/refs/pulled-slot.cfs").exists());
+
+    let ck_out = Command::new(&cfs_bin)
+        .env("CFS_CAS", &dst_cas_2)
+        .args([
+            "checkout",
+            "--pull",
+            &format!("http://{addr}/composefs/app"),
+            checkout_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ck_out.status.success(),
+        "cfs checkout --pull via OCI delegation failed: {}",
+        String::from_utf8_lossy(&ck_out.stderr)
+    );
+    assert_eq!(fs::read(checkout_dir.join("data.bin")).unwrap(), payload);
+
+    srv.shutdown_and_assert_ok();
+}

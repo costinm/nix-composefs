@@ -118,8 +118,9 @@ cfs diff <REF_A> <REF_B> [--json]
 remote = http://127.0.0.1:15031/composefs
 # or: remote = oci://ghcr.io/myorg/cfs  |  ocidir:///srv/oci-layout
 
-cfs-oci pull app
-cfs-oci pull ghcr.io/myorg/app:v2
+# `cfs pull` (and `cfs checkout --pull`) automatically execs `cfs-oci` for HTTP/OCI/`ocidir://` remotes:
+cfs pull app
+cfs pull ghcr.io/myorg/app:v2
 cfs-oci prune-cache --keep-releases 30
 ```
 

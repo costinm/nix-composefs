@@ -4,8 +4,9 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::{ArgAction, Args, Parser, Subcommand};
@@ -34,8 +35,9 @@ use cfs_cas::verify::{
     resolve_unverified, verify_bundle, VerifyConfig,
 };
 use composefs_sync::{
-    list_refs, pull, pull_multi, pull_ref_for_checkout, push, serve_receive_stdio, serve_stdio,
-    split_target_spec, PullOptions, PushOptions, RemoteTarget, ServeOptions,
+    find_cfs_oci_bin, list_refs, pull, pull_multi, pull_ref_for_checkout, push,
+    serve_receive_stdio, serve_stdio, should_delegate_to_oci, split_target_spec, PullOptions,
+    PushOptions, RemoteTarget, ServeOptions,
 };
 use fs_verity::{compute_verity_sha256 as compute_verity, FsVerityHashValue};
 use nix_composefs::build::{
@@ -1570,6 +1572,49 @@ fn run_serve(cas: PathBuf, user_mode: bool, args: ServeArgs) -> Result<()> {
     serve_stdio(opts)
 }
 
+fn exec_cfs_oci_pull(args: &PullArgs) -> Result<()> {
+    ensure!(
+        args.remote_cmd.is_none(),
+        "--remote-cmd is not supported with OCI remotes"
+    );
+    ensure!(
+        args.ssh_cmd.is_none(),
+        "--ssh is not supported with OCI remotes"
+    );
+
+    let bin = find_cfs_oci_bin();
+    let mut cmd = Command::new(&bin);
+    cmd.arg("pull");
+    if let Some(ref dest) = args.dest_image {
+        cmd.args(["--dest-image", dest]);
+    }
+    if let Some(ref native_dir) = args.native_dir {
+        cmd.arg("--native").arg(native_dir);
+    }
+    if let Some(ref remote) = args.remote {
+        cmd.args(["--remote", remote]);
+    }
+    if args.unverified {
+        cmd.arg("--unverified");
+    }
+    if args.verify {
+        cmd.arg("--verify");
+    }
+    if args.next {
+        cmd.arg("--next");
+    }
+    cmd.arg("--");
+    cmd.args(&args.targets);
+
+    let err = cmd.exec();
+    Err(err).with_context(|| {
+        format!(
+            "exec {} for OCI remote (install `cfs-oci` beside `cfs` or on PATH)",
+            bin.display()
+        )
+    })
+}
+
 fn run_pull(cas: PathBuf, user_mode: bool, args: PullArgs) -> Result<()> {
     let cfg = CfsConfig::load_for_mode(&cas, user_mode)?;
     let ssh_cmd = merged_ssh_cmd(args.ssh_cmd.as_deref());
@@ -1578,6 +1623,9 @@ fn run_pull(cas: PathBuf, user_mode: bool, args: PullArgs) -> Result<()> {
         .map(str::to_owned)
         .or_else(|| env_string(&["CFS_REMOTE"]))
         .or_else(|| cfg.remote.clone());
+    if should_delegate_to_oci(&args.targets, explicit_remote, default_remote.as_deref()) {
+        return exec_cfs_oci_pull(&args);
+    }
 
     let mut parsed_targets = Vec::with_capacity(args.targets.len());
     for spec in &args.targets {

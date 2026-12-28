@@ -7,8 +7,8 @@ Regular builds and signing work with unversioned refs (`app.cfs`). For atomic `s
 Builders and signers continue publishing unversioned `app.cfs`. On the worker, `--next` runs unprivileged, picks `max + 1` (`app-1.cfs`, `app-2.cfs`, ...) locally, and points `app-next.cfs` at it without disturbing active `app.cfs`:
 
 ```sh
-# 1. Stage next unprivileged (verifies signature + enables fs-verity):
-cfs pull --next app                   # or: cfs-oci pull --next app
+# 1. Stage next unprivileged (verifies signature + enables fs-verity; execs `cfs-oci` for HTTP/OCI remotes):
+cfs pull --next app
 ```
 
 The locked-down mount unit (e.g. [etc/mesh-init/cfs-mount.toml](../etc/mesh-init/cfs-mount.toml), running `cfs ctl --` with `CAP_SYS_ADMIN`, `CAP_DAC_OVERRIDE`, `CAP_FOWNER`, or an equivalent `systemd` unit) executes the privileged slot verbs:

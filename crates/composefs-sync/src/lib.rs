@@ -1930,8 +1930,93 @@ pub fn split_target_spec(
     Ok((target, config::normalize_ref_name(spec)))
 }
 
+fn has_non_oci_target_prefix(spec: &str) -> bool {
+    if spec.starts_with("ssh://")
+        || spec.starts_with("tcp://")
+        || spec.starts_with("unix://")
+        || spec.starts_with("mux://")
+        || spec.starts_with('/')
+        || spec.starts_with("./")
+        || spec.starts_with("../")
+    {
+        return true;
+    }
+    spec.split_once('/')
+        .is_some_and(|(head, _)| head.contains('@'))
+}
+
+/// Return `true` when `cfs pull` / `checkout --pull` should delegate to `cfs-oci`.
+pub fn should_delegate_to_oci(
+    targets: &[String],
+    explicit_remote: Option<&str>,
+    default_remote: Option<&str>,
+) -> bool {
+    if let Some(remote) = explicit_remote {
+        return config::is_oci_remote(remote);
+    }
+    if targets.iter().any(|t| config::has_oci_scheme(t)) {
+        return true;
+    }
+    if targets.iter().any(|t| has_non_oci_target_prefix(t)) {
+        return false;
+    }
+    default_remote.is_some_and(config::is_oci_remote)
+}
+
+/// Locate the sibling `cfs-oci` binary next to the current executable, falling back to `PATH`.
+pub fn find_cfs_oci_bin() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("cfs-oci");
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from("cfs-oci")
+}
+
+fn local_ref_from_oci_spec(spec: &str) -> Result<String> {
+    let ref_part = if config::has_oci_scheme(spec) || config::is_bare_oci_base(spec) {
+        let (base, tail) = spec.rsplit_once('/').with_context(|| {
+            format!("OCI target {spec:?} must include an image name (`<base>/<image>[:tag]`)")
+        })?;
+        ensure!(
+            !tail.is_empty() && !base.ends_with(":/") && base != "ocidir://",
+            "OCI target {spec:?} must include an image name (`<base>/<image>[:tag]`)"
+        );
+        tail
+    } else {
+        spec
+    };
+    let raw_ref = match ref_part.rsplit_once(':') {
+        Some((name, tag)) if !tag.is_empty() && !tag.contains('/') => name,
+        _ => ref_part,
+    };
+    Ok(config::normalize_ref_name(raw_ref))
+}
+
+fn pull_oci_ref_for_checkout(cas: &Path, spec: &str) -> Result<String> {
+    let ref_name = local_ref_from_oci_spec(spec)?;
+    let bin = find_cfs_oci_bin();
+    let mut cmd = Command::new(&bin);
+    cmd.args(["pull", "--", spec]);
+    if std::env::var_os("CFS_CAS").is_none() && cas != config::resolve_cas().path {
+        cmd.env("CFS_CAS", cas);
+    }
+    let status = cmd.status().with_context(|| {
+        format!(
+            "executing {} for OCI remote (install `cfs-oci` beside `cfs` or on PATH)",
+            bin.display()
+        )
+    })?;
+    ensure!(status.success(), "cfs-oci pull failed ({status})");
+    Ok(ref_name)
+}
+
 /// Pull a single image target into `cas` for `checkout --pull`, honoring `user_mode`
-/// and `CFS_REMOTE` / `worker.conf` `remote`. Returns the committed ref name.
+/// and `CFS_REMOTE` / `worker.conf` `remote`. Delegates to `cfs-oci` for OCI remotes.
+/// Returns the committed ref name.
 pub fn pull_ref_for_checkout(
     cas: &Path,
     user_mode: bool,
@@ -1939,6 +2024,9 @@ pub fn pull_ref_for_checkout(
 ) -> Result<String> {
     let cfg = config::CfsConfig::load_for_mode(cas, user_mode)?;
     let default_remote = config::env_string(&["CFS_REMOTE"]).or_else(|| cfg.remote.clone());
+    if should_delegate_to_oci(&[spec.to_owned()], None, default_remote.as_deref()) {
+        return pull_oci_ref_for_checkout(cas, spec);
+    }
     let (target, image) = split_target_spec(spec, None, default_remote.as_deref(), None)?;
     let default_unverified = user_mode && target.is_authenticated_transport();
     let unverified_mode = verify::resolve_unverified(false, false, &cfg, default_unverified)?;
@@ -2348,5 +2436,80 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn should_delegate_to_oci_classifies_remotes_and_targets() {
+        let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        for remote in [
+            "http://127.0.0.1:15031/composefs",
+            "https://registry.example.com/cfs",
+            "oci://ghcr.io/myorg",
+            "ocidir:///srv/oci",
+            "docker://ghcr.io/myorg",
+            "ghcr.io/myorg",
+        ] {
+            assert!(
+                should_delegate_to_oci(&s(&["initos-boot:20261227"]), None, Some(remote)),
+                "expected default_remote={remote} to delegate to OCI"
+            );
+            assert!(
+                should_delegate_to_oci(&s(&["initos-boot"]), Some(remote), None),
+                "expected explicit_remote={remote} to delegate to OCI"
+            );
+        }
+
+        for target in [
+            "ssh://signer/app",
+            "tcp://127.0.0.1:9000/app",
+            "unix:///tmp/cfs.sock/app",
+            "mux:///tmp/mux.sock/app",
+            "user@host/app",
+            "/tmp/cfs.sock/app",
+            "./cfs.sock/app",
+            "../cfs.sock/app",
+        ] {
+            assert!(
+                !should_delegate_to_oci(
+                    &s(&[target]),
+                    None,
+                    Some("http://127.0.0.1:15031/composefs")
+                ),
+                "expected non-OCI target={target} to stay on cfs"
+            );
+        }
+
+        assert!(!should_delegate_to_oci(
+            &s(&["app"]),
+            Some("signer"),
+            Some("http://127.0.0.1:15031/composefs")
+        ));
+        assert!(!should_delegate_to_oci(
+            &s(&["builder.example.com/app"]),
+            None,
+            None
+        ));
+        assert!(should_delegate_to_oci(
+            &s(&["oci://ghcr.io/myorg/app:v2"]),
+            None,
+            Some("signer")
+        ));
+    }
+
+    #[test]
+    fn local_ref_from_oci_spec_normalizes_urls_and_tags() {
+        assert_eq!(
+            local_ref_from_oci_spec("http://127.0.0.1:15031/composefs/app:v2").unwrap(),
+            "app.cfs"
+        );
+        assert_eq!(
+            local_ref_from_oci_spec("initos-boot:latest").unwrap(),
+            "initos-boot.cfs"
+        );
+        assert_eq!(
+            local_ref_from_oci_spec("ghcr.io/myorg/pkg").unwrap(),
+            "pkg.cfs"
+        );
+        assert!(local_ref_from_oci_spec("ocidir://").is_err());
     }
 }
