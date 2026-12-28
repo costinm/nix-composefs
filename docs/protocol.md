@@ -1,6 +1,6 @@
 # Sync Protocols
 
-`cfs` syncs composefs EROFS manifests, detached signatures, and content-addressed objects over two read-only protocols: `9P2000.L` and OCI Distribution.
+`cfs` syncs EROFS manifests, detached signatures, and content-addressed objects over two read-only protocols: `9P2000.L` and OCI Distribution.
 
 ## 9P2000.L
 
@@ -37,7 +37,7 @@ Reverse-pull over the same read-only `9P2000.L` layout (no `Twrite`): the sender
 ```text
 images/refs/<ref>                      # EROFS manifest (also accepts images/<ref> or <ref>)
 images/refs/<ref>.<16-hex-key-id>.sig  # detached signature
-objects/<xx>/<62-hex>                  # fsverity-sha256-12 object (also accepts composefs/objects/<xx>/<62-hex>)
+objects/<xx>/<62-hex>                  # fsverity-sha256-12 object
 ```
 
 ### Pull Flow
@@ -49,7 +49,7 @@ objects/<xx>/<62-hex>                  # fsverity-sha256-12 object (also accepts
 
 ### Built-In CAS-Backed Server Extensions
 
-- Serves CAS refs directly under `/v2/{composefs,cfs}/<ref>/...` (`cfs/` is a short alias for the original `composefs/` prefix; external registries use whatever `<repo>` name you push to).
+- Serves CAS refs directly under `/v2/cfs/<ref>/...` (external registries use whatever `<repo>` name you push to).
 - Synthesizes deterministic uncompressed tar layers directly from CAS objects and reuses unchanged object layer digests across incremental releases so registries and clients deduplicate layers.
 - Exposes read-only HTTP GET/HEAD extensions alongside `/v2/`:
   - `GET`/`HEAD /refs[?prefix=<p>]` — JSON list (`ref_name`, optional `leaf_ref`, `erofs_digest`, `erofs_size`, `sigs`), `Cache-Control: no-cache`.

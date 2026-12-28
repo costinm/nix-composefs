@@ -51,7 +51,7 @@ Companion to [flow.md](flow.md) and [protocol.md](protocol.md).
 | Command | Action |
 | --- | --- |
 | `serve [--listen ADDR]` | Read-only OCI Distribution HTTP/1.1 server (stdin/stdout default) |
-| `pull [--next] <TARGET>` | Pull composefs image from `oci://`, `http(s)://`, or `ocidir://` |
+| `pull [--next] <TARGET>` | Pull image from `oci://`, `http(s)://`, or `ocidir://` |
 | `prune-cache --keep-releases N` | Prune old cached OCI tag history |
 
 ## Rootless & Unverified Workflows
@@ -111,11 +111,11 @@ cfs diff <REF_A> <REF_B> [--json]
 
 ## OCI Serving & Pulling (`cfs-oci`)
 
-`cfs-oci serve` speaks HTTP/1.1 GET/HEAD on stdin/stdout by default (`Accept=yes` socket activation) at `/v2/composefs/<ref>` and `/v2/cfs/<ref>`, plus secondary read-only REST getters at `/refs`, `/refs/<ref>`, and `/objects/<xx>/<62-hex>` (see [protocol.md](protocol.md)). Pass `--listen 127.0.0.1:15031` only for ad-hoc local testing.
+`cfs-oci serve` speaks HTTP/1.1 GET/HEAD on stdin/stdout by default (`Accept=yes` socket activation) at `/v2/cfs/<ref>`, plus secondary read-only REST getters at `/refs`, `/refs/<ref>`, and `/objects/<xx>/<62-hex>` (see [protocol.md](protocol.md)). Pass `--listen 127.0.0.1:15031` only for ad-hoc local testing.
 
 ```sh
 # /nix/var/cfs/worker.conf:
-remote = http://127.0.0.1:15031/composefs
+remote = http://127.0.0.1:15031/cfs
 # or: remote = oci://ghcr.io/myorg/cfs  |  ocidir:///srv/oci-layout
 
 # `cfs pull` (and `cfs checkout --pull`) automatically execs `cfs-oci` for HTTP/OCI/`ocidir://` remotes:

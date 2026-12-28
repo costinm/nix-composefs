@@ -641,21 +641,19 @@ fn resolve_manifests(
                     HttpFetch::NotFound => continue,
                 }
             }
-            // Fallback: if prefix omitted on local nix-cfs serve (`http://host:5000`), try `composefs/<cand>`.
+            // Fallback: if prefix omitted on local `cfs-oci serve` (`http://host:5000`), try `cfs/<cand>`.
             if src.prefix.is_empty() {
-                for prefix in ["composefs", "cfs"] {
-                    for cand in &candidates {
-                        let repo = format!("{prefix}/{cand}");
-                        let path = format!("/v2/{repo}/manifests/{tag}");
-                        match http_fetch_bytes(src, &path, true, token_cache, MAX_MANIFEST_BYTES)? {
-                            HttpFetch::Ok(bytes) => {
-                                let val: Value = serde_json::from_slice(&bytes)?;
-                                let expanded =
-                                    expand_manifest_or_index(src, &repo, val, token_cache)?;
-                                return Ok((expanded, repo));
-                            }
-                            HttpFetch::NotFound => continue,
+                for cand in &candidates {
+                    let repo = format!("cfs/{cand}");
+                    let path = format!("/v2/{repo}/manifests/{tag}");
+                    match http_fetch_bytes(src, &path, true, token_cache, MAX_MANIFEST_BYTES)? {
+                        HttpFetch::Ok(bytes) => {
+                            let val: Value = serde_json::from_slice(&bytes)?;
+                            let expanded =
+                                expand_manifest_or_index(src, &repo, val, token_cache)?;
+                            return Ok((expanded, repo));
                         }
+                        HttpFetch::NotFound => continue,
                     }
                 }
             }
@@ -950,7 +948,7 @@ fn scan_layer_for_bundle(
         let path = entry.path()?.to_string_lossy().into_owned();
         let clean = path.trim_start_matches("./").trim_start_matches('/');
         // Skip backing object files completely during EROFS metadata scan.
-        if clean.starts_with("objects/") || clean.starts_with("composefs/objects/") {
+        if clean.starts_with("objects/") {
             continue;
         }
         if is_sidecar_tar_path(clean) {
@@ -1097,9 +1095,7 @@ fn extract_missing_objects(
         }
         let path = entry.path()?.to_string_lossy().into_owned();
         let clean = path.trim_start_matches("./").trim_start_matches('/');
-        let obj_tail = clean
-            .strip_prefix("objects/")
-            .or_else(|| clean.strip_prefix("composefs/objects/"));
+        let obj_tail = clean.strip_prefix("objects/");
         let Some(tail) = obj_tail else {
             continue;
         };

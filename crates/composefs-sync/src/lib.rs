@@ -2442,7 +2442,7 @@ mod tests {
     fn should_delegate_to_oci_classifies_remotes_and_targets() {
         let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
         for remote in [
-            "http://127.0.0.1:15031/composefs",
+            "http://127.0.0.1:15031/cfs",
             "https://registry.example.com/cfs",
             "oci://ghcr.io/myorg",
             "ocidir:///srv/oci",
@@ -2473,7 +2473,7 @@ mod tests {
                 !should_delegate_to_oci(
                     &s(&[target]),
                     None,
-                    Some("http://127.0.0.1:15031/composefs")
+                    Some("http://127.0.0.1:15031/cfs")
                 ),
                 "expected non-OCI target={target} to stay on cfs"
             );
@@ -2482,7 +2482,7 @@ mod tests {
         assert!(!should_delegate_to_oci(
             &s(&["app"]),
             Some("signer"),
-            Some("http://127.0.0.1:15031/composefs")
+            Some("http://127.0.0.1:15031/cfs")
         ));
         assert!(!should_delegate_to_oci(
             &s(&["builder.example.com/app"]),
@@ -2499,7 +2499,7 @@ mod tests {
     #[test]
     fn local_ref_from_oci_spec_normalizes_urls_and_tags() {
         assert_eq!(
-            local_ref_from_oci_spec("http://127.0.0.1:15031/composefs/app:v2").unwrap(),
+            local_ref_from_oci_spec("http://127.0.0.1:15031/cfs/app:v2").unwrap(),
             "app.cfs"
         );
         assert_eq!(

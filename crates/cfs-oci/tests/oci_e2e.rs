@@ -660,7 +660,7 @@ fn cfs_pull_and_checkout_delegate_to_cfs_oci() {
     }
     fs::write(
         dst_cas.join("worker.conf"),
-        format!("remote = http://{addr}/composefs\n"),
+        format!("remote = http://{addr}/cfs\n"),
     )
     .unwrap();
 
@@ -681,7 +681,7 @@ fn cfs_pull_and_checkout_delegate_to_cfs_oci() {
         .args([
             "checkout",
             "--pull",
-            &format!("http://{addr}/composefs/app"),
+            &format!("http://{addr}/cfs/app"),
             checkout_dir.to_str().unwrap(),
         ])
         .output()

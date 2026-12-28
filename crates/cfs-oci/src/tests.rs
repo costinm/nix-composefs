@@ -9,7 +9,7 @@ use serde_json::Value;
 use super::*;
 
 const REF: &str = "devices/firmware.erofs";
-const API: &str = "/v2/composefs/devices/firmware.erofs";
+const API: &str = "/v2/cfs/devices/firmware.erofs";
 
 fn router(cas: &Path, cache: &Path) -> Router {
     fs::create_dir_all(cache.join("configs")).unwrap();
@@ -158,7 +158,7 @@ fn pull_reuses_layers_across_updates_gc_and_restart() {
         );
         assert!(!headers.contains_key(DIGEST_HEADER));
         assert!(!headers.contains_key(header::CONTENT_TYPE));
-        let wrong_repo = format!("/v2/composefs/unrelated/blobs/{digest}");
+        let wrong_repo = format!("/v2/cfs/unrelated/blobs/{digest}");
         assert_eq!(
             request(&app, Method::GET, &wrong_repo, None).await.0,
             StatusCode::NOT_FOUND
@@ -441,7 +441,7 @@ fn unservable_refs_and_objects_do_not_publish_broken_manifests() {
             let (status, _, body) = request(
                 &app,
                 Method::GET,
-                &format!("/v2/composefs/{invalid}/manifests/latest"),
+                &format!("/v2/cfs/{invalid}/manifests/latest"),
                 None,
             )
             .await;

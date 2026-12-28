@@ -593,8 +593,7 @@ async fn resolve(registry: Arc<Registry>, mut request: Request) -> Result<Respon
         return Ok(Json(json!({})).into_response());
     }
     let Some((repo, endpoint, reference)) = path
-        .strip_prefix("/v2/composefs/")
-        .or_else(|| path.strip_prefix("/v2/cfs/"))
+        .strip_prefix("/v2/cfs/")
         .and_then(|path| path.rsplit_once('/'))
         .and_then(|(path, reference)| {
             path.rsplit_once('/')
@@ -721,7 +720,7 @@ fn valid_ref(name: &str) -> bool {
 
     // OCI repository path components: alphanumeric runs separated by a dot,
     // one or two underscores, or one or more hyphens.
-    name.len() <= 255 - "composefs/".len()
+    name.len() <= 255 - "cfs/".len()
         && name.split('/').all(|component| {
             let mut rest = component.as_bytes();
             loop {

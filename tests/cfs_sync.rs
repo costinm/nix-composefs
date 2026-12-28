@@ -1689,7 +1689,7 @@ fn cfs_pull_execs_sibling_cfs_oci_for_oci_remotes() {
     fs::set_permissions(&mock_oci, fs::Permissions::from_mode(0o755)).unwrap();
 
     let cfg = tmp.path().join("cfs.conf");
-    fs::write(&cfg, "remote = http://127.0.0.1:15031/composefs\n").unwrap();
+    fs::write(&cfg, "remote = http://127.0.0.1:15031/cfs\n").unwrap();
 
     let out1 = Command::new(&cfs_bin)
         .env("CFS_CAS", &cas)
