@@ -2,8 +2,9 @@
 //! in pure Rust.
 //!
 //! Trust directory resolution:
-//! - If `/run/trust/cfs` exists, open only `/run/trust/cfs/<key-id>` (no fallback).
-//! - Otherwise, open `<cas>/trust/<key-id>`.
+//! - System mode: `/z/c/initos/trust` if present, else `/run/trust/cfs` if present,
+//!   else `<cas>/trust` (no fallback on permission errors, non-dirs, or broken symlinks).
+//! - Regular-user mode: `$XDG_CONFIG_HOME/cfs/trust` (`~/.config/cfs/trust`), else `<cas>/trust`.
 //!
 //! TODO: support signer-issued X.509 builder certificates (with a CN identifying
 //! builders) so signers can verify builder outputs without `--unverified`.
@@ -16,7 +17,8 @@ use anyhow::{bail, ensure, Context, Result};
 use cfs_sig::verify::parse_trusted_public_key;
 
 use crate::config::{
-    default_user_trust_dir, env_bool, CfsConfig, DEFAULT_RUNTIME_TRUST_DIR, DEFAULT_TRUST_DIR_NAME,
+    default_user_trust_dir, env_bool, CfsConfig, DEFAULT_RUNTIME_TRUST_DIR, DEFAULT_STATE_TRUST_DIR,
+    DEFAULT_TRUST_DIR_NAME,
 };
 use crate::store::{parse_keyed_sig_suffix, RefBundle};
 
@@ -30,14 +32,36 @@ pub fn resolve_trust_dir_with_runtime(cas: &Path, runtime_trust_dir: &Path) -> P
     }
 }
 
-/// Resolve the active trust directory (`/run/trust/cfs` if present, else `<cas>/trust`).
+/// Resolve the active system trust directory in priority order:
+/// `state_trust_dir` (`/z/c/initos/trust`) -> `runtime_trust_dir` (`/run/trust/cfs`) -> `<cas>/trust`.
+/// Only `ErrorKind::NotFound` falls through; permission errors, non-directories,
+/// and dangling symlinks fail closed on the first existing entry.
+pub fn resolve_trust_dir_with_defaults(
+    cas: &Path,
+    state_trust_dir: &Path,
+    runtime_trust_dir: &Path,
+) -> PathBuf {
+    match fs::symlink_metadata(state_trust_dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            resolve_trust_dir_with_runtime(cas, runtime_trust_dir)
+        }
+        _ => state_trust_dir.to_path_buf(),
+    }
+}
+
+/// Resolve the active trust directory (`/z/c/initos/trust`, else `/run/trust/cfs`, else `<cas>/trust`).
 pub fn resolve_trust_dir(cas: &Path) -> PathBuf {
-    resolve_trust_dir_with_runtime(cas, Path::new(DEFAULT_RUNTIME_TRUST_DIR))
+    resolve_trust_dir_with_defaults(
+        cas,
+        Path::new(DEFAULT_STATE_TRUST_DIR),
+        Path::new(DEFAULT_RUNTIME_TRUST_DIR),
+    )
 }
 
 /// Resolve the active trust directory for system mode vs regular-user mode.
 ///
-/// - System mode (`user_mode == false`): `/run/trust/cfs` unless `NotFound`, else `<cas>/trust`.
+/// - System mode (`user_mode == false`): `/z/c/initos/trust` unless `NotFound`,
+///   else `/run/trust/cfs` unless `NotFound`, else `<cas>/trust`.
 /// - Regular-user mode (`user_mode == true`): `$XDG_CONFIG_HOME/cfs/trust` / `~/.config/cfs/trust`
 ///   unless `NotFound`, in which case fall back to `<cas>/trust` only if `<cas>/trust` is not
 ///   `NotFound` (otherwise return the user config trust path so errors point there).
@@ -46,6 +70,7 @@ pub fn resolve_trust_dir_for_mode(cas: &Path, user_mode: bool) -> PathBuf {
     resolve_trust_dir_for_mode_with_dirs(
         cas,
         user_mode,
+        Path::new(DEFAULT_STATE_TRUST_DIR),
         Path::new(DEFAULT_RUNTIME_TRUST_DIR),
         user_trust.as_deref(),
     )
@@ -54,11 +79,12 @@ pub fn resolve_trust_dir_for_mode(cas: &Path, user_mode: bool) -> PathBuf {
 fn resolve_trust_dir_for_mode_with_dirs(
     cas: &Path,
     user_mode: bool,
+    state_trust_dir: &Path,
     runtime_trust_dir: &Path,
     user_config_trust_dir: Option<&Path>,
 ) -> PathBuf {
     if !user_mode {
-        return resolve_trust_dir_with_runtime(cas, runtime_trust_dir);
+        return resolve_trust_dir_with_defaults(cas, state_trust_dir, runtime_trust_dir);
     }
     let cas_trust = cas.join(DEFAULT_TRUST_DIR_NAME);
     if let Some(user_trust) = user_config_trust_dir {
@@ -485,35 +511,80 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cas = tmp.path().join("cas");
         let cas_trust = cas.join("trust");
+        let state_trust = tmp.path().join("state-trust");
         let runtime_trust = tmp.path().join("run-trust");
         let user_trust = tmp.path().join("user-config-trust");
 
-        // Neither exists: user mode points errors to user_trust; system mode points to cas_trust.
+        // None exist: user mode points errors to user_trust; system mode points to cas_trust.
         assert_eq!(
-            resolve_trust_dir_for_mode_with_dirs(&cas, true, &runtime_trust, Some(&user_trust)),
+            resolve_trust_dir_for_mode_with_dirs(
+                &cas,
+                true,
+                &state_trust,
+                &runtime_trust,
+                Some(&user_trust)
+            ),
             user_trust
         );
         assert_eq!(
-            resolve_trust_dir_for_mode_with_dirs(&cas, false, &runtime_trust, Some(&user_trust)),
+            resolve_trust_dir_for_mode_with_dirs(
+                &cas,
+                false,
+                &state_trust,
+                &runtime_trust,
+                Some(&user_trust)
+            ),
             cas_trust
         );
 
         // Only cas_trust exists: user mode falls back to cas_trust.
         fs::create_dir_all(&cas_trust).unwrap();
         assert_eq!(
-            resolve_trust_dir_for_mode_with_dirs(&cas, true, &runtime_trust, Some(&user_trust)),
+            resolve_trust_dir_for_mode_with_dirs(
+                &cas,
+                true,
+                &state_trust,
+                &runtime_trust,
+                Some(&user_trust)
+            ),
             cas_trust
         );
 
-        // Both user_trust and runtime_trust exist: user mode picks user_trust, system mode picks runtime_trust.
+        // All exist: user mode picks user_trust, system mode prefers state_trust over runtime_trust.
         fs::create_dir_all(&user_trust).unwrap();
+        fs::create_dir_all(&state_trust).unwrap();
         fs::create_dir_all(&runtime_trust).unwrap();
         assert_eq!(
-            resolve_trust_dir_for_mode_with_dirs(&cas, true, &runtime_trust, Some(&user_trust)),
+            resolve_trust_dir_for_mode_with_dirs(
+                &cas,
+                true,
+                &state_trust,
+                &runtime_trust,
+                Some(&user_trust)
+            ),
             user_trust
         );
         assert_eq!(
-            resolve_trust_dir_for_mode_with_dirs(&cas, false, &runtime_trust, Some(&user_trust)),
+            resolve_trust_dir_for_mode_with_dirs(
+                &cas,
+                false,
+                &state_trust,
+                &runtime_trust,
+                Some(&user_trust)
+            ),
+            state_trust
+        );
+
+        // Without state_trust, system mode falls back to runtime_trust.
+        fs::remove_dir(&state_trust).unwrap();
+        assert_eq!(
+            resolve_trust_dir_for_mode_with_dirs(
+                &cas,
+                false,
+                &state_trust,
+                &runtime_trust,
+                Some(&user_trust)
+            ),
             runtime_trust
         );
 
@@ -521,13 +592,19 @@ mod tests {
         fs::remove_dir(&user_trust).unwrap();
         fs::write(&user_trust, b"bad").unwrap();
         assert_eq!(
-            resolve_trust_dir_for_mode_with_dirs(&cas, true, &runtime_trust, Some(&user_trust)),
+            resolve_trust_dir_for_mode_with_dirs(
+                &cas,
+                true,
+                &state_trust,
+                &runtime_trust,
+                Some(&user_trust)
+            ),
             user_trust
         );
 
         // Without user_config_trust_dir, user mode uses cas_trust.
         assert_eq!(
-            resolve_trust_dir_for_mode_with_dirs(&cas, true, &runtime_trust, None),
+            resolve_trust_dir_for_mode_with_dirs(&cas, true, &state_trust, &runtime_trust, None),
             cas_trust
         );
     }

@@ -9,6 +9,7 @@ use anyhow::{bail, Context, Result};
 use rustix::process::geteuid;
 
 pub const DEFAULT_CAS_DIR: &str = "/nix/var/cfs";
+pub const DEFAULT_STATE_TRUST_DIR: &str = "/z/c/initos/trust";
 pub const DEFAULT_RUNTIME_TRUST_DIR: &str = "/run/trust/cfs";
 pub const DEFAULT_TRUST_DIR_NAME: &str = "trust";
 pub const DEFAULT_IMAGE_SUFFIX: &str = ".cfs";
@@ -474,7 +475,8 @@ pub fn ensure_default_config_for_mode(
         "# cfs worker configuration\n\
          # Values here provide defaults overridden by CFS_* env vars and CLI flags.\n\
          # Trusted public keys (one extensionless file per 16-hex key ID):\n\
-         #   - /run/trust/cfs/<key-id> (exclusive when directory exists; no fallback)\n",
+         #   - /z/c/initos/trust/<key-id> (preferred encrypted STATE anchor when present)\n\
+         #   - /run/trust/cfs/<key-id> (fallback when /z/c/initos/trust is absent)\n",
     );
     if user_mode {
         content.push_str("#   - $XDG_CONFIG_HOME/cfs/trust/<key-id> (or ~/.config/cfs/trust/<key-id>)\n");
