@@ -155,6 +155,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "cfs-fuse"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cfs-9p",
+ "cfs-cas",
+ "cfs-sig",
+ "clap",
+ "composefs",
+ "ed25519-dalek",
+ "fs-verity",
+ "hex",
+ "rand",
+ "rustix",
+ "soft-verity",
+ "tempfile",
+ "tokio",
+ "zerocopy",
+]
+
+[[package]]
 name = "cfs-oci"
 version = "0.1.0"
 dependencies = [
@@ -1056,6 +1077,19 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys",
+]
+
+[[package]]
+name = "soft-verity"
+version = "0.1.0"
+dependencies = [
+ "cfs-9p",
+ "fs-verity",
+ "hex",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "zerocopy",
 ]
 
 [[package]]

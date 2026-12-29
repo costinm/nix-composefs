@@ -9,6 +9,8 @@ members = [
     "crates/cfs-cas",
     "crates/composefs-sync",
     "crates/cfs-oci",
+    "crates/soft-verity",
+    "crates/cfs-fuse",
 ]
 
 [package]

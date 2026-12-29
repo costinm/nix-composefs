@@ -1,0 +1,38 @@
+[package]
+name = "cfs-fuse"
+version = "0.1.0"
+edition = "2021"
+autobins = false
+publish = false
+description = "Unprivileged async Tokio FUSE mount for composefs EROFS images with soft-verity block verification and access tracing"
+license = "MIT"
+
+[[bin]]
+name = "cfs-fuse"
+path = "src/main.rs"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = { version = "1", default-features = false }
+cfs-9p = { path = "../cfs-9p" }
+cfs-cas = { path = "../cfs-cas", features = ["mount"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+composefs = { path = "../composefs", default-features = false }
+fs-verity = { path = "../fs-verity", default-features = false, features = ["merkle"] }
+hex = "0.4"
+rustix = { version = "1", default-features = false, features = ["fs", "mm", "net", "pipe", "process", "std"] }
+soft-verity = { path = "../soft-verity", features = ["std", "cfs-9p"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+zerocopy = { version = "0.8.0", default-features = false, features = ["derive", "std"] }
+
+[dev-dependencies]
+cfs-sig = { path = "../cfs-sig", features = ["sign"] }
+ed25519-dalek = { version = "2", features = ["std", "rand_core"] }
+rand = "0.8"
+tempfile = "3"
+
+[lints.rust]
+missing_debug_implementations = "deny"
+unsafe_code = "deny"
