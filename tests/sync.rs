@@ -258,7 +258,6 @@ fn real_v1_erofs_pull_verify_and_checkout_roundtrip() {
         cas: dst_cas.clone(),
         image: ref_name.to_owned(),
         dest: checkout_dir.clone(),
-        subpath: None,
         require_verity: false,
         skip_verity: false,
         register_nix_db: false,

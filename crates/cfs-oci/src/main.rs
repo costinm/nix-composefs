@@ -75,10 +75,6 @@ struct PullArgs {
     #[arg(long)]
     unverified: bool,
 
-    /// Require signature verification and download-time digest checks (overrides user-mode/config/env defaults).
-    #[arg(long, conflicts_with = "unverified")]
-    verify: bool,
-
     /// Stage the pulled ref into `<name>-next.cfs` (auto-assigns `<name>-<N>.cfs` locally if unversioned).
     #[arg(long)]
     next: bool,
@@ -170,7 +166,7 @@ fn run_pull(cas: PathBuf, user_mode: bool, args: PullArgs) -> Result<()> {
         )?);
     }
 
-    let unverified_mode = resolve_unverified(args.verify, args.unverified, &cfg, false)?;
+    let unverified_mode = resolve_unverified(false, args.unverified, &cfg, false)?;
     let skip_verity = unverified_mode || user_mode;
     let skip_hash = user_mode && unverified_mode;
     let verify = if unverified_mode {

@@ -51,10 +51,8 @@ pub struct CheckoutOptions {
     pub cas: PathBuf,
     /// Image ref name under `<cas>/images/refs/`, digest in `<cas>/images/`, or path to an image file.
     pub image: String,
-    /// Destination directory (or target path when checking out a single-file `--subpath`).
+    /// Destination directory.
     pub dest: PathBuf,
-    /// Optional subpath within the EROFS image to check out (default: full root tree).
-    pub subpath: Option<PathBuf>,
     /// Require kernel fs-verity to be enabled on every external object.
     pub require_verity: bool,
     /// Skip kernel fs-verity ioctls while still verifying userspace `fsverity-sha256-12` digests.
@@ -76,10 +74,8 @@ pub struct ExportOptions {
     pub cas: PathBuf,
     /// Image ref name under `<cas>/images/refs/`, digest in `<cas>/images/`, or path to an image file.
     pub image: String,
-    /// Destination directory (or target path when exporting a single-file `--subpath`).
+    /// Destination directory for independent R/W copies.
     pub dest: PathBuf,
-    /// Optional subpath within the EROFS image to export (default: full root tree).
-    pub subpath: Option<PathBuf>,
     /// Require kernel fs-verity to be enabled on every backing CAS object.
     pub require_verity: bool,
     /// Skip kernel fs-verity ioctls while still verifying userspace `fsverity-sha256-12` digests.
@@ -106,6 +102,18 @@ pub struct CheckoutReport {
     pub nix_registered_paths: usize,
     pub registration: String,
     pub opt_links: Vec<PathBuf>,
+    pub gc_roots: Vec<PathBuf>,
+}
+
+/// Summary returned by [`checkout_versioned`].
+#[derive(Debug, Clone)]
+pub struct VersionedCheckoutReport {
+    pub dest: PathBuf,
+    pub link: PathBuf,
+    pub digest8: String,
+    pub previous_target: Option<PathBuf>,
+    pub reused: bool,
+    pub checkout: CheckoutReport,
 }
 
 /// Summary statistics returned by [`export`].
@@ -144,6 +152,177 @@ fn resolve_default_opt_base_inner(
     home.filter(|h| !h.as_os_str().is_empty())
         .map(|h| h.join("opt"))
         .context("HOME is not set; pass explicit DEST directory to `cfs checkout`")
+}
+
+/// Check out an image into `<cas>/checkouts/<app_name>-<digest8>` and atomically
+/// point `<opt_base>/<app_name>` at it. Existing non-symlink entries at
+/// `<opt_base>/<app_name>` are refused. Older versioned directories stay intact
+/// until removed and collected by `cfs gc`.
+pub fn checkout_versioned(
+    cas: &Path,
+    image: &str,
+    opt_base: &Path,
+    app_name: &str,
+    skip_verity: bool,
+) -> Result<VersionedCheckoutReport> {
+    validate_opt_entry_name(app_name)?;
+    let link = opt_base.join(app_name);
+    match std::fs::symlink_metadata(&link) {
+        Ok(meta) if !meta.file_type().is_symlink() => {
+            bail!(
+                "refusing to replace existing non-symlink {:?} with symlink",
+                link
+            );
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("inspecting {:?}", link)),
+    }
+    let previous_target = std::fs::read_link(&link).ok();
+
+    let cas_abs = cas
+        .canonicalize()
+        .with_context(|| format!("resolving CAS directory {:?}", cas))?;
+    let image_path = resolve_image_path(&cas_abs, image)?;
+    let image_abs = image_path.canonicalize().unwrap_or(image_path);
+    let image_bytes = std::fs::read(&image_abs)
+        .with_context(|| format!("reading EROFS image {:?}", image_abs))?;
+    let digest = fs_verity::compute_verity_sha256(&image_bytes);
+    let digest8 = hex::encode(&digest[..4]);
+
+    let checkouts_dir = cas_abs.join("checkouts");
+    let dest = checkouts_dir.join(format!("{app_name}-{digest8}"));
+    let (reused, checkout_report) = if dest.is_dir() {
+        (true, CheckoutReport::default())
+    } else {
+        std::fs::create_dir_all(&checkouts_dir)
+            .with_context(|| format!("creating checkouts directory {:?}", checkouts_dir))?;
+        let seq = EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_dest = checkouts_dir.join(format!(
+            ".{app_name}-{digest8}.tmp.{}.{}",
+            std::process::id(),
+            seq
+        ));
+        if tmp_dest.exists() {
+            let _ = std::fs::remove_dir_all(&tmp_dest);
+        }
+        let image_spec = image_abs
+            .to_str()
+            .context("resolved image path is not valid UTF-8")?
+            .to_owned();
+        let report = match checkout(&CheckoutOptions {
+            cas: cas_abs.clone(),
+            image: image_spec,
+            dest: tmp_dest.clone(),
+            require_verity: false,
+            skip_verity,
+            register_nix_db: false,
+            force: false,
+            print_nix_db: false,
+            nix_store_prefix: String::new(),
+        }) {
+            Ok(report) => report,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&tmp_dest);
+                return Err(err);
+            }
+        };
+        if let Err(err) = std::fs::rename(&tmp_dest, &dest) {
+            let _ = std::fs::remove_dir_all(&tmp_dest);
+            if dest.is_dir() {
+                (true, CheckoutReport::default())
+            } else {
+                return Err(err).with_context(|| format!("renaming {:?} to {:?}", tmp_dest, dest));
+            }
+        } else {
+            (false, report)
+        }
+    };
+
+    std::fs::create_dir_all(opt_base)
+        .with_context(|| format!("creating opt directory {:?}", opt_base))?;
+    let opt_fd = open(
+        opt_base,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("opening opt directory {:?}", opt_base))?;
+    match statat(&opt_fd, app_name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) if FileType::from_raw_mode(st.st_mode) != FileType::Symlink => {
+            bail!(
+                "refusing to replace existing non-symlink {:?} with symlink to {:?}",
+                link,
+                dest
+            );
+        }
+        Ok(_) | Err(Errno::NOENT) => {
+            replace_symlinkat(&dest, &opt_fd, Path::new(app_name))
+                .with_context(|| format!("updating symlink {:?} -> {:?}", link, dest))?;
+        }
+        Err(e) => return Err(e).with_context(|| format!("inspecting {:?}", link)),
+    }
+
+    Ok(VersionedCheckoutReport {
+        dest,
+        link,
+        digest8,
+        previous_target,
+        reused,
+        checkout: checkout_report,
+    })
+}
+
+/// Extract `<digest8>` from a `<cas>/checkouts/<app>-<digest8>` path.
+pub fn checkout_dir_digest8(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let (prefix, suffix) = name.rsplit_once('-')?;
+    if !prefix.is_empty()
+        && suffix.len() == 8
+        && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        Some(suffix.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Discover symlinks in `opt_base` that point to `<cas>/checkouts/<app>-<digest8>`.
+pub fn list_tracked_checkouts(cas: &Path, opt_base: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let entries = match std::fs::read_dir(opt_base) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading directory {:?}", opt_base)),
+    };
+    let checkouts_abs = cas
+        .canonicalize()
+        .unwrap_or_else(|_| cas.to_path_buf())
+        .join("checkouts");
+    let checkouts_raw = cas.join("checkouts");
+
+    let mut tracked = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_symlink() {
+            continue;
+        }
+        let target = std::fs::read_link(entry.path())?;
+        let parent = target.parent();
+        if parent != Some(checkouts_abs.as_path()) && parent != Some(checkouts_raw.as_path()) {
+            continue;
+        }
+        if checkout_dir_digest8(&target).is_none() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if validate_opt_entry_name(&name).is_err() {
+            continue;
+        }
+        tracked.push((name, target));
+    }
+    tracked.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(tracked)
 }
 
 /// Resolve the default parent directory for 1-arg `cfs checkout <IMAGE>`:
@@ -204,131 +383,22 @@ fn open_and_parse_image(
     Ok((objects_fd, fs))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn materialize_target(
-    fs: &FileSystem<Sha256HashValue>,
-    root_dir: &Directory<RegularFile<Sha256HashValue>>,
-    container_store_dir: Option<&Directory<RegularFile<Sha256HashValue>>>,
-    objects_fd: &OwnedFd,
-    dest: &Path,
-    subpath_parts: &[OsString],
-    mode: CheckoutMode,
-    require_verity: bool,
-    skip_verity: bool,
-    skip_top_entries: &HashSet<OsString>,
-    verified_objects: &mut HashMap<Sha256HashValue, VerifiedObj>,
-    report: &mut CheckoutReport,
-) -> Result<()> {
-    if subpath_parts.is_empty() {
-        materialize_directory_root(
-            root_dir,
-            &fs.leaves,
-            objects_fd,
-            dest,
-            mode,
-            require_verity,
-            skip_verity,
-            skip_top_entries,
-            verified_objects,
-            report,
-        )?;
-        return Ok(());
-    }
-
-    let target = match resolve_inode(&fs.root, subpath_parts) {
-        Ok(node) => node,
-        Err(orig_err) => {
-            if let Some(store_dir) = container_store_dir {
-                resolve_inode(store_dir, subpath_parts).map_err(|_| orig_err)?
-            } else {
-                return Err(orig_err);
-            }
-        }
-    };
-    match target {
-        Inode::Directory(dir) => {
-            materialize_directory_root(
-                dir,
-                &fs.leaves,
-                objects_fd,
-                dest,
-                mode,
-                require_verity,
-                skip_verity,
-                skip_top_entries,
-                verified_objects,
-                report,
-            )?;
-        }
-        Inode::Leaf(leaf_id, _) => {
-            let leaf = fs
-                .leaves
-                .get(leaf_id.0)
-                .with_context(|| format!("missing leaf {}", leaf_id.0))?;
-            let (parent_path, file_name) = if dest.is_dir() {
-                let name = subpath_parts
-                    .last()
-                    .expect("non-empty subpath has last component")
-                    .as_os_str()
-                    .to_owned();
-                (dest, name)
-            } else {
-                let parent = dest
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."));
-                let name = dest
-                    .file_name()
-                    .with_context(|| format!("destination path has no file name: {:?}", dest))?
-                    .to_owned();
-                (parent, name)
-            };
-            std::fs::create_dir_all(parent_path)
-                .with_context(|| format!("creating destination parent {:?}", parent_path))?;
-            let parent_fd = open(
-                parent_path,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .with_context(|| format!("opening destination directory {:?}", parent_path))?;
-            materialize_leaf(
-                leaf,
-                objects_fd,
-                &parent_fd,
-                &file_name,
-                mode,
-                require_verity,
-                skip_verity,
-                verified_objects,
-                report,
-            )?;
-        }
-    }
-    Ok(())
-}
-
-/// Materialize a composefs EROFS image (or a subpath of it) into `opts.dest`
-/// by hardlinking external files from `<cas>/objects/xx/<62-hex>` and verifying
-/// / enabling `fs-verity` on each backing object.
+/// Materialize a composefs EROFS image into `opts.dest` by hardlinking
+/// external files from `<cas>/objects/xx/<62-hex>` and verifying / enabling
+/// `fs-verity` on each backing object.
 pub fn checkout(opts: &CheckoutOptions) -> Result<CheckoutReport> {
     let (objects_fd, fs) = open_and_parse_image(&opts.cas, &opts.image)?;
 
     let mut report = CheckoutReport::default();
 
-    let subpath_parts = match &opts.subpath {
-        Some(sub) => parse_subpath(sub)?,
-        None => Vec::new(),
-    };
-
     let container_store_dir = resolve_store_dir(&fs.root);
-    let extract_store_only = subpath_parts.is_empty()
-        && (opts.register_nix_db
-            || opts.print_nix_db
-            || (!opts.nix_store_prefix.is_empty()
-                && (opts.dest == Path::new(&opts.nix_store_prefix)
-                    || opts
-                        .dest
-                        .ends_with(opts.nix_store_prefix.trim_start_matches('/')))));
+    let extract_store_only = opts.register_nix_db
+        || opts.print_nix_db
+        || (!opts.nix_store_prefix.is_empty()
+            && (opts.dest == Path::new(&opts.nix_store_prefix)
+                || opts
+                    .dest
+                    .ends_with(opts.nix_store_prefix.trim_start_matches('/'))));
     let checkout_dir = if extract_store_only {
         container_store_dir.unwrap_or(&fs.root)
     } else {
@@ -337,7 +407,7 @@ pub fn checkout(opts: &CheckoutOptions) -> Result<CheckoutReport> {
     let reg_store_dir = container_store_dir.unwrap_or(&fs.root);
 
     let mut skip_top_entries = HashSet::new();
-    if subpath_parts.is_empty() && opts.register_nix_db && !opts.print_nix_db && !opts.force {
+    if opts.register_nix_db && !opts.print_nix_db && !opts.force {
         let prefix = opts.nix_store_prefix.trim_end_matches('/');
         let mut present_entries: Vec<(OsString, String)> = Vec::new();
         for (name_os, _) in checkout_dir.entries() {
@@ -365,13 +435,11 @@ pub fn checkout(opts: &CheckoutOptions) -> Result<CheckoutReport> {
 
     let mut verified_objects: HashMap<Sha256HashValue, VerifiedObj> = HashMap::new();
 
-    if let Err(err) = materialize_target(
-        &fs,
+    if let Err(err) = materialize_directory_root(
         checkout_dir,
-        container_store_dir,
+        &fs.leaves,
         &objects_fd,
         &opts.dest,
-        &subpath_parts,
         CheckoutMode::Hardlink,
         opts.require_verity,
         opts.skip_verity,
@@ -393,7 +461,6 @@ pub fn checkout(opts: &CheckoutOptions) -> Result<CheckoutReport> {
             reg_store_dir,
             &fs.leaves,
             &objects_fd,
-            &subpath_parts,
             &opts.nix_store_prefix,
             &skip_top_entries,
         )?;
@@ -406,42 +473,44 @@ pub fn checkout(opts: &CheckoutOptions) -> Result<CheckoutReport> {
     }
 
     if extract_store_only {
-        if let Some(opt_dir) = derive_store_opt_dir(&opts.dest) {
-            report.opt_links = materialize_opt_store_links(
+        let opt_dir = derive_store_opt_dir(&opts.dest);
+        let gcroots_dir = derive_store_gcroots_dir(&opts.dest);
+        if opt_dir.is_some() || gcroots_dir.is_some() {
+            let links = collect_opt_store_links(
                 &fs.root,
                 &fs.leaves,
                 container_store_dir,
-                &opt_dir,
                 &opts.nix_store_prefix,
-            )?;
+            );
+            if !links.is_empty() {
+                if let Some(opt_dir) = opt_dir {
+                    report.opt_links = materialize_symlink_map(&links, &opt_dir, "opt")?;
+                }
+                if let Some(gcroots_dir) = gcroots_dir {
+                    report.gc_roots = materialize_symlink_map(&links, &gcroots_dir, "gcroots")?;
+                }
+            }
         }
     }
 
     Ok(report)
 }
 
-/// Export a composefs EROFS image (or a subpath of it) into `opts.dest`
-/// as independent writable files (`FICLONE` CoW reflink with streaming copy
-/// fallback), verifying backing CAS objects without mutating `<cas>`.
+/// Export a composefs EROFS image into `opts.dest` as independent writable
+/// files (`FICLONE` CoW reflink with streaming copy fallback), verifying
+/// backing CAS objects without mutating `<cas>`.
 pub fn export(opts: &ExportOptions) -> Result<ExportReport> {
     let (objects_fd, fs) = open_and_parse_image(&opts.cas, &opts.image)?;
     let mut report = CheckoutReport::default();
 
-    let subpath_parts = match &opts.subpath {
-        Some(sub) => parse_subpath(sub)?,
-        None => Vec::new(),
-    };
-    let container_store_dir = resolve_store_dir(&fs.root);
     let skip_top_entries = HashSet::new();
     let mut verified_objects: HashMap<Sha256HashValue, VerifiedObj> = HashMap::new();
 
-    materialize_target(
-        &fs,
+    materialize_directory_root(
         &fs.root,
-        container_store_dir,
+        &fs.leaves,
         &objects_fd,
         &opts.dest,
-        &subpath_parts,
         CheckoutMode::CopyRw,
         opts.require_verity,
         opts.skip_verity,
@@ -475,6 +544,17 @@ fn derive_store_opt_dir(dest: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(nix_dir.parent()?.join("opt"))
+}
+
+fn derive_store_gcroots_dir(dest: &Path) -> Option<PathBuf> {
+    if dest.file_name() != Some(OsStr::new("store")) {
+        return None;
+    }
+    let nix_dir = dest.parent()?;
+    if nix_dir.file_name() != Some(OsStr::new("nix")) {
+        return None;
+    }
+    Some(nix_dir.join("var/nix/gcroots"))
 }
 
 fn collect_opt_store_links(
@@ -529,30 +609,27 @@ fn collect_opt_store_links(
     links
 }
 
-fn materialize_opt_store_links(
-    root: &Directory<RegularFile<Sha256HashValue>>,
-    leaves: &[Leaf<RegularFile<Sha256HashValue>>],
-    container_store_dir: Option<&Directory<RegularFile<Sha256HashValue>>>,
-    opt_dir: &Path,
-    nix_store_prefix: &str,
+fn materialize_symlink_map(
+    links: &[(String, PathBuf)],
+    dir: &Path,
+    label: &str,
 ) -> Result<Vec<PathBuf>> {
-    let links = collect_opt_store_links(root, leaves, container_store_dir, nix_store_prefix);
     if links.is_empty() {
         return Ok(Vec::new());
     }
-    std::fs::create_dir_all(opt_dir)
-        .with_context(|| format!("creating opt link directory {:?}", opt_dir))?;
-    let opt_fd = open(
-        opt_dir,
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("creating {label} link directory {:?}", dir))?;
+    let dir_fd = open(
+        dir,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .with_context(|| format!("opening opt link directory {:?}", opt_dir))?;
+    .with_context(|| format!("opening {label} link directory {:?}", dir))?;
 
     let mut created = Vec::with_capacity(links.len());
     for (name, target) in links {
-        let link_path = opt_dir.join(&name);
-        match statat(&opt_fd, &name, AtFlags::SYMLINK_NOFOLLOW) {
+        let link_path = dir.join(name);
+        match statat(&dir_fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) if FileType::from_raw_mode(st.st_mode) != FileType::Symlink => {
                 bail!(
                     "refusing to replace existing non-symlink {:?} with symlink to {:?}",
@@ -561,12 +638,13 @@ fn materialize_opt_store_links(
                 );
             }
             Ok(_) | Err(Errno::NOENT) => {
-                replace_symlinkat(&target, &opt_fd, Path::new(&name))
-                    .with_context(|| format!("updating opt symlink {:?} -> {:?}", link_path, target))?;
+                replace_symlinkat(target, &dir_fd, Path::new(name)).with_context(|| {
+                    format!("updating {label} symlink {:?} -> {:?}", link_path, target)
+                })?;
                 created.push(link_path);
             }
             Err(e) => {
-                return Err(e).with_context(|| format!("inspecting opt entry {:?}", link_path));
+                return Err(e).with_context(|| format!("inspecting {label} entry {:?}", link_path));
             }
         }
     }
@@ -609,44 +687,6 @@ pub fn resolve_image_path(cas: &Path, image: &str) -> Result<PathBuf> {
         cas,
         cas
     );
-}
-
-fn parse_subpath(sub: &Path) -> Result<Vec<std::ffi::OsString>> {
-    let mut parts = Vec::new();
-    for c in sub.components() {
-        match c {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(p) => parts.push(p.to_os_string()),
-            Component::ParentDir | Component::Prefix(_) => {
-                bail!("invalid subpath component in {:?}", sub);
-            }
-        }
-    }
-    Ok(parts)
-}
-
-fn resolve_inode<'a>(
-    root: &'a Directory<RegularFile<Sha256HashValue>>,
-    parts: &[std::ffi::OsString],
-) -> Result<&'a Inode<RegularFile<Sha256HashValue>>> {
-    let mut cur_dir = root;
-    for (idx, part) in parts.iter().enumerate() {
-        let child = cur_dir
-            .entries()
-            .find(|(name, _)| *name == part.as_os_str())
-            .map(|(_, inode)| inode)
-            .with_context(|| format!("subpath entry not found: {:?}", part))?;
-        if idx + 1 == parts.len() {
-            return Ok(child);
-        }
-        match child {
-            Inode::Directory(d) => cur_dir = d,
-            Inode::Leaf(_, _) => {
-                bail!("subpath component {:?} is not a directory", part);
-            }
-        }
-    }
-    unreachable!("parse_subpath yielded empty slice before resolve_inode")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1319,7 +1359,6 @@ fn build_nix_registration(
     store_root: &Directory<RegularFile<Sha256HashValue>>,
     leaves: &[Leaf<RegularFile<Sha256HashValue>>],
     objects_fd: &OwnedFd,
-    subpath_parts: &[std::ffi::OsString],
     nix_store_prefix: &str,
     skip_top_entries: &HashSet<OsString>,
 ) -> Result<RegistrationBatch> {
@@ -1329,8 +1368,6 @@ fn build_nix_registration(
     // Map every Nix32 hash present at top-level of `store_root` to its full store path
     // so reference scanning still records dependencies that were already valid and skipped.
     let mut known_hashes: HashMap<[u8; NIX32_HASH_LEN], String> = HashMap::new();
-    let mut all_top_entries: BTreeMap<String, &Inode<RegularFile<Sha256HashValue>>> =
-        BTreeMap::new();
     let mut register_entries: BTreeMap<String, &Inode<RegularFile<Sha256HashValue>>> =
         BTreeMap::new();
 
@@ -1343,7 +1380,6 @@ fn build_nix_registration(
             let mut key = [0u8; NIX32_HASH_LEN];
             key.copy_from_slice(sp.hash.as_bytes());
             known_hashes.insert(key, full_path.clone());
-            all_top_entries.insert(full_path.clone(), inode);
             if !skip_top_entries.contains(name_os) {
                 register_entries.insert(full_path, inode);
             }
@@ -1351,25 +1387,7 @@ fn build_nix_registration(
     }
 
     let selected: Vec<(String, &Inode<RegularFile<Sha256HashValue>>)> =
-        if let Some(first) = subpath_parts.first() {
-            let Some(name_str) = first.to_str() else {
-                return Ok(RegistrationBatch {
-                    count: 0,
-                    text: String::new(),
-                });
-            };
-            if let Ok(sp) = StorePath::parse(name_str) {
-                let full_path = format!("{}/{}", prefix, sp.entry());
-                match all_top_entries.get(&full_path) {
-                    Some(inode) => vec![(full_path, *inode)],
-                    None => Vec::new(),
-                }
-            } else {
-                Vec::new()
-            }
-        } else {
-            register_entries.into_iter().collect()
-        };
+        register_entries.into_iter().collect();
 
     if selected.is_empty() {
         return Ok(RegistrationBatch {
@@ -1848,5 +1866,21 @@ mod tests {
         );
         assert_eq!(derive_store_opt_dir(Path::new("/tmp/custom-store")), None);
         assert_eq!(derive_store_opt_dir(Path::new("/tmp/other/store")), None);
+    }
+
+    #[test]
+    fn derive_store_gcroots_dir_maps_nix_store_to_gcroots() {
+        assert_eq!(
+            derive_store_gcroots_dir(Path::new("/nix/store")),
+            Some(PathBuf::from("/nix/var/nix/gcroots"))
+        );
+        assert_eq!(
+            derive_store_gcroots_dir(Path::new("/tmp/nix-root/nix/store")),
+            Some(PathBuf::from("/tmp/nix-root/nix/var/nix/gcroots"))
+        );
+        assert_eq!(
+            derive_store_gcroots_dir(Path::new("/tmp/custom-store")),
+            None
+        );
     }
 }

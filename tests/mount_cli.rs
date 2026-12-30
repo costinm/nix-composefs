@@ -70,26 +70,11 @@ fn mount_and_umount_cli_validation_and_restricted_mode() {
     assert!(!too_deep.status.success());
     assert!(String::from_utf8_lossy(&too_deep.stderr).contains("1..=4 path segments"));
 
-    // 2. --restricted rejects custom mountpoint.
-    let out = Command::new(cfs_sync_bin())
-        .args(["mount", "--restricted", "--", "app", "/opt/custom"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("custom mountpoint is disallowed with --restricted"),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    // 3. --restricted rejects --unverified both as flag and after `--`, and legacy flags fail.
-    let out = Command::new(cfs_sync_bin())
-        .args(["mount", "--restricted", "--unverified", "app"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-
+    // 2. Removed `--restricted` flag is rejected on `mount`, `umount`, and `slot`.
     for bad_flags in [
+        vec!["mount", "--restricted", "--", "app"],
+        vec!["umount", "--restricted", "--", "app"],
+        vec!["slot", "switch", "--restricted", "app"],
         vec!["mount", "--pub-key", "AAAA", "app"],
         vec!["mount", "--cert", "/tmp/x", "app"],
         vec!["mount", "--verify-db", "app"],
@@ -99,20 +84,9 @@ fn mount_and_umount_cli_validation_and_restricted_mode() {
         assert!(!out.status.success(), "expected {bad_flags:?} to fail");
     }
 
+    // 3. Removed `--cas` flag is rejected by CLI parsing.
     let out = Command::new(cfs_sync_bin())
-        .args(["mount", "--restricted", "--", "--unverified"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("invalid image name"),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    // 4. Removed `--cas` flag is rejected by CLI parsing.
-    let out = Command::new(cfs_sync_bin())
-        .args(["--cas", cas.to_str().unwrap(), "mount", "--restricted", "--", "app"])
+        .args(["--cas", cas.to_str().unwrap(), "mount", "--", "app"])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -122,12 +96,12 @@ fn mount_and_umount_cli_validation_and_restricted_mode() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // 5. CFS_UNVERIFIED=1 and CFS_CAS=<tmp> are ignored under --restricted.
+    // 4. Restricted `cfs ctl` rejects bad targets/flags and ignores CFS_UNVERIFIED/CFS_CAS.
     let out = Command::new(cfs_sync_bin())
         .env("CFS_UNVERIFIED", "1")
         .env("CFS_CAS", &cas)
         .env("CFS_CONFIG", cas.join("nonexistent-cfg"))
-        .args(["mount", "--restricted", "--", "unsigned"])
+        .args(["ctl", "--", "unsigned"])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -136,7 +110,7 @@ fn mount_and_umount_cli_validation_and_restricted_mode() {
         stderr.contains("no signing key")
             || stderr.contains("not found")
             || stderr.contains("/nix/var/cfs"),
-        "expected restricted mode to ignore CFS_UNVERIFIED/CFS_CAS and use /nix/var/cfs, got: {stderr}"
+        "expected ctl restricted mode to ignore CFS_UNVERIFIED/CFS_CAS and use /nix/var/cfs, got: {stderr}"
     );
     assert!(!stderr.contains(&cas.display().to_string()));
 
@@ -165,30 +139,20 @@ fn mount_and_umount_cli_validation_and_restricted_mode() {
     assert!(!out.status.success());
     assert!(!mnt_tampered.exists());
 
-    // 7. umount --restricted rejections.
+    // 7. `ctl -- umount` rejections.
     let out = Command::new(cfs_sync_bin())
-        .args(["umount", "--restricted", "--", "/opt/app"])
+        .args(["ctl", "--", "umount", "/opt/app"])
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("invalid image name"),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
 
     let out = Command::new(cfs_sync_bin())
-        .args(["umount", "--restricted", "--", "../bad"])
+        .args(["ctl", "--", "umount", "../bad"])
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("invalid image name"),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
 
-    // 8. slot switch/promote/mount-all expose `--link-opt`.
+    // 8. slot switch/rollback/promote/mount-all no longer expose `--link-mnt` / `--link-opt` (enabled by default).
     for sub in ["switch", "rollback", "promote", "mount-all"] {
         let help = Command::new(cfs_sync_bin())
             .args(["slot", sub, "--help"])
@@ -197,8 +161,8 @@ fn mount_and_umount_cli_validation_and_restricted_mode() {
         assert!(help.status.success(), "slot {sub} --help failed");
         let stdout = String::from_utf8_lossy(&help.stdout);
         assert!(
-            stdout.contains("--link-opt"),
-            "slot {sub} --help missing --link-opt: {stdout}"
+            !stdout.contains("--link-opt") && !stdout.contains("--link-mnt"),
+            "slot {sub} --help should omit --link-opt/--link-mnt: {stdout}"
         );
     }
 

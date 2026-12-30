@@ -65,12 +65,8 @@ struct BuildArgs {
     #[command(flatten)]
     common: NixTargetArgs,
 
-    /// Populate CAS via copy/CoW reflink without mutating source files.
-    #[arg(long, conflicts_with = "no_copy")]
-    copy: bool,
-
     /// Index source paths in `<cas>/sources.redb` without copying object files into `<cas>/objects`.
-    #[arg(long, conflicts_with = "copy")]
+    #[arg(long)]
     no_copy: bool,
 
     /// Emit native tree-relative `trusted.overlay.redirect` paths (`/<path>`), storing the
@@ -116,11 +112,9 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn select_build_mode(copy: bool, no_copy: bool, native: bool) -> BuildMode {
-    if no_copy || (native && !copy) {
+fn select_build_mode(no_copy: bool, native: bool) -> BuildMode {
+    if no_copy || native {
         BuildMode::Direct
-    } else if copy {
-        BuildMode::Copy
     } else {
         BuildMode::Auto
     }
@@ -141,7 +135,7 @@ fn run() -> Result<()> {
 
     match cli.command {
         Commands::Build(args) => {
-            let mode = select_build_mode(args.copy, args.no_copy, args.native);
+            let mode = select_build_mode(args.no_copy, args.native);
             dispatch_nix(args.common, cas, mode, args.native, true)
         }
         Commands::Commit(args) => dispatch_nix(args.common, cas, BuildMode::InPlace, false, false),
@@ -389,7 +383,6 @@ fn run_checkout(cas: PathBuf, user_mode: bool, mut args: CheckoutArgs) -> Result
         cas,
         image: args.image,
         dest: dest.clone(),
-        subpath: None,
         require_verity: false,
         skip_verity,
         register_nix_db: !args.no_import,
@@ -424,6 +417,9 @@ fn run_checkout(cas: PathBuf, user_mode: bool, mut args: CheckoutArgs) -> Result
     };
     for link in &report.opt_links {
         summary.push_str(&format!(" link={:?}", link));
+    }
+    for gcroot in &report.gc_roots {
+        summary.push_str(&format!(" gcroot={:?}", gcroot));
     }
     println!("{summary}");
     Ok(())

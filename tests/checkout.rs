@@ -1,5 +1,5 @@
 //! Integration tests for hardlink checkout, arbitrary source directory builds,
-//! GC hardlink preservation, subpath extraction, and Nix DB registration.
+//! GC hardlink preservation, and Nix DB registration.
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
@@ -56,7 +56,6 @@ fn checkout_arbitrary_directory_hardlinks_and_gc_protects() {
         cas: cas.clone(),
         image: "rootfs.composefs".into(),
         dest: dest.clone(),
-        subpath: None,
         require_verity: false,
         skip_verity: false,
         register_nix_db: false,
@@ -107,78 +106,6 @@ fn checkout_arbitrary_directory_hardlinks_and_gc_protects() {
     assert_eq!(gc_report.objects_reachable, 0);
     assert_eq!(gc_report.objects_hardlinked_kept, 2);
     assert_eq!(gc_report.objects_removed, 1);
-}
-
-#[test]
-fn checkout_subpath_extracts_single_dir_or_leaf() {
-    let td = tempfile::tempdir().unwrap();
-    let root = td.path();
-    let src = root.join("src");
-    let cas = root.join("cas");
-
-    write_file_mode(&src.join("pkg-a/lib/data.bin"), &[0x55; 2048], 0o644);
-    write_file_mode(&src.join("pkg-a/meta.txt"), b"pkg-a inline", 0o644);
-    write_file_mode(&src.join("pkg-b/other.bin"), &[0x66; 2048], 0o644);
-
-    build_source_dir(
-        &src,
-        &BuildOptions {
-            store: Path::new("/unused").to_path_buf(),
-            cas: cas.clone(),
-            image: "bundle.composefs".into(),
-            threads: 1,
-            mode: BuildMode::Copy,
-            native_redirects: false,
-            verify_existing: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-
-    // Directory subpath checkout.
-    let sub_dest = root.join("pkg-a-out");
-    let dir_rep = checkout(&CheckoutOptions {
-        cas: cas.clone(),
-        image: "bundle.composefs".into(),
-        dest: sub_dest.clone(),
-        subpath: Some("pkg-a".into()),
-        require_verity: false,
-        skip_verity: false,
-        register_nix_db: false,
-        force: false,
-        print_nix_db: false,
-        nix_store_prefix: "/nix/store".into(),
-    })
-    .unwrap();
-    assert_eq!(dir_rep.hardlinked_files, 1);
-    assert_eq!(dir_rep.inlined_files, 1);
-    assert_eq!(
-        std::fs::metadata(sub_dest.join("lib/data.bin")).unwrap().nlink(),
-        2
-    );
-    assert!(!sub_dest.join("pkg-b").exists());
-
-    // Single-file leaf subpath checkout into an existing directory.
-    let file_dir = root.join("single-dir");
-    std::fs::create_dir_all(&file_dir).unwrap();
-    let leaf_rep = checkout(&CheckoutOptions {
-        cas,
-        image: "bundle.composefs".into(),
-        dest: file_dir.clone(),
-        subpath: Some("pkg-b/other.bin".into()),
-        require_verity: false,
-        skip_verity: false,
-        register_nix_db: false,
-        force: false,
-        print_nix_db: false,
-        nix_store_prefix: "/nix/store".into(),
-    })
-    .unwrap();
-    assert_eq!(leaf_rep.hardlinked_files, 1);
-    assert_eq!(
-        std::fs::metadata(file_dir.join("other.bin")).unwrap().nlink(),
-        2
-    );
 }
 
 #[test]
@@ -238,7 +165,6 @@ fn checkout_nix_closure_generates_exact_nar_registration_and_loads_nix_db() {
         cas: cas.clone(),
         image: "nix-closure.cfs".into(),
         dest: dest_store.clone(),
-        subpath: None,
         require_verity: false,
         skip_verity: false,
         register_nix_db: false,
@@ -598,7 +524,6 @@ fn import_directory_tree_creates_mountable_composefs_and_verity_objects() {
         cas: cas.clone(),
         image: "my-tree.cfs".into(),
         dest: roundtrip.clone(),
-        subpath: None,
         require_verity: any_verity,
         skip_verity: false,
         register_nix_db: false,
@@ -654,7 +579,6 @@ fn checkout_preserves_existing_dest_root_mode() {
         cas,
         image: "mode-test.cfs".into(),
         dest: dest.clone(),
-        subpath: None,
         require_verity: false,
         skip_verity: false,
         register_nix_db: false,
@@ -874,7 +798,6 @@ fn export_cli_creates_independent_rw_copies_and_preserves_cas() {
         cas: cas.clone(),
         image: "src-bundle".into(),
         dest: root.join("should-fail"),
-        subpath: None,
         require_verity: true,
         skip_verity: false,
     });
@@ -954,45 +877,11 @@ fn export_cli_creates_independent_rw_copies_and_preserves_cas() {
     std::fs::write(exported.join("etc/inline.conf"), b"edited").unwrap();
     assert_eq!(std::fs::read(&cas_obj).unwrap(), blob_data);
 
-    // Subpath exports (directory and single leaf file).
-    let sub_dir = root.join("sub-share");
-    let sub_dir_out = Command::new(env!("CARGO_BIN_EXE_cfs"))
-        .env("CFS_CAS", &cas)
-        .args([
-            "export",
-            "--subpath",
-            "share",
-            "src-bundle",
-            sub_dir.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(sub_dir_out.status.success());
-    assert_eq!(std::fs::read(sub_dir.join("blob1.bin")).unwrap(), blob_data);
-    assert_eq!(std::fs::metadata(sub_dir.join("blob1.bin")).unwrap().mode() & 0o777, 0o644);
-
-    let sub_file = root.join("single-run");
-    let sub_file_out = Command::new(env!("CARGO_BIN_EXE_cfs"))
-        .env("CFS_CAS", &cas)
-        .args([
-            "export",
-            "--subpath",
-            "bin/run",
-            "src-bundle",
-            sub_file.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(sub_file_out.status.success());
-    assert_eq!(std::fs::read(&sub_file).unwrap(), script_data);
-    assert_eq!(std::fs::metadata(&sub_file).unwrap().mode() & 0o777, 0o755);
-
     // Run `checkout` (enabling kernel fs-verity if supported), then verify `--require-verity` export.
     let ck = checkout(&CheckoutOptions {
         cas: cas.clone(),
         image: "src-bundle".into(),
         dest: checked_out.clone(),
-        subpath: None,
         require_verity: false,
         skip_verity: false,
         register_nix_db: false,
@@ -1010,8 +899,7 @@ fn export_cli_creates_independent_rw_copies_and_preserves_cas() {
             cas: cas.clone(),
             image: "src-bundle".into(),
             dest: verified_rw.clone(),
-            subpath: None,
-            require_verity: true,
+                require_verity: true,
             skip_verity: false,
         })
         .expect("export with require_verity=true after checkout failed");
@@ -1131,7 +1019,6 @@ fn regular_user_skip_verity_hashes_without_kernel_verity() {
         cas: cas.clone(),
         image: "user-tree.cfs".into(),
         dest: ck_dest.clone(),
-        subpath: None,
         require_verity: false,
         skip_verity: true,
         register_nix_db: false,
@@ -1150,7 +1037,6 @@ fn regular_user_skip_verity_hashes_without_kernel_verity() {
         cas: cas.clone(),
         image: "user-tree.cfs".into(),
         dest: exp_dest.clone(),
-        subpath: None,
         require_verity: false,
         skip_verity: true,
     })
@@ -1170,7 +1056,6 @@ fn regular_user_skip_verity_hashes_without_kernel_verity() {
         cas: cas.clone(),
         image: "user-tree.cfs".into(),
         dest: root.join("ck-skip-hash"),
-        subpath: None,
         require_verity: false,
         skip_verity: true,
         register_nix_db: false,
@@ -1186,7 +1071,6 @@ fn regular_user_skip_verity_hashes_without_kernel_verity() {
         cas: cas.clone(),
         image: "user-tree.cfs".into(),
         dest: root.join("exp-skip-hash"),
-        subpath: None,
         require_verity: false,
         skip_verity: true,
     })
@@ -1199,7 +1083,6 @@ fn regular_user_skip_verity_hashes_without_kernel_verity() {
         cas: cas.clone(),
         image: "user-tree.cfs".into(),
         dest: root.join("ck-corrupt"),
-        subpath: None,
         require_verity: false,
         skip_verity: false,
         register_nix_db: false,
@@ -1218,7 +1101,6 @@ fn regular_user_skip_verity_hashes_without_kernel_verity() {
         cas,
         image: "user-tree.cfs".into(),
         dest: root.join("exp-corrupt"),
-        subpath: None,
         require_verity: false,
         skip_verity: false,
     })
@@ -1239,6 +1121,7 @@ fn nix_cfs_checkout_creates_updates_and_protects_opt_link() {
     let cli_root = root.join("cli-nix-root");
     let cli_store = cli_root.join("nix/store");
     let opt_link = cli_root.join("opt/mytool");
+    let gcroot_link = cli_root.join("nix/var/nix/gcroots/mytool");
     let nix_cfg = format!("store = local?root={}", cli_root.display());
 
     let dep = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-dep";
@@ -1297,10 +1180,19 @@ fn nix_cfs_checkout_creates_updates_and_protects_opt_link() {
         std::fs::read_link(&opt_link).unwrap(),
         Path::new(&format!("/nix/store/{app_v1}"))
     );
+    assert_eq!(
+        std::fs::read_link(&gcroot_link).unwrap(),
+        Path::new(&format!("/nix/store/{app_v1}"))
+    );
     let v1_stdout = String::from_utf8_lossy(&v1_out.stdout);
     assert!(
         v1_stdout.contains("link=") && v1_stdout.contains(&opt_link.to_string_lossy().to_string()),
         "expected opt link in stdout, got: {v1_stdout}"
+    );
+    assert!(
+        v1_stdout.contains("gcroot=")
+            && v1_stdout.contains(&gcroot_link.to_string_lossy().to_string()),
+        "expected gcroot link in stdout, got: {v1_stdout}"
     );
 
     build_closure(
@@ -1332,6 +1224,10 @@ fn nix_cfs_checkout_creates_updates_and_protects_opt_link() {
     );
     assert_eq!(
         std::fs::read_link(&opt_link).unwrap(),
+        Path::new(&format!("/nix/store/{app_v2}"))
+    );
+    assert_eq!(
+        std::fs::read_link(&gcroot_link).unwrap(),
         Path::new(&format!("/nix/store/{app_v2}"))
     );
 
@@ -1387,4 +1283,22 @@ fn nix_cfs_checkout_creates_updates_and_protects_opt_link() {
         "expected non-symlink error, got: {conflict_stderr}"
     );
     assert_eq!(std::fs::read(opt_link.join("keep.txt")).unwrap(), b"keep\n");
+
+    // Refuse to replace a non-symlink file at `<gcroots_dir>/mytool`.
+    std::fs::remove_dir_all(&opt_link).unwrap();
+    std::fs::remove_file(&gcroot_link).unwrap();
+    write_file_mode(&gcroot_link, b"keep-root\n", 0o644);
+    let gcroot_conflict = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
+        .env("CFS_CAS", &cas)
+        .env("NIX_CONFIG", &nix_cfg)
+        .args(["checkout", "mytool", "--no-import"])
+        .output()
+        .unwrap();
+    assert!(!gcroot_conflict.status.success(), "expected refusal on non-symlink gcroot");
+    assert!(
+        String::from_utf8_lossy(&gcroot_conflict.stderr).contains("non-symlink"),
+        "expected non-symlink error, got: {}",
+        String::from_utf8_lossy(&gcroot_conflict.stderr)
+    );
+    assert_eq!(std::fs::read(&gcroot_link).unwrap(), b"keep-root\n");
 }

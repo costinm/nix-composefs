@@ -45,8 +45,9 @@ use nix_composefs::build::{
     MkImageOptions, PackOptions,
 };
 use nix_composefs::checkout::{
-    checkout, default_checkout_app_name, default_opt_base, export, is_cross_device_err,
-    resolve_image_path, CheckoutOptions, ExportOptions,
+    checkout, checkout_dir_digest8, checkout_versioned, default_checkout_app_name,
+    default_opt_base, export, list_tracked_checkouts, resolve_image_path, CheckoutOptions,
+    ExportOptions,
 };
 use nix_composefs::gc::{gc, GcOptions};
 use nix_composefs::inspect::{diff_images, inspect_image, list_cas_refs, list_image_objects};
@@ -70,8 +71,10 @@ enum Commands {
     Pack(PackArgs),
     /// Hardlink a directory in-place into the local store
     Commit(CommitArgs),
-    /// Extract an image to ~/opt/<app> (/opt/<app> if writable) or <DEST>
+    /// Extract an image to `<cas>/checkouts/<app>-<digest8>` and symlink `/opt/<app>` (or `~/opt/<app>`), or extract directly to `<DEST>`
     Checkout(CheckoutArgs),
+    /// Pull and atomically upgrade tracked `/opt/*` (or `~/opt/*`) checkout symlinks
+    Upgrade(UpgradeArgs),
     /// Copy an image out as independent writable files
     Export(ExportArgs),
     /// Pull an image and missing files from a remote host
@@ -126,10 +129,6 @@ struct InitArgs {
     /// Pre-populate `remote = <REMOTE>` in a newly created worker config file.
     #[arg(long)]
     remote: Option<String>,
-
-    /// Skip generating `<cas>/keys/builder.key` and `<cas>/builder.pub`.
-    #[arg(long)]
-    no_key: bool,
 }
 
 #[derive(Args)]
@@ -235,10 +234,13 @@ struct CheckoutArgs {
     /// Destination directory (defaults to `/opt/<app>` when root or writable, else `$HOME/opt/<app>`).
     #[arg(value_name = "DEST")]
     dest: Option<PathBuf>,
+}
 
-    /// Optional subpath within the EROFS image to check out.
-    #[arg(long)]
-    subpath: Option<PathBuf>,
+#[derive(Args)]
+struct UpgradeArgs {
+    /// Optional app names or target specs to upgrade (defaults to all tracked symlinks in `/opt` or `$HOME/opt`).
+    #[arg(value_name = "APP")]
+    apps: Vec<String>,
 }
 
 #[derive(Args)]
@@ -247,13 +249,9 @@ struct ExportArgs {
     #[arg(value_name = "IMAGE")]
     image: String,
 
-    /// Destination directory (or file path when exporting a single-file `--subpath`) for independent R/W copies.
+    /// Destination directory for independent R/W copies.
     #[arg(value_name = "DEST")]
     dest: PathBuf,
-
-    /// Optional subpath within the EROFS image to export.
-    #[arg(long)]
-    subpath: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -280,10 +278,6 @@ struct LsArgs {
     /// Override the remote command executed over SSH.
     #[arg(long)]
     remote_cmd: Option<String>,
-
-    /// Override the transport command (`ssh` for `ssh://`, `mesh` for `mux://`).
-    #[arg(long = "ssh", value_name = "CMD")]
-    ssh_cmd: Option<String>,
 
     /// Output JSON instead of a formatted table.
     #[arg(long)]
@@ -338,10 +332,6 @@ struct MkimageArgs {
     #[arg(long, value_name = "SECS")]
     mtime: Option<i64>,
 
-    /// Override scanner worker thread count.
-    #[arg(long, value_name = "N")]
-    threads: Option<usize>,
-
     /// Print the image's fs-verity SHA-256 digest to stdout.
     #[arg(long)]
     print_digest: bool,
@@ -371,10 +361,6 @@ struct ServeArgs {
     /// Skip signature verification, kernel fs-verity, and per-object fsync (dev/unverified mode).
     #[arg(long)]
     unverified: bool,
-
-    /// Require signature verification and download-time digest checks (overrides user-mode/config/env defaults).
-    #[arg(long, conflicts_with = "unverified")]
-    verify: bool,
 }
 
 #[derive(Args)]
@@ -401,17 +387,9 @@ struct PullArgs {
     #[arg(long)]
     remote_cmd: Option<String>,
 
-    /// Override the transport command (`ssh` for `ssh://`, `mesh` for `mux://`), e.g. `ssh -i ~/.ssh/key` or `mesh -S /run/mux.sock`.
-    #[arg(long = "ssh", value_name = "CMD")]
-    ssh_cmd: Option<String>,
-
     /// Skip signature verification, kernel fs-verity, and per-object fsync (dev/unverified pull).
     #[arg(long)]
     unverified: bool,
-
-    /// Require signature verification and download-time digest checks (overrides user-mode/config/env defaults).
-    #[arg(long, conflicts_with = "unverified")]
-    verify: bool,
 
     /// Stage the pulled ref into `<name>-next.cfs` (auto-assigns `<name>-<N>.cfs` locally if unversioned).
     #[arg(long)]
@@ -435,10 +413,6 @@ struct PushArgs {
     /// Override the remote command executed over SSH/mux.
     #[arg(long)]
     remote_cmd: Option<String>,
-
-    /// Override the transport command (`ssh` for `ssh://`, `mesh` for `mux://`).
-    #[arg(long = "ssh", value_name = "CMD")]
-    ssh_cmd: Option<String>,
 
     /// Pass `--unverified` to remote `cfs serve --receive`.
     #[arg(long, conflicts_with = "remote_cmd")]
@@ -482,17 +456,12 @@ struct MountArgs {
     #[arg(value_name = "NAME")]
     name: String,
 
-    /// Destination mountpoint (defaults to `/mnt/<NAME>`; disallowed with `--restricted`).
+    /// Destination mountpoint (defaults to `/mnt/<NAME>`).
     #[arg(value_name = "MOUNTPOINT")]
     mountpoint: Option<PathBuf>,
 
-    /// Service-restricted mode: require signature verification + kernel fs-verity,
-    /// force `/nix/var/cfs`, force `/mnt/<NAME>`, and ignore `CFS_*`/`--unverified`.
-    #[arg(long)]
-    restricted: bool,
-
     /// Skip signature verification and kernel fs-verity enforcement on mount (dev only).
-    #[arg(long, conflicts_with = "restricted")]
+    #[arg(long)]
     unverified: bool,
 }
 
@@ -501,10 +470,6 @@ struct UmountArgs {
     /// Composefs ref name (`/mnt/<NAME>`) or absolute mountpoint path.
     #[arg(value_name = "NAME_OR_MOUNTPOINT")]
     target: String,
-
-    /// Service-restricted mode: accept only short ref `<NAME>` under `/mnt/<NAME>`.
-    #[arg(long)]
-    restricted: bool,
 
     /// Lazy detach unmount (`MNT_DETACH`).
     #[arg(long, short = 'l')]
@@ -552,20 +517,8 @@ struct SlotSwitchArgs {
     #[arg(long)]
     mount: bool,
 
-    /// Also create/update `/mnt/<name>` convenience symlink for nested refs when mounting.
-    #[arg(long)]
-    link_mnt: bool,
-
-    /// Create/update `/opt/<name>` symlinks when top-level `opt/` is present in a non-rootfs image.
-    #[arg(long)]
-    link_opt: bool,
-
-    /// Service-restricted mode (requires signature verification + fs-verity, forces `/nix/var/cfs`).
-    #[arg(long)]
-    restricted: bool,
-
     /// Skip signature verification and kernel fs-verity checks (dev only).
-    #[arg(long, conflicts_with = "restricted")]
+    #[arg(long)]
     unverified: bool,
 }
 
@@ -579,43 +532,19 @@ struct SlotPromoteArgs {
     #[arg(long)]
     mount: bool,
 
-    /// Also update `/mnt/<name>` convenience symlink for nested refs when mounting.
-    #[arg(long)]
-    link_mnt: bool,
-
-    /// Update `/opt/<name>` symlinks when top-level `opt/` is present in a non-rootfs image.
-    #[arg(long)]
-    link_opt: bool,
-
     /// Retain superseded `<name>-<old>.cfs` refs and detached signatures instead of unlinking them.
     #[arg(long)]
     keep_old: bool,
 
-    /// Service-restricted mode (requires signature verification + fs-verity, forces `/nix/var/cfs`).
-    #[arg(long)]
-    restricted: bool,
-
     /// Skip signature verification and kernel fs-verity checks (dev only).
-    #[arg(long, conflicts_with = "restricted")]
+    #[arg(long)]
     unverified: bool,
 }
 
 #[derive(Args)]
 struct SlotMountAllArgs {
-    /// Also create/update `/mnt/<name>` convenience symlinks for nested refs.
-    #[arg(long)]
-    link_mnt: bool,
-
-    /// Create/update `/opt/<name>` symlinks for non-rootfs images declaring top-level `opt/`.
-    #[arg(long)]
-    link_opt: bool,
-
-    /// Service-restricted mode (requires signature verification + fs-verity, forces `/nix/var/cfs`).
-    #[arg(long)]
-    restricted: bool,
-
     /// Skip signature verification and kernel fs-verity checks (dev only).
-    #[arg(long, conflicts_with = "restricted")]
+    #[arg(long)]
     unverified: bool,
 }
 
@@ -658,6 +587,7 @@ fn run() -> Result<()> {
                 Commands::Pack(args) => run_pack(cas, args),
                 Commands::Commit(args) => run_commit(cas, args),
                 Commands::Checkout(args) => run_checkout(cas, user_mode, args),
+                Commands::Upgrade(args) => run_upgrade(cas, user_mode, args),
                 Commands::Export(args) => run_export(cas, user_mode, args),
                 Commands::Gc(args) => run_gc(cas, args.dry_run),
                 Commands::Ls(args) => run_ls(cas, user_mode, args),
@@ -665,7 +595,7 @@ fn run() -> Result<()> {
                     let cfg = CfsConfig::load_for_mode(&cas, user_mode)?;
                     let remote = remote.or_else(|| env_string(&["CFS_REMOTE"])).or(cfg.remote)
                         .context("set remote in worker.conf or pass --remote")?;
-                    let target = RemoteTarget::parse(Some(&remote), None)?.with_ssh_cmd(merged_ssh_cmd(None));
+                    let target = RemoteTarget::parse(Some(&remote), None)?;
                     if matches!(path.as_str(), "pubkeys/" | "/pubkeys/") {
                         let dir = dest.context("usage: cfs get pubkeys/ DIR")?;
                         install_pubkeys(&dir, composefs_sync::get_pubkeys(&target)?)
@@ -737,15 +667,13 @@ fn run_init(cas: PathBuf, user_mode: bool, args: InitArgs) -> Result<()> {
         cfg_path,
         if created { "created" } else { "existing" }
     );
-    if !args.no_key {
-        let (priv_path, pub_b64) = ensure_builder_keypair(&cas)?;
-        println!(
-            "keypair: priv={:?} pub={:?} pub_b64={}",
-            priv_path,
-            cas.join("builder.pub"),
-            pub_b64
-        );
-    }
+    let (priv_path, pub_b64) = ensure_builder_keypair(&cas)?;
+    println!(
+        "keypair: priv={:?} pub={:?} pub_b64={}",
+        priv_path,
+        cas.join("builder.pub"),
+        pub_b64
+    );
     Ok(())
 }
 
@@ -969,63 +897,95 @@ fn run_checkout(cas: PathBuf, user_mode: bool, mut args: CheckoutArgs) -> Result
         args.image = pull_ref_for_checkout(&cas, user_mode, &args.image)?;
     }
     let skip_verity = user_mode;
-    let (dest, is_default_opt) = match args.dest {
-        Some(d) => (d, false),
-        None => {
-            let app_name = default_checkout_app_name(&args.image)?;
-            (default_opt_base()?.join(app_name), true)
+    let Some(dest) = args.dest else {
+        let app_name = default_checkout_app_name(&args.image)?;
+        let opt_base = default_opt_base()?;
+        let rep = checkout_versioned(&cas, &args.image, &opt_base, &app_name, skip_verity)?;
+        if rep.reused {
+            println!(
+                "checkout: dest={:?} link={:?} reused=true",
+                rep.dest, rep.link
+            );
+        } else {
+            println!(
+                "checkout: dest={:?} link={:?} dirs={} hardlinked={} inline={} symlinks={} verity={}",
+                rep.dest,
+                rep.link,
+                rep.checkout.directories,
+                rep.checkout.hardlinked_files,
+                rep.checkout.inlined_files,
+                rep.checkout.symlinks,
+                rep.checkout.verity_enabled
+            );
         }
+        return Ok(());
     };
 
-    let result = checkout(&CheckoutOptions {
-        cas: cas.clone(),
-        image: args.image.clone(),
+    let report = checkout(&CheckoutOptions {
+        cas,
+        image: args.image,
         dest: dest.clone(),
-        subpath: args.subpath.clone(),
         require_verity: false,
         skip_verity,
         register_nix_db: false,
         force: false,
         print_nix_db: false,
         nix_store_prefix: String::new(),
-    });
+    })?;
+    println!(
+        "checkout: dest={:?} dirs={} hardlinked={} inline={} symlinks={} verity={}",
+        dest,
+        report.directories,
+        report.hardlinked_files,
+        report.inlined_files,
+        report.symlinks,
+        report.verity_enabled
+    );
+    Ok(())
+}
 
-    match result {
-        Ok(report) => {
-            println!(
-                "checkout: dest={:?} dirs={} hardlinked={} inline={} symlinks={} verity={}",
-                dest,
-                report.directories,
-                report.hardlinked_files,
-                report.inlined_files,
-                report.symlinks,
-                report.verity_enabled
-            );
-            Ok(())
+fn run_upgrade(cas: PathBuf, user_mode: bool, args: UpgradeArgs) -> Result<()> {
+    let opt_base = default_opt_base()?;
+    let tracked = list_tracked_checkouts(&cas, &opt_base)?;
+    let targets: Vec<(String, Option<PathBuf>)> = if args.apps.is_empty() {
+        if tracked.is_empty() {
+            println!("upgrade: no tracked apps in {:?}", opt_base);
+            return Ok(());
         }
-        Err(err) if is_default_opt && is_cross_device_err(&err) => {
-            let report = export(&ExportOptions {
-                cas,
-                image: args.image,
-                dest: dest.clone(),
-                subpath: args.subpath,
-                require_verity: false,
-                skip_verity,
-            })?;
-            println!(
-                "checkout: dest={:?} (copied across FS) dirs={} copied={} reflinked={} inline={} symlinks={} verity={}",
-                dest,
-                report.directories,
-                report.copied_files,
-                report.reflinked_files,
-                report.inlined_files,
-                report.symlinks,
-                report.verity_enabled
-            );
-            Ok(())
+        tracked
+            .into_iter()
+            .map(|(name, target)| (name, Some(target)))
+            .collect()
+    } else {
+        args.apps
+            .into_iter()
+            .map(|spec| {
+                let prev = tracked
+                    .iter()
+                    .find(|(name, _)| name == &spec)
+                    .map(|(_, target)| target.clone());
+                (spec, prev)
+            })
+            .collect()
+    };
+
+    for (spec, prev_target) in targets {
+        let pulled_ref = pull_ref_for_checkout(&cas, user_mode, &spec)?;
+        let app_name = default_checkout_app_name(&pulled_ref)?;
+        let rep = checkout_versioned(&cas, &pulled_ref, &opt_base, &app_name, user_mode)?;
+        let old_d = prev_target
+            .as_deref()
+            .or(rep.previous_target.as_deref())
+            .and_then(checkout_dir_digest8);
+        if old_d.as_deref() == Some(rep.digest8.as_str()) {
+            println!("upgrade: {app_name} up-to-date ({})", rep.digest8);
+        } else if let Some(prev) = old_d {
+            println!("upgrade: {app_name} {prev} -> {}", rep.digest8);
+        } else {
+            println!("upgrade: {app_name} -> {}", rep.digest8);
         }
-        Err(err) => Err(err),
     }
+    Ok(())
 }
 
 fn run_export(cas: PathBuf, user_mode: bool, args: ExportArgs) -> Result<()> {
@@ -1033,7 +993,6 @@ fn run_export(cas: PathBuf, user_mode: bool, args: ExportArgs) -> Result<()> {
         cas,
         image: args.image,
         dest: args.dest.clone(),
-        subpath: args.subpath,
         require_verity: false,
         skip_verity: user_mode,
     })?;
@@ -1137,8 +1096,7 @@ fn run_ls(cas: PathBuf, user_mode: bool, args: LsArgs) -> Result<()> {
 
     if let Some((remote, prefix)) = remote_spec {
         let _ = (user_mode, &cas);
-        let ssh_cmd = merged_ssh_cmd(args.ssh_cmd.as_deref());
-        let target = RemoteTarget::parse(Some(&remote), args.remote_cmd)?.with_ssh_cmd(ssh_cmd);
+        let target = RemoteTarget::parse(Some(&remote), args.remote_cmd)?;
         let entries = list_refs(&target, prefix.as_deref())?;
 
         if args.json {
@@ -1261,7 +1219,7 @@ fn run_mkimage(args: MkimageArgs) -> Result<()> {
         &args.output,
         &MkImageOptions {
             digest_store: args.digest_store,
-            threads: args.threads.unwrap_or_else(default_thread_count),
+            threads: default_thread_count(),
             normalize: args.normalize,
             mtime: args.mtime,
         },
@@ -1530,16 +1488,9 @@ fn run_keygen(cas: &Path, args: KeygenArgs) -> Result<()> {
     Ok(())
 }
 
-fn merged_ssh_cmd(cli_cmd: Option<&str>) -> Option<String> {
-    cli_cmd
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
-
 fn run_serve(cas: PathBuf, user_mode: bool, args: ServeArgs) -> Result<()> {
     let cfg = CfsConfig::load_for_mode(&cas, user_mode)?;
-    let unverified_mode = resolve_unverified(args.verify, args.unverified, &cfg, user_mode)?;
+    let unverified_mode = resolve_unverified(false, args.unverified, &cfg, user_mode)?;
     let skip_verity = unverified_mode || user_mode;
     let skip_hash = user_mode && unverified_mode;
     let verify = if unverified_mode {
@@ -1577,10 +1528,6 @@ fn exec_cfs_oci_pull(args: &PullArgs) -> Result<()> {
         args.remote_cmd.is_none(),
         "--remote-cmd is not supported with OCI remotes"
     );
-    ensure!(
-        args.ssh_cmd.is_none(),
-        "--ssh is not supported with OCI remotes"
-    );
 
     let bin = find_cfs_oci_bin();
     let mut cmd = Command::new(&bin);
@@ -1596,9 +1543,6 @@ fn exec_cfs_oci_pull(args: &PullArgs) -> Result<()> {
     }
     if args.unverified {
         cmd.arg("--unverified");
-    }
-    if args.verify {
-        cmd.arg("--verify");
     }
     if args.next {
         cmd.arg("--next");
@@ -1617,7 +1561,6 @@ fn exec_cfs_oci_pull(args: &PullArgs) -> Result<()> {
 
 fn run_pull(cas: PathBuf, user_mode: bool, args: PullArgs) -> Result<()> {
     let cfg = CfsConfig::load_for_mode(&cas, user_mode)?;
-    let ssh_cmd = merged_ssh_cmd(args.ssh_cmd.as_deref());
     let explicit_remote = args.remote.as_deref();
     let default_remote = explicit_remote
         .map(str::to_owned)
@@ -1635,14 +1578,14 @@ fn run_pull(cas: PathBuf, user_mode: bool, args: PullArgs) -> Result<()> {
             default_remote.as_deref(),
             args.remote_cmd.clone(),
         )?;
-        parsed_targets.push((target.with_ssh_cmd(ssh_cmd.clone()), image));
+        parsed_targets.push((target, image));
     }
 
     let default_unverified = user_mode
         && parsed_targets
             .iter()
             .all(|(target, _)| target.is_authenticated_transport());
-    let unverified_mode = resolve_unverified(args.verify, args.unverified, &cfg, default_unverified)?;
+    let unverified_mode = resolve_unverified(false, args.unverified, &cfg, default_unverified)?;
     let skip_verity = unverified_mode || user_mode;
     let skip_hash = user_mode && unverified_mode;
     let verify = if unverified_mode {
@@ -1707,7 +1650,6 @@ fn run_pull(cas: PathBuf, user_mode: bool, args: PullArgs) -> Result<()> {
 fn run_push(cas: PathBuf, user_mode: bool, args: PushArgs) -> Result<()> {
     let signer_cfg = SignerConfig::load()?;
     let worker_cfg = CfsConfig::load_for_mode(&cas, user_mode)?;
-    let ssh_cmd = merged_ssh_cmd(args.ssh_cmd.as_deref());
     let explicit_remote = args.remote.as_deref();
     let default_remote = explicit_remote
         .map(str::to_owned)
@@ -1721,7 +1663,6 @@ fn run_push(cas: PathBuf, user_mode: bool, args: PushArgs) -> Result<()> {
         default_remote.as_deref(),
         args.remote_cmd,
     )?;
-    let target = target.with_ssh_cmd(ssh_cmd);
 
     let store = CasStore::open_existing(&cas)?;
     let resolved_image = store
@@ -1856,20 +1797,13 @@ fn resolve_runtime_policy(
 }
 
 fn run_mount(args: MountArgs) -> Result<()> {
-    if args.restricted {
-        ensure!(
-            args.mountpoint.is_none(),
-            "custom mountpoint is disallowed with --restricted"
-        );
-    }
     let _ = validate_mount_name(&args.name)?;
-    let (cas, verify, require_verity) =
-        resolve_runtime_policy(args.restricted, args.unverified)?;
+    let (cas, verify, require_verity) = resolve_runtime_policy(false, args.unverified)?;
     let report = mount_image(&MountOptions {
         cas,
         name: args.name,
-        mountpoint: if args.restricted { None } else { args.mountpoint },
-        restricted: args.restricted,
+        mountpoint: args.mountpoint,
+        restricted: false,
         require_verity,
         verify,
     })?;
@@ -2117,16 +2051,15 @@ fn run_slot(args: SlotArgs) -> Result<()> {
         }
         SlotSubcommand::Switch(a) => {
             let app = parse_app_ref(&a.app)?;
-            let (cas, verify, require_verity) =
-                resolve_runtime_policy(a.restricted, a.unverified)?;
+            let (cas, verify, require_verity) = resolve_runtime_policy(false, a.unverified)?;
             let rep = switch_to_next(&SlotActionOptions {
                 cas,
                 app,
                 verify,
                 mount: a.mount,
-                link_mnt: a.link_mnt,
-                link_opt: a.link_opt,
-                restricted: a.restricted,
+                link_mnt: true,
+                link_opt: true,
+                restricted: false,
                 require_verity,
             })?;
             print_slot_action_report("switch", &rep);
@@ -2134,16 +2067,15 @@ fn run_slot(args: SlotArgs) -> Result<()> {
         }
         SlotSubcommand::Rollback(a) => {
             let app = parse_app_ref(&a.app)?;
-            let (cas, verify, require_verity) =
-                resolve_runtime_policy(a.restricted, a.unverified)?;
+            let (cas, verify, require_verity) = resolve_runtime_policy(false, a.unverified)?;
             let rep = rollback_to_stable(&SlotActionOptions {
                 cas,
                 app,
                 verify,
                 mount: a.mount,
-                link_mnt: a.link_mnt,
-                link_opt: a.link_opt,
-                restricted: a.restricted,
+                link_mnt: true,
+                link_opt: true,
+                restricted: false,
                 require_verity,
             })?;
             print_slot_action_report("rollback", &rep);
@@ -2151,31 +2083,29 @@ fn run_slot(args: SlotArgs) -> Result<()> {
         }
         SlotSubcommand::Promote(a) => {
             let app = parse_app_ref(&a.app)?;
-            let (cas, verify, require_verity) =
-                resolve_runtime_policy(a.restricted, a.unverified)?;
+            let (cas, verify, require_verity) = resolve_runtime_policy(false, a.unverified)?;
             let rep = promote_active(&SlotPromoteOptions {
                 cas,
                 app,
                 verify,
                 mount: a.mount,
-                link_mnt: a.link_mnt,
-                link_opt: a.link_opt,
+                link_mnt: true,
+                link_opt: true,
                 keep_old: a.keep_old,
-                restricted: a.restricted,
+                restricted: false,
                 require_verity,
             })?;
             print_slot_promote_report(&rep);
             Ok(())
         }
         SlotSubcommand::MountAll(a) => {
-            let (cas, verify, require_verity) =
-                resolve_runtime_policy(a.restricted, a.unverified)?;
+            let (cas, verify, require_verity) = resolve_runtime_policy(false, a.unverified)?;
             let reps = mount_all_slots(&MountAllOptions {
                 cas,
                 verify,
-                link_mnt: a.link_mnt,
-                link_opt: a.link_opt,
-                restricted: a.restricted,
+                link_mnt: true,
+                link_opt: true,
+                restricted: false,
                 require_verity,
             })?;
             println!("slot mount-all: apps={}", reps.len());
@@ -2185,7 +2115,7 @@ fn run_slot(args: SlotArgs) -> Result<()> {
 }
 
 fn run_umount(args: UmountArgs) -> Result<()> {
-    let mp = umount_image(&args.target, args.restricted, args.lazy)?;
+    let mp = umount_image(&args.target, false, args.lazy)?;
     println!("umount: mountpoint={:?}", mp);
     Ok(())
 }

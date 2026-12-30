@@ -223,10 +223,12 @@ fn checkout_defaults_to_home_opt_plain_dir_and_pull_fails_closed() {
         "pack v1",
     );
 
-    // 1-arg `cfs checkout mycli` defaults to `$HOME/opt/mycli` (plain directory, no `.cfs/` or `-stable`).
+    // 1-arg `cfs checkout mycli` checks out into `<cas>/checkouts/mycli-<digest8>`
+    // and atomically points `$HOME/opt/mycli` at it.
     if rustix::process::geteuid().as_raw() != 0
         && rustix::fs::access("/opt", rustix::fs::Access::WRITE_OK).is_err()
     {
+        let cas_abs = cas.canonicalize().unwrap_or_else(|_| cas.clone());
         let out = Command::new(cfs())
             .env("HOME", &home)
             .env("CFS_CAS", &cas)
@@ -234,23 +236,40 @@ fn checkout_defaults_to_home_opt_plain_dir_and_pull_fails_closed() {
             .output()
             .unwrap();
         assert_ok(&out, "cfs checkout mycli -> $HOME/opt/mycli");
-        let app_dir = home.join("opt/mycli");
-        assert!(app_dir.is_dir());
+        let app_link = home.join("opt/mycli");
+        assert!(
+            std::fs::symlink_metadata(&app_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "$HOME/opt/mycli should be a symlink"
+        );
+        let v1_target = std::fs::read_link(&app_link).unwrap();
+        assert_eq!(v1_target.parent(), Some(cas_abs.join("checkouts").as_path()));
+        assert!(
+            v1_target
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("mycli-"),
+            "expected versioned mycli-<digest8> checkout dir, got {v1_target:?}"
+        );
         assert!(!home.join("opt/.cfs").exists());
         assert!(!home.join("opt/mycli-stable").exists());
         assert!(
-            std::fs::symlink_metadata(app_dir.join("bin/mycli"))
+            std::fs::symlink_metadata(app_link.join("bin/mycli"))
                 .unwrap()
                 .nlink()
                 > 1,
-            "regular object in $HOME/opt/mycli should be hardlinked to CAS"
+            "regular object in versioned checkout should be hardlinked to CAS"
         );
         assert_eq!(
-            std::fs::read(app_dir.join("bin/mycli")).unwrap(),
+            std::fs::read(app_link.join("bin/mycli")).unwrap(),
             vec![0x11u8; 4096]
         );
 
-        // Re-packing and re-checking out updates the directory in place cleanly.
+        // Re-packing and re-checking out creates a new versioned dir, atomically flips
+        // `$HOME/opt/mycli`, and keeps the previous checkout intact until `cfs gc`.
         assert_ok(
             &run_cfs(
                 &cas,
@@ -271,15 +290,40 @@ fn checkout_defaults_to_home_opt_plain_dir_and_pull_fails_closed() {
             .output()
             .unwrap();
         assert_ok(&out2, "cfs checkout mycli v2");
+        let v2_target = std::fs::read_link(&app_link).unwrap();
+        assert_ne!(v1_target, v2_target);
+        assert!(v1_target.is_dir(), "old versioned checkout should be preserved");
         assert_eq!(
-            std::fs::read(app_dir.join("bin/mycli")).unwrap(),
+            std::fs::read(app_link.join("bin/mycli")).unwrap(),
             vec![0x22u8; 4096]
         );
         assert_ok(&run_cfs(&cas, &["gc"]), "gc after checkout");
         assert_eq!(
-            std::fs::read(app_dir.join("bin/mycli")).unwrap(),
+            std::fs::read(v2_target.join("bin/mycli")).unwrap(),
             vec![0x22u8; 4096]
         );
+        assert_eq!(
+            std::fs::read(v1_target.join("bin/mycli")).unwrap(),
+            vec![0x11u8; 4096]
+        );
+
+        // Refuse to replace an existing non-symlink directory at `$HOME/opt/mycli`.
+        std::fs::remove_file(&app_link).unwrap();
+        std::fs::create_dir_all(&app_link).unwrap();
+        std::fs::write(app_link.join("keep.txt"), b"keep\n").unwrap();
+        let conflict = Command::new(cfs())
+            .env("HOME", &home)
+            .env("CFS_CAS", &cas)
+            .args(["checkout", "mycli"])
+            .output()
+            .unwrap();
+        assert!(!conflict.status.success(), "expected refusal on non-symlink dir");
+        assert!(
+            String::from_utf8_lossy(&conflict.stderr).contains("non-symlink"),
+            "unexpected stderr: {}",
+            String::from_utf8_lossy(&conflict.stderr)
+        );
+        assert_eq!(std::fs::read(app_link.join("keep.txt")).unwrap(), b"keep\n");
     }
 
     // 2-arg `cfs checkout mycli <DEST>` extracts directly into `<DEST>`.
@@ -347,4 +391,122 @@ fn checkout_defaults_to_home_opt_plain_dir_and_pull_fails_closed() {
         std::fs::read(pull_dest.join("bin/remoteapp")).unwrap(),
         vec![0x22u8; 4096]
     );
+}
+
+fn serve_one_unix(sock: &std::path::Path, srv_cas: &std::path::Path) -> std::thread::JoinHandle<()> {
+    let listener = std::os::unix::net::UnixListener::bind(sock).unwrap();
+    let srv_cas = srv_cas.to_path_buf();
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let fd_in: std::os::fd::OwnedFd = stream.try_clone().unwrap().into();
+        let fd_out: std::os::fd::OwnedFd = stream.into();
+        let mut child = Command::new(cfs())
+            .env("CFS_CAS", &srv_cas)
+            .args(["serve", "--unverified"])
+            .stdin(std::process::Stdio::from(fd_in))
+            .stdout(std::process::Stdio::from(fd_out))
+            .spawn()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    })
+}
+
+#[test]
+fn cfs_upgrade_refreshes_tracked_symlinks_over_unix_socket() {
+    if rustix::process::geteuid().as_raw() == 0
+        || rustix::fs::access("/opt", rustix::fs::Access::WRITE_OK).is_ok()
+    {
+        return;
+    }
+
+    let td = tempfile::tempdir().unwrap();
+    let src_cas = td.path().join("src-cas");
+    let cas = td.path().join("cas");
+    let home = td.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let bin1 = td.path().join("tool-v1");
+    let bin2 = td.path().join("tool-v2");
+    write_exec(&bin1, &vec![0x33u8; 4096]);
+    write_exec(&bin2, &vec![0x44u8; 4096]);
+
+    assert_ok(
+        &run_cfs(
+            &src_cas,
+            &[
+                "pack",
+                "toolapp",
+                "--bin",
+                &format!("{}:toolapp", bin1.display()),
+                "--no-sign",
+            ],
+        ),
+        "pack toolapp v1",
+    );
+
+    let sock1 = td.path().join("serve1.sock");
+    let h1 = serve_one_unix(&sock1, &src_cas);
+    let co1 = Command::new(cfs())
+        .env("HOME", &home)
+        .env("CFS_CAS", &cas)
+        .env("CFS_REMOTE", format!("unix://{}", sock1.display()))
+        .env("CFS_UNVERIFIED", "1")
+        .args(["checkout", "--pull", "toolapp"])
+        .output()
+        .unwrap();
+    h1.join().unwrap();
+    assert_ok(&co1, "initial checkout --pull toolapp");
+    let link = home.join("opt/toolapp");
+    let t1 = std::fs::read_link(&link).unwrap();
+    assert_eq!(std::fs::read(link.join("bin/toolapp")).unwrap(), vec![0x33u8; 4096]);
+
+    // Publish v2 and run `cfs upgrade` with no app arguments.
+    assert_ok(
+        &run_cfs(
+            &src_cas,
+            &[
+                "pack",
+                "toolapp",
+                "--bin",
+                &format!("{}:toolapp", bin2.display()),
+                "--no-sign",
+            ],
+        ),
+        "pack toolapp v2",
+    );
+    let sock2 = td.path().join("serve2.sock");
+    let h2 = serve_one_unix(&sock2, &src_cas);
+    let up1 = Command::new(cfs())
+        .env("HOME", &home)
+        .env("CFS_CAS", &cas)
+        .env("CFS_REMOTE", format!("unix://{}", sock2.display()))
+        .env("CFS_UNVERIFIED", "1")
+        .args(["upgrade"])
+        .output()
+        .unwrap();
+    h2.join().unwrap();
+    assert_ok(&up1, "cfs upgrade v1 -> v2");
+    let t2 = std::fs::read_link(&link).unwrap();
+    assert_ne!(t1, t2);
+    assert!(t1.is_dir(), "old versioned checkout should stay intact");
+    assert_eq!(std::fs::read(link.join("bin/toolapp")).unwrap(), vec![0x44u8; 4096]);
+    let up1_out = String::from_utf8_lossy(&up1.stdout);
+    assert!(up1_out.contains("->"), "expected upgrade transition, got: {up1_out}");
+
+    // Second `cfs upgrade` is a no-op (`up-to-date`).
+    let sock3 = td.path().join("serve3.sock");
+    let h3 = serve_one_unix(&sock3, &src_cas);
+    let up2 = Command::new(cfs())
+        .env("HOME", &home)
+        .env("CFS_CAS", &cas)
+        .env("CFS_REMOTE", format!("unix://{}", sock3.display()))
+        .env("CFS_UNVERIFIED", "1")
+        .args(["upgrade"])
+        .output()
+        .unwrap();
+    h3.join().unwrap();
+    assert_ok(&up2, "cfs upgrade no-op");
+    assert_eq!(std::fs::read_link(&link).unwrap(), t2);
+    let up2_out = String::from_utf8_lossy(&up2.stdout);
+    assert!(up2_out.contains("up-to-date"), "expected up-to-date, got: {up2_out}");
 }

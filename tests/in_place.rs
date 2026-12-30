@@ -653,7 +653,7 @@ fn build_cli_target_symlink_resolves_closure_and_auto_in_place() {
         2
     );
 
-    // Explicit `--copy` avoids linking to the store.
+    // Removed `--copy` flag is rejected.
     let copy_cas = root.join("copy-cas");
     let copy_out = Command::new(env!("CARGO_BIN_EXE_nix-cfs"))
         .env("CFS_CAS", &copy_cas)
@@ -667,21 +667,7 @@ fn build_cli_target_symlink_resolves_closure_and_auto_in_place() {
         .env("NIX_CONFIG", &nix_cfg)
         .output()
         .unwrap();
-    assert!(
-        copy_out.status.success(),
-        "nix-cfs build --copy failed: {}",
-        String::from_utf8_lossy(&copy_out.stderr)
-    );
-    let copy_stdout = String::from_utf8_lossy(&copy_out.stdout);
-    assert!(!copy_stdout.contains("in-place:"), "stdout: {copy_stdout}");
-    assert!(copy_stdout.contains("mode:"), "stdout: {copy_stdout}");
-    assert_eq!(
-        std::fs::metadata(cli_store.join(app).join("bin/wrapper"))
-            .unwrap()
-            .nlink(),
-        2,
-        "store file nlink must not grow under --copy"
-    );
+    assert!(!copy_out.status.success(), "expected removed --copy to fail");
 
     // Explicit `nix-cfs commit` also commits the closure in-place (linking into commit-cas too).
     let commit_cas = root.join("commit-cas");
@@ -862,7 +848,6 @@ fn reflink_copy_preserves_source_and_avoids_copy_on_btrfs() {
         cas,
         image: "cow.composefs".into(),
         dest: dest.clone(),
-        subpath: None,
         require_verity: false,
         skip_verity: false,
         register_nix_db: false,

@@ -693,40 +693,13 @@ fn unverified_mode_skips_verity_and_conflicts_with_verify() {
         "unexpected corrupt err: {corrupt_err:#}"
     );
 
-    // CLI checks: --unverified conflicts with --verify, and --verify
-    // overrides CFS_UNVERIFIED=1 / config unverified=true.
-    for sub in ["serve", "pull"] {
-        let mut vargs = vec![sub, "--unverified", "--verify"];
-        if sub == "pull" {
-            vargs.push("tcp://127.0.0.1:1/fast.erofs");
-        }
-        let vconflict = Command::new(BIN).args(&vargs).output().unwrap();
-        assert!(
-            !vconflict.status.success(),
-            "{sub} --unverified --verify should fail"
-        );
-    }
-
-    let verify_override_cas = tmp.path().join("verify-override");
-    fs::create_dir_all(&verify_override_cas).unwrap();
-    fs::write(verify_override_cas.join("worker.conf"), "unverified = true\n").unwrap();
-    let v_srv = XinetdServer::spawn_tcp(&src_cas, &[]);
-    let v_out = Command::new(BIN)
-        .env("CFS_CAS", &verify_override_cas)
-        .env("CFS_UNVERIFIED", "1")
-        .args(["pull", "--verify", &format!("{}/fast.erofs", v_srv.addr)])
-        .output()
-        .unwrap();
-    v_srv.shutdown_and_assert_ok();
-    assert!(
-        !v_out.status.success(),
-        "--verify must override CFS_UNVERIFIED=1 and config unverified=true"
-    );
-    assert!(
-        !verify_override_cas.join("images/refs/fast.erofs").exists(),
-        "unsigned image must not be committed when --verify is set"
-    );
+    // CLI checks: removed `--verify` and `--ssh` flags are rejected along with legacy flags.
     for legacy_args in [
+        vec!["serve", "--verify"],
+        vec!["pull", "--verify", "tcp://127.0.0.1:1/fast.erofs"],
+        vec!["pull", "--ssh", "ssh -p 2222", "tcp://127.0.0.1:1/fast.erofs"],
+        vec!["push", "--ssh", "ssh -p 2222", "tcp://127.0.0.1:1/fast.erofs"],
+        vec!["ls", "--ssh", "ssh -p 2222", "tcp://127.0.0.1:1"],
         vec!["serve", "--allow-push"],
         vec!["serve", "--read-only"],
         vec!["serve", "--insecure"],
@@ -1639,24 +1612,13 @@ fn reverse_pull_push_verified_unverified_and_dest_image() {
     let dst_cas2 = tmp.path().join("dst-cas2");
     fs::create_dir_all(dst_cas2.join("trust")).unwrap();
     fs::write(dst_cas2.join("trust").join(&wrong_kid), wrong_pk).unwrap();
-    let fake_ssh = tmp.path().join("fake-ssh.sh");
-    fs::write(
-        &fake_ssh,
-        format!(
-            "#!/bin/sh\nshift; shift\nCFS_CAS={} exec {} serve --receive\n",
-            dst_cas2.display(),
-            BIN
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).unwrap();
     let ssh_fail = Command::new(BIN)
         .env("CFS_CAS", &src_cas)
         .args([
             "push",
-            "--ssh",
-            fake_ssh.to_str().unwrap(),
-            "dummy/app.cfs",
+            "--remote-cmd",
+            &format!("CFS_CAS={} {} serve --receive", dst_cas2.display(), BIN),
+            "127.0.0.1/app.cfs",
         ])
         .output()
         .unwrap();
@@ -1735,20 +1697,4 @@ fn cfs_pull_execs_sibling_cfs_oci_for_oci_remotes() {
             cfg.display()
         )
     );
-
-    fs::write(&trace, "").unwrap();
-    let out3 = Command::new(&cfs_bin)
-        .env("CFS_CAS", &cas)
-        .env("CFS_CONFIG", &cfg)
-        .env("MOCK_OCI_TRACE", &trace)
-        .args(["pull", "--ssh", "ssh -p 2222", "initos-boot"])
-        .output()
-        .unwrap();
-    assert!(!out3.status.success(), "expected --ssh rejection on OCI remote");
-    assert!(
-        String::from_utf8_lossy(&out3.stderr).contains("--ssh is not supported with OCI remotes"),
-        "unexpected stderr: {}",
-        String::from_utf8_lossy(&out3.stderr)
-    );
-    assert!(fs::read_to_string(&trace).unwrap().is_empty());
 }
