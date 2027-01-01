@@ -77,7 +77,7 @@ enum Commands {
     Upgrade(UpgradeArgs),
     /// Copy an image out as independent writable files
     Export(ExportArgs),
-    /// Pull an image and missing files from a remote host
+    /// Pull an image and missing files from a remote host or local CAS directory
     Pull(PullArgs),
     /// Push an image and missing files via reverse-pull 9P2000.L
     Push(PushArgs),
@@ -263,15 +263,15 @@ struct GcArgs {
 
 #[derive(Args)]
 struct LsArgs {
-    /// Local ref prefix, or remote URI (`ssh://`, `tcp://`, `unix://`, `mux://`), or prefix when `--remote` is set.
+    /// Local ref prefix, remote URI (`ssh://`, `tcp://`, `unix://`, `mux://`, `file://`), local CAS directory path, or prefix when `--remote` is set.
     #[arg(value_name = "PREFIX_OR_REMOTE")]
     first: Option<String>,
 
-    /// Optional ref prefix filter when a remote URI is passed positionally.
+    /// Optional ref prefix filter when a remote URI or local CAS directory is passed positionally.
     #[arg(value_name = "PREFIX", conflicts_with = "remote")]
     second: Option<String>,
 
-    /// List refs on a remote peer (`ssh://`, `[user@]host`, `unix://`, `tcp://`, `mux://`).
+    /// List refs on a remote peer (`ssh://`, `[user@]host`, `unix://`, `tcp://`, `mux://`, `file://`, or local CAS dir).
     #[arg(long)]
     remote: Option<String>,
 
@@ -365,8 +365,8 @@ struct ServeArgs {
 
 #[derive(Args)]
 struct PullArgs {
-    /// Target `[HOST/]REF` (repeatable to cross-check matching digests across builders),
-    /// or `REF` when `--remote` / config `remote` is used.
+    /// Target `[HOST/]REF`, `<CAS_DIR>:<REF>`, `<CAS_DIR>/<REF>`, or `file://<CAS_DIR>:<REF>`
+    /// (repeatable to cross-check matching digests across builders), or `REF` when `--remote` / config `remote` is used.
     #[arg(value_name = "TARGET", required = true)]
     targets: Vec<String>,
 
@@ -379,7 +379,7 @@ struct PullArgs {
     #[arg(long = "native", value_name = "DIR")]
     native_dir: Option<PathBuf>,
 
-    /// Override pull remote (`ssh://`, `[user@]host`, `unix://`, `tcp://`).
+    /// Override pull remote (`ssh://`, `[user@]host`, `unix://`, `tcp://`, `file://`, or local CAS dir).
     #[arg(long)]
     remote: Option<String>,
 
@@ -406,7 +406,7 @@ struct PushArgs {
     #[arg(long)]
     dest_image: Option<String>,
 
-    /// Override push remote (`ssh://`, `[user@]host`, `mux://`, `unix://`, `tcp://`).
+    /// Override push remote (`ssh://`, `[user@]host`, `mux://`, `unix://`, `tcp://`, `file://`, or local CAS dir).
     #[arg(long)]
     remote: Option<String>,
 
@@ -1054,6 +1054,10 @@ fn is_remote_uri(s: &str) -> bool {
         || s.starts_with("tcp://")
         || s.starts_with("unix://")
         || s.starts_with("mux://")
+        || s.starts_with("file://")
+        || s.starts_with('/')
+        || s.starts_with("./")
+        || s.starts_with("../")
 }
 
 fn install_pubkeys(dir: &Path, keys: std::collections::BTreeMap<String, Vec<u8>>) -> Result<()> {

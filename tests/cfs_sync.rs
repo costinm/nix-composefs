@@ -1698,3 +1698,212 @@ fn cfs_pull_execs_sibling_cfs_oci_for_oci_remotes() {
         )
     );
 }
+
+#[test]
+fn local_cas_dir_pull_push_ls_and_verify() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_cas = tmp.path().join("src-cas");
+    let dst_cas = tmp.path().join("dst-cas");
+    let dst_cas2 = tmp.path().join("dst-cas2");
+    let dst_cas3 = tmp.path().join("dst-cas3");
+    let nocopy_src = tmp.path().join("nocopy-src");
+    let nocopy_cas = tmp.path().join("nocopy-cas");
+    let dst_nocopy = tmp.path().join("dst-nocopy");
+
+    let payload = b"local-cas-transfer-payload";
+    let (_, obj_digests) = populate_cas(&src_cas, "app.cfs", &[("data.bin", payload)], &[]);
+    let erofs = fs::read(src_cas.join("images/refs/app.cfs")).unwrap();
+    let erofs_digest = compute_verity(&erofs);
+
+    let sk = SigningKey::generate(&mut OsRng);
+    let pk = sk.verifying_key().to_bytes();
+    let kid = cfs_sig::verify::public_key_id(&pk);
+    let pk_b64 = base64::engine::general_purpose::STANDARD.encode(pk);
+    let sig = sk.sign(&erofs_digest).to_bytes();
+    let sig_name = format!("app.cfs.{kid}.sig");
+    fs::write(src_cas.join("images/refs").join(&sig_name), sig).unwrap();
+    fs::write(src_cas.join("builder.pub"), format!("{pk_b64}\n")).unwrap();
+
+    // `cfs ls <DIR>` and `cfs ls --remote <DIR>` list refs and detached signatures.
+    for args in [
+        vec!["ls", src_cas.to_str().unwrap()],
+        vec!["ls", "--remote", src_cas.to_str().unwrap()],
+    ] {
+        let ls_out = Command::new(BIN).args(&args).output().unwrap();
+        assert!(
+            ls_out.status.success(),
+            "cfs {args:?} failed: {}",
+            String::from_utf8_lossy(&ls_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&ls_out.stdout);
+        assert!(stdout.contains("app.cfs"), "missing app.cfs in {stdout:?}");
+        assert!(
+            stdout.contains(&format!(".{kid}.sig")),
+            "missing sig suffix in {stdout:?}"
+        );
+    }
+
+    // Fail closed without trusted key and leave destination CAS uncreated.
+    let fail = Command::new(BIN)
+        .env("CFS_CAS", &dst_cas)
+        .args(["pull", &format!("{}:app", src_cas.display())])
+        .output()
+        .unwrap();
+    assert!(!fail.status.success(), "untrusted local pull must fail");
+    assert!(!dst_cas.exists());
+
+    // Fetch published key from local CAS directory via `cfs get pubkeys/`.
+    let trust_dir = dst_cas.join("trust");
+    let get_out = Command::new(BIN)
+        .args([
+            "get",
+            "--remote",
+            src_cas.to_str().unwrap(),
+            "pubkeys/",
+            trust_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        get_out.status.success(),
+        "cfs get pubkeys/ from local CAS failed: {}",
+        String::from_utf8_lossy(&get_out.stderr)
+    );
+    assert!(trust_dir.join(&kid).is_file());
+
+    // Signed pull via `<CAS_DIR>:<REF>` transfers objects, commits ref + sig, and verifies.
+    let pull1 = Command::new(BIN)
+        .env("CFS_CAS", &dst_cas)
+        .args(["pull", &format!("{}:app", src_cas.display())])
+        .output()
+        .unwrap();
+    assert!(
+        pull1.status.success(),
+        "local pull failed: {}",
+        String::from_utf8_lossy(&pull1.stderr)
+    );
+    let p1_stdout = String::from_utf8_lossy(&pull1.stdout);
+    assert!(p1_stdout.contains("transferred=1"), "expected transferred=1: {p1_stdout}");
+    assert!(dst_cas.join("images/refs/app.cfs").exists());
+    assert!(dst_cas.join("images/refs").join(&sig_name).exists());
+    assert!(
+        dst_cas
+            .join("objects")
+            .join(digest_to_object_pathname(&obj_digests[0]))
+            .is_file()
+    );
+    let verify_out = Command::new(BIN)
+        .env("CFS_CAS", &dst_cas)
+        .args(["verify", "app"])
+        .output()
+        .unwrap();
+    assert!(
+        verify_out.status.success(),
+        "cfs verify failed: {}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+
+    // Repeat pulls via `<CAS_DIR>/<REF>` and `file://<CAS_DIR>/images/refs/<REF>` are incremental no-ops.
+    for target in [
+        format!("{}/app", src_cas.display()),
+        format!("file://{}/images/refs/app.cfs", src_cas.display()),
+    ] {
+        let again = Command::new(BIN)
+            .env("CFS_CAS", &dst_cas)
+            .args(["pull", &target])
+            .output()
+            .unwrap();
+        assert!(
+            again.status.success(),
+            "repeat local pull {target} failed: {}",
+            String::from_utf8_lossy(&again.stderr)
+        );
+        let out_s = String::from_utf8_lossy(&again.stdout);
+        assert!(
+            out_s.contains("transferred=0"),
+            "expected transferred=0 for {target}: {out_s}"
+        );
+    }
+
+    // `--remote <CAS_DIR>` pull and local `cfs push` both copy into brand-new CAS dirs.
+    let pull_remote = Command::new(BIN)
+        .env("CFS_CAS", &dst_cas2)
+        .args(["pull", "--unverified", "--remote", src_cas.to_str().unwrap(), "app"])
+        .output()
+        .unwrap();
+    assert!(
+        pull_remote.status.success(),
+        "local --remote pull failed: {}",
+        String::from_utf8_lossy(&pull_remote.stderr)
+    );
+    assert!(dst_cas2.join("images/refs/app.cfs").exists());
+    assert!(dst_cas2.join("images/refs").join(&sig_name).exists());
+
+    let push_local = Command::new(BIN)
+        .env("CFS_CAS", &src_cas)
+        .args(["push", "--unverified", &format!("{}:app", dst_cas3.display())])
+        .output()
+        .unwrap();
+    assert!(
+        push_local.status.success(),
+        "local push failed: {}",
+        String::from_utf8_lossy(&push_local.stderr)
+    );
+    assert!(dst_cas3.join("images/refs/app.cfs").exists());
+    assert!(dst_cas3.join("images/refs").join(&sig_name).exists());
+    assert!(
+        dst_cas3
+            .join("objects")
+            .join(digest_to_object_pathname(&obj_digests[0]))
+            .is_file()
+    );
+
+    // Pulling from a `--no-copy` source CAS materializes real objects in destination CAS.
+    fs::create_dir_all(&nocopy_src).unwrap();
+    let nc_payload = vec![0x5au8; 8192];
+    let nc_digest = compute_verity(&nc_payload);
+    fs::write(nocopy_src.join("blob.bin"), &nc_payload).unwrap();
+    let imp = Command::new(BIN)
+        .env("CFS_CAS", &nocopy_cas)
+        .args([
+            "import",
+            "--no-copy",
+            "--image",
+            "nocopy",
+            nocopy_src.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        imp.status.success(),
+        "import --no-copy failed: {}",
+        String::from_utf8_lossy(&imp.stderr)
+    );
+    assert!(
+        !nocopy_cas
+            .join("objects")
+            .join(digest_to_object_pathname(&nc_digest))
+            .exists(),
+        "expected --no-copy source CAS to skip copying object"
+    );
+
+    let pull_nc = Command::new(BIN)
+        .env("CFS_CAS", &dst_nocopy)
+        .args([
+            "pull",
+            "--unverified",
+            &format!("{}:nocopy", nocopy_cas.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pull_nc.status.success(),
+        "pull from --no-copy CAS failed: {}",
+        String::from_utf8_lossy(&pull_nc.stderr)
+    );
+    let copied_obj = dst_nocopy
+        .join("objects")
+        .join(digest_to_object_pathname(&nc_digest));
+    assert!(copied_obj.is_file(), "expected materialized object in dst_nocopy");
+    assert_eq!(fs::read(copied_obj).unwrap(), nc_payload);
+}

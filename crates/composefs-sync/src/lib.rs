@@ -14,7 +14,7 @@ pub use cfs_9p::{BufPool, Client9p, PooledBuf};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, FileTypeExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -103,6 +103,7 @@ pub struct PushOptions {
 /// Transport target for `pull`, `push`, and `ls`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteTarget {
+    Local(PathBuf),
     Unix(PathBuf),
     Mux {
         path: PathBuf,
@@ -119,10 +120,14 @@ pub enum RemoteTarget {
 }
 
 impl RemoteTarget {
-    /// Parse a remote target specification (`ssh://...`, `mux://...`, `unix://...`,
-    /// `tcp://...`, `/path`, or `[user@]host`).
+    /// Parse a remote target specification (`file://...`, local CAS dir path,
+    /// `ssh://...`, `mux://...`, `unix://...`, `tcp://...`, socket `/path`, or `[user@]host`).
     pub fn parse(remote: Option<&str>, remote_cmd: Option<String>) -> Result<Self> {
         let remote = remote.context("a remote target is required")?;
+        if let Some(path) = remote.strip_prefix("file://") {
+            ensure!(!path.is_empty(), "empty file:// CAS path");
+            return Ok(Self::Local(PathBuf::from(path)));
+        }
         if let Some(path) = remote.strip_prefix("unix://") {
             ensure!(!path.is_empty(), "empty unix:// socket path");
             return Ok(Self::Unix(PathBuf::from(path)));
@@ -136,7 +141,10 @@ impl RemoteTarget {
             });
         }
         if remote.starts_with('/') || remote.starts_with("./") || remote.starts_with("../") {
-            return Ok(Self::Unix(PathBuf::from(remote)));
+            if fs::metadata(remote).is_ok_and(|m| m.file_type().is_socket()) {
+                return Ok(Self::Unix(PathBuf::from(remote)));
+            }
+            return Ok(Self::Local(PathBuf::from(remote)));
         }
         if let Some(addr) = remote.strip_prefix("tcp://") {
             ensure!(!addr.is_empty(), "empty tcp:// address");
@@ -169,7 +177,7 @@ impl RemoteTarget {
         match &mut self {
             Self::Ssh { ssh_cmd, .. } => *ssh_cmd = cmd,
             Self::Mux { mesh_cmd, .. } => *mesh_cmd = cmd,
-            Self::Unix(_) | Self::Tcp(_) => {}
+            Self::Local(_) | Self::Unix(_) | Self::Tcp(_) => {}
         }
         self
     }
@@ -1250,7 +1258,7 @@ async fn spawn_target_child(
             cmd.args(&words[1..]).arg(&mux_uri).arg(&remote_prog);
             (cmd, words[0].clone())
         }
-        RemoteTarget::Unix(_) | RemoteTarget::Tcp(_) => return Ok(None),
+        RemoteTarget::Local(_) | RemoteTarget::Unix(_) | RemoteTarget::Tcp(_) => return Ok(None),
     };
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1276,6 +1284,9 @@ async fn connect_target(
         return Ok((Arc::new(client), Some((child, label))));
     }
     match target {
+        RemoteTarget::Local(_) => {
+            unreachable!("local CAS target handled without 9P connection")
+        }
         RemoteTarget::Unix(path) => Ok((cfs_9p::connect_unix(path).await?, None)),
         RemoteTarget::Tcp(addr) => Ok((cfs_9p::connect_tcp(addr).await?, None)),
         RemoteTarget::Ssh { .. } | RemoteTarget::Mux { .. } => unreachable!(),
@@ -1290,6 +1301,26 @@ pub fn push(target: &RemoteTarget, opts: &PushOptions) -> Result<SyncReport> {
     validate_ref_name(&opts.image)?;
     let dest_ref = opts.dest_image.as_deref().unwrap_or(&opts.image);
     validate_ref_name(dest_ref)?;
+
+    if let RemoteTarget::Local(dst_cas) = target {
+        let verify = if opts.unverified {
+            VerifyConfig::default()
+        } else {
+            VerifyConfig::for_dir(verify::resolve_trust_dir(dst_cas))
+        };
+        let pull_opts = PullOptions {
+            cas: dst_cas.clone(),
+            image: opts.image.clone(),
+            dest_image: opts.dest_image.clone(),
+            native_dir: None,
+            require_verity: false,
+            verify_existing: false,
+            unverified: opts.unverified,
+            skip_hash: false,
+            verify,
+        };
+        return pull_local(&opts.cas, &pull_opts, None);
+    }
 
     let store = CasStore::open_existing(&opts.cas)?;
     let bundle = store
@@ -1329,6 +1360,7 @@ pub fn push(target: &RemoteTarget, opts: &PushOptions) -> Result<SyncReport> {
             Ok(())
         } else {
             match target {
+                RemoteTarget::Local(_) => unreachable!("local CAS target handled without 9P connection"),
                 RemoteTarget::Unix(path) => {
                     let stream = tokio::net::UnixStream::connect(path)
                         .await
@@ -1413,6 +1445,11 @@ fn read_public_key(path: &Path) -> Option<(String, Arc<[u8]>)> {
 /// Fetch the complete public key set in one connection. The caller trusts
 /// the remote; checking IDs only establishes consistency with the filenames.
 pub fn get_pubkeys(target: &RemoteTarget) -> Result<BTreeMap<String, Vec<u8>>> {
+    if let RemoteTarget::Local(src_cas) = target {
+        let keys = published_keys(src_cas);
+        ensure!(!keys.is_empty(), "remote publishes no signing keys");
+        return Ok(keys.into_iter().map(|(k, v)| (k, v.to_vec())).collect());
+    }
     with_runtime(async move {
         let (client, child) = connect_target(target, false).await?;
         let res = async {
@@ -1459,6 +1496,18 @@ async fn stream_file(client: &Client9p, parts: &[&str], mut out: impl std::io::W
 pub fn get_file(target: &RemoteTarget, path: &str, out: impl std::io::Write) -> Result<()> {
     let parts: Vec<_> = path.strip_prefix('/').unwrap_or(path).split('/').collect();
     ensure!(parts.iter().all(|p| !matches!(*p, "" | "." | "..")), "invalid 9P path");
+    if let RemoteTarget::Local(src_cas) = target {
+        let handler = CasFs::new(src_cas.clone())?;
+        return with_runtime(async move {
+            let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+            let srv = tokio::spawn(cfs_9p::serve_stream(s_io, handler));
+            let client = Arc::new(Client9p::connect_stream(c_io).await?);
+            let res = stream_file(&client, &parts, out, u64::MAX).await;
+            drop(client);
+            srv.await.context("joining local 9P server")??;
+            res
+        });
+    }
     with_runtime(async move {
         let (client, child) = connect_target(target, false).await?;
         let res = stream_file(&client, &parts, out, u64::MAX).await;
@@ -1787,6 +1836,22 @@ pub fn list_refs(target: &RemoteTarget, prefix: Option<&str>) -> Result<Vec<Remo
         ensure!(!p.is_empty(), "ref prefix cannot be empty");
         validate_ref_name(p)?;
     }
+    if let RemoteTarget::Local(src_cas) = target {
+        let summaries = sync::list_served_refs(src_cas, prefix)?;
+        let mut out: Vec<RemoteRefEntry> = summaries
+            .into_iter()
+            .map(|mut s| {
+                s.sidecars.sort();
+                RemoteRefEntry {
+                    ref_name: s.ref_name,
+                    erofs_size: s.erofs_size,
+                    sidecars: s.sidecars,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.ref_name.cmp(&b.ref_name));
+        return Ok(out);
+    }
     with_runtime(async move {
         let (client, child) = connect_target(target, false).await?;
         let res = list_refs_async(&client, prefix).await;
@@ -1798,6 +1863,14 @@ pub fn list_refs(target: &RemoteTarget, prefix: Option<&str>) -> Result<Vec<Remo
 /// Fetch ONLY the EROFS image + sidecars from `target` without pulling objects or mutating CAS.
 pub fn fetch_ref_bundle(target: &RemoteTarget, image: &str) -> Result<RefBundle> {
     validate_ref_name(image)?;
+    if let RemoteTarget::Local(src_cas) = target {
+        let store = CasStore::open_existing(src_cas)
+            .with_context(|| format!("opening source CAS directory {:?}", src_cas))?;
+        let _lock = store.lock_shared()?;
+        return store
+            .read_ref_bundle(image)?
+            .with_context(|| format!("composefs ref {:?} not found in {:?}", image, src_cas));
+    }
     with_runtime(async move {
         let (client, child) = connect_target(target, false).await?;
         let res = fetch_ref_bundle_async(&client, image, true).await;
@@ -1836,6 +1909,36 @@ pub fn pull(target: &RemoteTarget, opts: &PullOptions) -> Result<SyncReport> {
     pull_with_expected(target, opts, None)
 }
 
+fn pull_local(
+    src_cas: &Path,
+    opts: &PullOptions,
+    expected_digest: Option<[u8; 32]>,
+) -> Result<SyncReport> {
+    let dest_ref = opts.dest_image.as_deref().unwrap_or(&opts.image);
+    let src_store = CasStore::open_existing(src_cas)
+        .with_context(|| format!("opening source CAS directory {:?}", src_cas))?;
+    let _src_lock = src_store.lock_shared()?;
+    let bundle = src_store
+        .read_ref_bundle(&opts.image)?
+        .with_context(|| format!("composefs ref {:?} not found in {:?}", opts.image, src_cas))?;
+
+    let mut session = PullSession::begin_with_dest(opts, dest_ref, bundle, expected_digest)?;
+    let missing = session.missing().to_vec();
+    for digest in missing {
+        let (mut file, _size) = src_store
+            .open_object_for_send(&digest)?
+            .with_context(|| {
+                format!(
+                    "source CAS {:?} is missing object {}",
+                    src_cas,
+                    hex::encode(digest)
+                )
+            })?;
+        session.write_object_from_reader(&digest, &mut file)?;
+    }
+    session.commit()
+}
+
 fn pull_with_expected(
     target: &RemoteTarget,
     opts: &PullOptions,
@@ -1851,6 +1954,10 @@ fn pull_with_expected(
     let dest_ref = opts.dest_image.as_deref().unwrap_or(&opts.image);
     validate_ref_name(dest_ref)?;
 
+    if let RemoteTarget::Local(src_cas) = target {
+        return pull_local(src_cas, opts, expected_digest);
+    }
+
     with_runtime(async move {
         let (client, child) = connect_target(target, false).await?;
         let res = pull_with_client(Arc::clone(&client), opts, expected_digest).await;
@@ -1859,7 +1966,72 @@ fn pull_with_expected(
     })
 }
 
+fn split_local_target_spec(
+    spec: &str,
+    path_spec: &str,
+    force_local: bool,
+    remote_cmd: Option<String>,
+) -> Result<(RemoteTarget, String)> {
+    ensure!(
+        !path_spec.is_empty() && !path_spec.ends_with('/'),
+        "cannot split local CFS target {spec:?}; use `<CAS_DIR>:<REF>`, `--remote <CAS_DIR> <REF>`, or `<CAS_DIR>/images/refs/<REF>`"
+    );
+    if let Some((dir, ref_part)) = path_spec.split_once("/images/refs/") {
+        ensure!(
+            !dir.is_empty() && !ref_part.is_empty(),
+            "invalid local CFS target {spec:?}"
+        );
+        return Ok((
+            RemoteTarget::Local(PathBuf::from(dir)),
+            config::normalize_ref_name(ref_part),
+        ));
+    }
+    let full = Path::new(path_spec);
+    for anc in full.ancestors().skip(1) {
+        if anc.as_os_str().is_empty() {
+            continue;
+        }
+        if anc.join("images/refs").is_dir() {
+            if let Ok(rel) = full.strip_prefix(anc) {
+                if let Some(rel_str) = rel.to_str() {
+                    if !rel_str.is_empty() {
+                        return Ok((
+                            RemoteTarget::Local(anc.to_path_buf()),
+                            config::normalize_ref_name(rel_str),
+                        ));
+                    }
+                }
+            }
+        } else if !force_local && fs::metadata(anc).is_ok_and(|m| m.file_type().is_socket()) {
+            if let Ok(rel) = full.strip_prefix(anc) {
+                if let Some(rel_str) = rel.to_str() {
+                    if !rel_str.is_empty() {
+                        return Ok((
+                            RemoteTarget::Unix(anc.to_path_buf()),
+                            config::normalize_ref_name(rel_str),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if let Some((dir, ref_part)) = path_spec.rsplit_once(':') {
+        if !dir.is_empty() && !ref_part.is_empty() && !ref_part.starts_with('/') {
+            let target = if force_local {
+                RemoteTarget::Local(PathBuf::from(dir))
+            } else {
+                RemoteTarget::parse(Some(dir), remote_cmd)?
+            };
+            return Ok((target, config::normalize_ref_name(ref_part)));
+        }
+    }
+    bail!(
+        "cannot split local CFS target {spec:?}; use `<CAS_DIR>:<REF>`, `--remote <CAS_DIR> <REF>`, or `<CAS_DIR>/images/refs/<REF>`"
+    );
+}
+
 /// Parse a CLI target spec (`HOST/REF`, `HOST:REF`, `ssh://HOST/REF`, `tcp://HOST:PORT/REF`,
+/// `file://<CAS_DIR>:<REF>`, `<CAS_DIR>:<REF>`, `<CAS_DIR>/<REF>`, `<CAS_DIR>/images/refs/<REF>`,
 /// or bare `REF` with `explicit_remote` / `default_remote`) into `(RemoteTarget, normalized_ref)`.
 pub fn split_target_spec(
     spec: &str,
@@ -1888,6 +2060,14 @@ pub fn split_target_spec(
         let remote = format!("tcp://{authority}");
         let target = RemoteTarget::parse(Some(&remote), remote_cmd)?;
         return Ok((target, config::normalize_ref_name(ref_part)));
+    }
+
+    if let Some(rest) = spec.strip_prefix("file://") {
+        return split_local_target_spec(spec, rest, true, remote_cmd);
+    }
+
+    if spec.starts_with('/') || spec.starts_with("./") || spec.starts_with("../") {
+        return split_local_target_spec(spec, spec, false, remote_cmd);
     }
 
     if !spec.contains("://") {
@@ -1935,6 +2115,7 @@ fn has_non_oci_target_prefix(spec: &str) -> bool {
         || spec.starts_with("tcp://")
         || spec.starts_with("unix://")
         || spec.starts_with("mux://")
+        || spec.starts_with("file://")
         || spec.starts_with('/')
         || spec.starts_with("./")
         || spec.starts_with("../")
@@ -2123,6 +2304,12 @@ mod tests {
             .unwrap()
             .is_authenticated_transport());
         assert!(RemoteTarget::parse(Some("unix:///run/cfs.sock"), None)
+            .unwrap()
+            .is_authenticated_transport());
+        assert!(RemoteTarget::parse(Some("file:///tmp/cas"), None)
+            .unwrap()
+            .is_authenticated_transport());
+        assert!(RemoteTarget::parse(Some("/tmp/cas"), None)
             .unwrap()
             .is_authenticated_transport());
         assert!(!RemoteTarget::parse(Some("tcp://127.0.0.1:7777"), None)
@@ -2464,6 +2651,8 @@ mod tests {
             "tcp://127.0.0.1:9000/app",
             "unix:///tmp/cfs.sock/app",
             "mux:///tmp/mux.sock/app",
+            "file:///tmp/cas:app",
+            "file:///tmp/cas/app",
             "user@host/app",
             "/tmp/cfs.sock/app",
             "./cfs.sock/app",
@@ -2481,6 +2670,16 @@ mod tests {
 
         assert!(!should_delegate_to_oci(
             &s(&["app"]),
+            Some("/tmp/cas"),
+            Some("http://127.0.0.1:15031/cfs")
+        ));
+        assert!(!should_delegate_to_oci(
+            &s(&["app"]),
+            Some("file:///tmp/cas"),
+            Some("http://127.0.0.1:15031/cfs")
+        ));
+        assert!(!should_delegate_to_oci(
+            &s(&["app"]),
             Some("signer"),
             Some("http://127.0.0.1:15031/cfs")
         ));
@@ -2494,6 +2693,87 @@ mod tests {
             None,
             Some("signer")
         ));
+    }
+
+    #[test]
+    fn parse_and_split_local_cas_targets() {
+        let td = tempfile::tempdir().unwrap();
+        let cas = td.path().join("cas");
+        fs::create_dir_all(cas.join("images/refs")).unwrap();
+        let sock = td.path().join("cfs.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+
+        assert_eq!(
+            RemoteTarget::parse(Some(cas.to_str().unwrap()), None).unwrap(),
+            RemoteTarget::Local(cas.clone())
+        );
+        assert_eq!(
+            RemoteTarget::parse(Some(&format!("file://{}", cas.display())), None).unwrap(),
+            RemoteTarget::Local(cas.clone())
+        );
+        assert_eq!(
+            RemoteTarget::parse(Some(sock.to_str().unwrap()), None).unwrap(),
+            RemoteTarget::Unix(sock.clone())
+        );
+        assert_eq!(
+            RemoteTarget::parse(Some(&format!("file://{}", sock.display())), None).unwrap(),
+            RemoteTarget::Local(sock.clone())
+        );
+
+        let missing = td.path().join("missing-cas");
+        assert_eq!(
+            RemoteTarget::parse(Some(missing.to_str().unwrap()), None).unwrap(),
+            RemoteTarget::Local(missing)
+        );
+
+        assert_eq!(
+            split_target_spec("/path/to/cas:app", None, None, None).unwrap(),
+            (RemoteTarget::Local(PathBuf::from("/path/to/cas")), "app.cfs".into())
+        );
+        assert_eq!(
+            split_target_spec("/path/to/cas:nested/app", None, None, None).unwrap(),
+            (
+                RemoteTarget::Local(PathBuf::from("/path/to/cas")),
+                "nested/app.cfs".into()
+            )
+        );
+        assert_eq!(
+            split_target_spec("./other-cas:app", None, None, None).unwrap(),
+            (RemoteTarget::Local(PathBuf::from("./other-cas")), "app.cfs".into())
+        );
+        assert_eq!(
+            split_target_spec("file:///path/to/cas:app", None, None, None).unwrap(),
+            (RemoteTarget::Local(PathBuf::from("/path/to/cas")), "app.cfs".into())
+        );
+        assert_eq!(
+            split_target_spec(&format!("{}/app", cas.display()), None, None, None).unwrap(),
+            (RemoteTarget::Local(cas.clone()), "app.cfs".into())
+        );
+        assert_eq!(
+            split_target_spec(&format!("{}/nested/app", cas.display()), None, None, None).unwrap(),
+            (RemoteTarget::Local(cas.clone()), "nested/app.cfs".into())
+        );
+        assert_eq!(
+            split_target_spec(&format!("{}/images/refs/app.cfs", cas.display()), None, None, None)
+                .unwrap(),
+            (RemoteTarget::Local(cas.clone()), "app.cfs".into())
+        );
+        assert_eq!(
+            split_target_spec(
+                &format!("file://{}/images/refs/nested/app", cas.display()),
+                None,
+                None,
+                None
+            )
+            .unwrap(),
+            (RemoteTarget::Local(cas.clone()), "nested/app.cfs".into())
+        );
+        assert_eq!(
+            split_target_spec(&format!("{}/app", sock.display()), None, None, None).unwrap(),
+            (RemoteTarget::Unix(sock), "app.cfs".into())
+        );
+        assert!(split_target_spec(cas.to_str().unwrap(), None, None, None).is_err());
+        assert!(split_target_spec(&format!("{}/", cas.display()), None, None, None).is_err());
     }
 
     #[test]

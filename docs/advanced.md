@@ -30,7 +30,7 @@ Companion to [flow.md](flow.md) and [protocol.md](protocol.md).
 | `ls [REMOTE] [PREFIX]`, `info <REF>`, `diff <A> <B>` | Inspect local or remote refs (minimal name/size/sigs for remote), image metadata, and filesystem deltas |
 | `gc [--dry-run]` | Collect unreferenced objects while keeping refs, locks, and `st_nlink > 1` hardlinks |
 | `serve [--receive]` | Serve refs and objects read-only on stdin/stdout (`9P2000.L`, SSH or socket-activated; `--receive` accepts one reverse-pull push; see [protocol.md](protocol.md)) |
-| `pull [--next] <REMOTE/REF>` | Pull ref + missing objects, verify `.<key-id>.sig`, seal `fs-verity` |
+| `pull [--next] <REMOTE/REF>` | Pull ref + missing objects (from peer host or local CAS dir `<DIR>:<REF>`, `<DIR>/<REF>`, `file://<DIR>`, `--remote <DIR>`), verify `.<key-id>.sig`, seal `fs-verity` |
 | `push <REMOTE/REF>` | Push ref + missing objects via reverse-pull `9P2000.L` (`cfs serve --receive` on target) |
 | `keygen [DIR]` | Generate Ed25519 signing keypair (`image_key.raw` + `image_key.pub`), export `<cas>/trust/<key-id>`, and print `key_id` |
 | `sign <REF>` | Sign image with Ed25519 and/or RSA X.509 keys (`<ref>.<key-id>.sig`); auto-generates keypair + `<cas>/trust/<key-id>` on first sign |
@@ -160,7 +160,7 @@ Path: `$CFS_CONFIG` if set, else `$XDG_CONFIG_HOME/cfs/worker.conf` (`~/.config/
 
 | Key | Description |
 | --- | --- |
-| `remote` | Default pull remote (`signer`, `ssh://cfs@HOST:22`, `mux:///...`, `tcp://...`, `unix://...`, `oci://...`, `http(s)://...`, `ocidir://...`). |
+| `remote` | Default pull remote (`signer`, `ssh://cfs@HOST:22`, `mux:///...`, `tcp://...`, `unix://...`, `file:///...`, local CAS dir, `oci://...`, `http(s)://...`, `ocidir://...`). |
 | `unverified` | `true`/`false`: override signature verification on `pull`/`serve`/`mount` (defaults to `true` for regular-user `cfs` over `ssh://`/`mux://`/`unix://`, which also skip download/checkout hashing unless `--verify` is passed; defaults to `false` for root/owner `/nix/var/cfs`, `tcp://`, `cfs-oci pull`, and `mount`; ignored by `verify` and `--restricted`). |
 
 ### Builder / Signer (`signer.conf`)
