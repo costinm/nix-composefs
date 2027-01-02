@@ -1616,24 +1616,28 @@ fn run_pull(cas: PathBuf, user_mode: bool, args: PullArgs) -> Result<()> {
     };
 
     let cas_for_cfg = opts.cas.clone();
+    let started = std::time::Instant::now();
     let report = if parsed_targets.len() > 1 {
         pull_multi(primary_target, &parsed_targets[1..], &opts)?
     } else {
         pull(primary_target, &opts)?
     };
+    let elapsed = started.elapsed().as_secs_f64();
     let _ = ensure_default_config_for_mode(
         &cas_for_cfg,
         user_mode,
         &InitConfigOverrides::default(),
     )?;
     println!(
-        "pull: ref={:?} digest={} required={} transferred={} bytes={} sigs={}",
+        "pull: ref={:?} digest={} required={} transferred={} bytes={} sigs={} elapsed={:.2}s{}",
         report.ref_name,
         report.erofs_digest,
         report.objects_required,
         report.objects_transferred,
         report.bytes_transferred,
-        report.sidecars_transferred
+        report.sidecars_transferred,
+        elapsed,
+        cfs_cas::sync::format_rate_suffix(report.bytes_transferred, elapsed),
     );
     if args.next {
         let status = stage_next_slot(&cas_for_cfg, &report.ref_name)?;
@@ -1675,6 +1679,7 @@ fn run_push(cas: PathBuf, user_mode: bool, args: PushArgs) -> Result<()> {
     let dest_image = args.dest_image.map(|d| normalize_ref_name(&d));
     let unverified = resolve_unverified(false, args.unverified, &worker_cfg, false)?;
 
+    let started = std::time::Instant::now();
     let report = push(
         &target,
         &PushOptions {
@@ -1684,14 +1689,17 @@ fn run_push(cas: PathBuf, user_mode: bool, args: PushArgs) -> Result<()> {
             unverified,
         },
     )?;
+    let elapsed = started.elapsed().as_secs_f64();
     println!(
-        "push: ref={:?} digest={} required={} transferred={} bytes={} sigs={}",
+        "push: ref={:?} digest={} required={} transferred={} bytes={} sigs={} elapsed={:.2}s{}",
         report.ref_name,
         report.erofs_digest,
         report.objects_required,
         report.objects_transferred,
         report.bytes_transferred,
-        report.sidecars_transferred
+        report.sidecars_transferred,
+        elapsed,
+        cfs_cas::sync::format_rate_suffix(report.bytes_transferred, elapsed),
     );
     Ok(())
 }

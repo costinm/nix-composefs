@@ -194,20 +194,24 @@ fn run_pull(cas: PathBuf, user_mode: bool, args: PullArgs) -> Result<()> {
     };
 
     let cas_for_cfg = opts.cas.clone();
+    let started = std::time::Instant::now();
     let report = if parsed_targets.len() > 1 {
         pull_oci_multi(primary_base, &parsed_targets[1..], &opts)?
     } else {
         pull_oci(primary_base, &opts)?
     };
+    let elapsed = started.elapsed().as_secs_f64();
     let _ = ensure_default_config_for_mode(&cas_for_cfg, user_mode, &InitConfigOverrides::default())?;
     println!(
-        "pull: ref={:?} digest={} required={} transferred={} bytes={} sigs={}",
+        "pull: ref={:?} digest={} required={} transferred={} bytes={} sigs={} elapsed={:.2}s{}",
         report.ref_name,
         report.erofs_digest,
         report.objects_required,
         report.objects_transferred,
         report.bytes_transferred,
-        report.sidecars_transferred
+        report.sidecars_transferred,
+        elapsed,
+        cfs_cas::sync::format_rate_suffix(report.bytes_transferred, elapsed),
     );
     if args.next {
         let status = cfs_cas::slots::stage_next_slot(&cas_for_cfg, &report.ref_name)?;

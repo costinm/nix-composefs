@@ -11,6 +11,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 
@@ -104,6 +105,39 @@ enum PullBackend {
     },
 }
 
+/// Format a byte count with binary units (`B`, `KiB`, `MiB`, `GiB`).
+pub fn format_bytes_human(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes as f64 >= GIB {
+        format!("{:.2} GiB", bytes as f64 / GIB)
+    } else if bytes as f64 >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    } else if bytes as f64 >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Format a leading-space throughput suffix (` (12.3 MiB/s)`), or empty when zero.
+pub fn format_rate_suffix(bytes: u64, elapsed_secs: f64) -> String {
+    if bytes == 0 || elapsed_secs <= 0.0 {
+        return String::new();
+    }
+    let rate = bytes as f64 / elapsed_secs;
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if rate >= MIB {
+        format!(" ({:.1} MiB/s)", rate / MIB)
+    } else if rate >= KIB {
+        format!(" ({:.1} KiB/s)", rate / KIB)
+    } else {
+        format!(" ({:.0} B/s)", rate)
+    }
+}
+
 /// Stateful pull lifecycle holding a shared CAS lock across diff, object streaming, and commit.
 pub struct PullSession {
     store: CasStore,
@@ -116,6 +150,8 @@ pub struct PullSession {
     backend: PullBackend,
     objects_transferred: usize,
     bytes_transferred: u64,
+    started: Instant,
+    last_progress: Instant,
 }
 
 impl PullSession {
@@ -200,6 +236,7 @@ impl PullSession {
             (missing, PullBackend::Cas { required_count })
         };
 
+        let now = Instant::now();
         Ok(Self {
             store,
             _cas_lock: cas_lock,
@@ -211,6 +248,8 @@ impl PullSession {
             backend,
             objects_transferred: 0,
             bytes_transferred: 0,
+            started: now,
+            last_progress: now,
         })
     }
 
@@ -279,6 +318,22 @@ impl PullSession {
         }
         self.objects_transferred += 1;
         self.bytes_transferred += written;
+        if self.objects_transferred < self.missing.len()
+            && self.last_progress.elapsed() >= Duration::from_secs(2)
+        {
+            let now = Instant::now();
+            let elapsed = now.duration_since(self.started).as_secs_f64();
+            eprintln!(
+                "pull {}: {}/{} objects ({}{}, {:.1}s)",
+                self.dest_ref,
+                self.objects_transferred,
+                self.missing.len(),
+                format_bytes_human(self.bytes_transferred),
+                format_rate_suffix(self.bytes_transferred, elapsed),
+                elapsed,
+            );
+            self.last_progress = now;
+        }
         Ok(written)
     }
 
@@ -675,5 +730,20 @@ mod tests {
         let stage2 =
             PushStage::begin(&policy, "app2.cfs".to_owned(), bundle2.into_payload()).unwrap();
         assert!(matches!(stage2.commit(), Err(PushStageError::Invalid(_))));
+    }
+
+    #[test]
+    fn format_bytes_and_rate_cover_units_and_zero() {
+        assert_eq!(format_bytes_human(0), "0 B");
+        assert_eq!(format_bytes_human(512), "512 B");
+        assert_eq!(format_bytes_human(2048), "2.0 KiB");
+        assert_eq!(format_bytes_human(5 * 1024 * 1024), "5.0 MiB");
+        assert_eq!(format_bytes_human(2 * 1024 * 1024 * 1024), "2.00 GiB");
+
+        assert_eq!(format_rate_suffix(0, 1.5), "");
+        assert_eq!(format_rate_suffix(1024, 0.0), "");
+        assert_eq!(format_rate_suffix(500, 2.0), " (250 B/s)");
+        assert_eq!(format_rate_suffix(4096, 2.0), " (2.0 KiB/s)");
+        assert_eq!(format_rate_suffix(10 * 1024 * 1024, 2.0), " (5.0 MiB/s)");
     }
 }
